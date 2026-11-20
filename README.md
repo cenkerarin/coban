@@ -252,7 +252,7 @@ is neither in the plan nor an existing agent or that forms a cycle. It **warns**
 a directory and a file in it) in `files`, neither runs after the other (also transitively), and neither has its own
 worktree. One plan is pending at a time; a new one replaces it. While it waits, the graph column shows it under the
 orchestrator — dashed, dimmed nodes by depth, `after` edges, warnings in red — and the status bar reads
-`PLAN: <title> · N iş · ^b p onayla · ^b P reddet`. `ctrl+b p` starts it through the usual spawn/queue (nodes without
+`PLAN: <title> · N iş · Ctrl+B sonra p: onayla · Ctrl+B sonra P: reddet`. Plan kutusunda tıklanabilir `[ Onayla ]` / `[ Reddet ]` düğmeleri de vardır; orkestratörün giriş satırına yalnızca `onayla` / `evet` (reddetmek için `reddet`) yazıp Enter basarsanız mesaj gitmez, TUI "Planı onayla: <başlık> · y evet / n hayır" diye sorar (yalnız insan girdisi; orkestratörün yetkisi değişmez). `ctrl+b p` starts it through the usual spawn/queue (nodes without
 `after` at once, the rest queued) and tells the orchestrator `plan onaylandı, başladı: …`; `ctrl+b P` drops it and
 tells it `plan reddedildi`. Only the orchestrator (or you) may propose; only you decide — in the window, or with
 `coban plan --approve|--reject` from your own terminal (confirmed in the window like other user-rights requests).

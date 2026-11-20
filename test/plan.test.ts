@@ -159,7 +159,7 @@ test('e2e: coban plan → PLAN line, dashed nodes and warning → ^b p starts th
   assert.match(out, /^plan gönderildi: Demo plan · 3 iş — kullanıcının onayı bekleniyor/);
   assert.match(out, /\n⚠ çakışma: pa ↔ pb aynı dosyaya yazıyor \(src\/x\.ts\)/);
 
-  await until(() => c!.screen().includes('PLAN: Demo plan · 3 iş · ^b p onayla · ^b P reddet · ⚠ 1 uyarı'));
+  await until(() => c!.screen().includes('PLAN: Demo plan · 3 iş · Ctrl+B sonra p: onayla · Ctrl+B sonra P: reddet · ⚠ 1 uyarı'));
   await until(() => /┆ +pc +┆/.test(c!.screen()));   // dashed node boxes, drawn in the graph column
   const s = c.screen();
   assert.match(s, /PLAN: Demo plan · 3 iş · öneren orkestra/);

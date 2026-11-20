@@ -82,6 +82,14 @@ const hhmm = (ts: number) => { const t = new Date(ts); return `${String(t.getHou
 const hash = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const CONFIRM_GUARD_MS = 600;
+export const PLAN_HINT = 'Ctrl+B sonra p: onayla · Ctrl+B sonra P: reddet';
+// What a human types into the orchestrator's line to mean "start/drop the plan" (case/punctuation loose).
+export function planWord(text: string): 'approve' | 'reject' | undefined {
+  const t = text.toLocaleLowerCase('tr').replace(/[^\p{L}]/gu, '');
+  if (['onayla', 'onaylıyorum', 'onayliyorum', 'evet'].includes(t)) return 'approve';
+  if (['reddet', 'reddediyorum', 'hayır', 'hayir'].includes(t)) return 'reject';
+  return undefined;
+}
 const FRAME_MS = 80;
 
 // ── living nodes: faces, speech balloons, leaving fade (off with COBAN_NO_ANIM=1 or NO_COLOR) ──
@@ -291,6 +299,9 @@ export class Tui {
   costBox?: { x: number; y: number; w: number; h: number };
   boardBox?: { x: number; y: number; w: number; h: number };
   planBox?: Rect;
+  planHits: { x0: number; x1: number; y: number; act: 'approve' | 'reject' }[] = [];
+  planAsk?: { seq: number; act: 'approve' | 'reject'; at: number };   // inline y/n after a typed "onayla"
+  planTyped = '';   // what the human typed into the orchestrator's line since the last Enter (only tracked while a plan waits)
   planSeen?: { seq: number; at: number };   // the plan on screen and since when (^b p/P only act on a plan shown a moment)
   noticeTimer?: NodeJS.Timeout;
   outerAppCursor = false;
@@ -342,7 +353,7 @@ export class Tui {
     hub.on('unstuck', (s: { id: string }) => this.event(s.id, '●', STATUS_STYLE.working[1], 'yeniden ilerliyor'));
     hub.on('notify', (m: Msg) => this.flash(`✉ ${m.from}: ${flat(m.text)}`, 15000));
     hub.on('plan', (e: { kind: 'set' | 'approved' | 'rejected'; title: string; n: number; from: string }) => {
-      if (e.kind === 'set') this.event(e.from, '◇', GOLD, `plan önerdi: ${e.title} · ${e.n} iş`, '^b p onayla · ^b P reddet');
+      if (e.kind === 'set') this.event(e.from, '◇', GOLD, `plan önerdi: ${e.title} · ${e.n} iş`, PLAN_HINT);
       else this.event('user', e.kind === 'approved' ? '◆' : '✗', e.kind === 'approved' ? MARK : DIM, `plan ${e.kind === 'approved' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
     });
   }
@@ -527,6 +538,16 @@ export class Tui {
       else if (d === 'n' || d === 'N' || d === '\x1b' || d === '\x03') this.hub.resolveConfirm(cf.id, false);
       return;
     }
+    const ask = this.planAsk;
+    if (ask) {
+      if (!this.hub.plan || this.hub.plan.seq !== ask.seq) this.planAsk = undefined;
+      else {
+        if (Date.now() - ask.at < CONFIRM_GUARD_MS) return;
+        if (d === 'y' || d === 'Y') this.decidePlan(ask.seq, ask.act);
+        else if (d === 'n' || d === 'N' || d === '\x1b' || d === '\x03') { this.planAsk = undefined; this.schedule(); }
+        return;
+      }
+    }
     if (d.includes('\x1b[<')) {
       d = d.replace(MOUSE_RE, (_, b, x, y, m) => { this.mouse(Number(b), Number(x) - 1, Number(y) - 1, m === 'M'); return ''; });
       if (!d) return;
@@ -552,6 +573,20 @@ export class Tui {
       return;
     }
     if (!a.term.modes.bracketedPasteMode) d = d.replace(/\x1b\[20[01]~/g, '');
+    if (a.role === 'orchestrator' && hub.plan) {
+      if (d === '\r' || d === '\n') {
+        const act = planWord(this.planTyped);
+        this.planTyped = '';
+        if (act) {   // a human saying yes in the chat: ask here instead of sending it to the orchestrator
+          a.proc.write('\x15');   // clear what was typed on the agent's line
+          this.planAsk = { seq: hub.plan.seq, act, at: Date.now() };
+          this.schedule();
+          return;
+        }
+      } else if (d === '\x7f' || d === '\b') this.planTyped = [...this.planTyped].slice(0, -1).join('');
+      else if (d === '\x15' || d === '\x03' || d.startsWith('\x1b')) this.planTyped = '';
+      else this.planTyped += d.replace(/[\x00-\x1f\x7f]/g, '');
+    } else this.planTyped = '';
     a.proc.write(d);
   }
 
@@ -587,8 +622,7 @@ export class Tui {
         // like the confirm box: a plan swapped in right under the keypress is not the one the user decided on
         const seen = this.planSeen;
         if (!seen || seen.seq !== hub.plan.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) { this.flash('plan az önce değişti — bak, sonra tekrar bas'); break; }
-        try { if (c === 'p') hub.approvePlan(seen.seq); else hub.rejectPlan(seen.seq); }
-        catch (e: any) { this.flash(e.message); }
+        this.decidePlan(seen.seq, c === 'p' ? 'approve' : 'reject');
         break;
       }
       case 'u': { const u = hub.order.find((id) => hub.agents.get(id)!.unread); if (u) hub.setFocus(u); break; }
@@ -636,6 +670,21 @@ export class Tui {
     this.saveSoon();
     this.prev = [];
     out.write('\x1b[2J');
+  }
+
+  // a click on the plan's buttons takes the same path as ^b p / ^b P (planSeen, the settle guard)
+  pressPlan(act: 'approve' | 'reject') {
+    const hub = this.hub, seen = this.planSeen;
+    if (!hub.plan) return this.flash('bekleyen plan yok');
+    if (!seen || seen.seq !== hub.plan.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) return this.flash('plan az önce değişti — bak, sonra tekrar tıkla');
+    this.decidePlan(seen.seq, act);
+  }
+
+  decidePlan(seq: number, act: 'approve' | 'reject') {
+    try { if (act === 'approve') this.hub.approvePlan(seq); else this.hub.rejectPlan(seq); }
+    catch (e: any) { this.flash(e.message); }
+    this.planAsk = undefined;
+    this.schedule();
   }
 
   // ── coban's own input line: "@id text" goes to that agent, "@all text" to the board, plain text to the focus ──
@@ -746,7 +795,11 @@ export class Tui {
     }
     if (this.boardBox && inside(this.boardBox)) return; // panel swallows clicks
     if (this.costBox && inside(this.costBox)) return;
-    if (this.planBox && inside(this.planBox) && !(this.approvalsBox && inside(this.approvalsBox))) return;
+    if (this.planBox && inside(this.planBox) && !(this.approvalsBox && inside(this.approvalsBox))) {
+      const h = click ? this.planHits.find((r) => r.y === y && x >= r.x0 && x < r.x1) : undefined;
+      if (h) this.pressPlan(h.act);
+      return;
+    }
     if (this.approvalsBox && inside(this.approvalsBox)) {
       if (!click) return;
       const h = this.approvalHits.find((r) => r.y === y && x >= r.x0 && x < r.x1);
@@ -1435,7 +1488,7 @@ export class Tui {
     c.put(9, 0, fit(`${pl.title} · ${pl.nodes.length} iş · öneren ${pl.from}`, w - 13).trimEnd() + ' ', '0;1');
     for (let i = 1; i < h - 1; i++) { c.put(0, i, '┆', bs); c.put(w - 1, i, '┆', bs); }
     c.put(0, h - 1, '╰' + '┄'.repeat(w - 2) + '╯', bs);
-    c.put(2, h - 1, ' ^b p onayla · ^b P reddet ', `0;1;${GOLD}`);
+    c.put(2, h - 1, ` ${PLAN_HINT} `, `0;1;${GOLD}`);
 
     for (let r = 0; r < k; r++) {
       for (const n of rows[r]) {
@@ -1468,6 +1521,15 @@ export class Tui {
     }
     let ty = end + 1;
     if (hidden) c.segs(2, ty++, inner, [[`… +${hidden} iş daha (coban plan --show)`, DIM]], '', false);
+    this.planHits = [];
+    {
+      const by = end, btn = (label: string, bx0: number, act: 'approve' | 'reject', sgr: string) => {
+        c.put(bx0, by, label, sgr);
+        this.planHits.push({ x0: x + bx0, x1: x + bx0 + label.length, y: y + by, act });
+        return bx0 + label.length + 2;
+      };
+      btn('[ Reddet ]', btn('[ Onayla ]', 2, 'approve', '0;1;30;48;5;214'), 'reject', '0;1;38;5;203');
+    }
     warn.forEach((t, i) => c.segs(2, ty + i, inner, [[t, '1;38;5;203']], '', false));
     this.planBox = { x, y, w, h };
     return { c, x, y };
@@ -1653,11 +1715,12 @@ export class Tui {
     let left: string;
     if (this.showBoard) hub.markBoardRead('user'); // the open panel counts as read
     const unreadBoard = hub.boardUnread('user');
-    if (hub.confirms.length) left = ' ! ONAY GEREKİYOR · y onayla · n/esc reddet ';
+    if (this.planAsk && hub.plan) left = ` Planı ${this.planAsk.act === 'approve' ? 'onayla' : 'reddet'}: ${hub.plan.title} · y evet / n hayır `;
+    else if (hub.confirms.length) left = ' ! ONAY GEREKİYOR · y onayla · n/esc reddet ';
     else if (this.mode === 'pick') left = ' ↑↓ / 1-9 seç · enter onayla · esc iptal ';
     else if (this.selectMode && !this.prefix) left = ' SEÇİM MODU · fareyle seç ve kopyala (⌘C) · çıkmak için ^b s ';
     else if (this.prefix) left = (hub.plan ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
-    else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ^b p onayla · ^b P reddet${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
+    else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ${PLAN_HINT}${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else left = ` ^b komut · ${hub.focus || '-'}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor (^b y/a/r${this.geo?.mode === 'stack' ? ', ^b i' : ''})` : ''}${unreadBoard ? `  ▤${unreadBoard} ortak kutu (^b m)` : ''} `;
     const bg = this.prefix || this.mode !== 'normal' || this.selectMode || hub.plan ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
     const right = this.notice ? ` ${this.notice} ` : '';
