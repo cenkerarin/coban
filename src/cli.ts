@@ -1,4 +1,6 @@
 import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { appendProfile, CONFIG_PATH, loadConfig, nextAccount, ruleRegex, saveRules, SOCK, type ApprovalRule } from './config.ts';
@@ -19,7 +21,7 @@ Agent'ların içinden (veya başka bir terminalden):
         [--worktree[=dal]]            ayrı git worktree'si (<repo>-<id>, dal coban/<id>) açıp işçiyi orada başlatır
         [--verify "<komut>"]          işçi durunca komutu cwd'sinde koşar; başarısızsa çıktının sonunu ona geri gönderir
   coban plan <plan.json | ->          görev grafiğini kullanıcı onayına sunar (- = stdin; tek bekleyen plan, yenisi eskisinin yerine)
-                                      {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","ctx":[yer]}]}
+                                      {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","cwd":"dizin","ctx":[yer]}]}
                                       ctx görevin içine eklenir (--ctx gibi); files: aynı dosyayı sırasız yazan iki düğüm için uyarı
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
@@ -39,7 +41,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban kill <id> [--rm-worktree]     --rm-worktree: işçinin worktree'sini de sil (değişiklik varsa silmez; dal kalır)
   coban inbox                         özel mesajlar + ortak kutudaki yeniler
   coban board [--limit n]             ortak kutunun son notları
-  coban usage                         hesap kullanımı (5s %, 7g token, reset), en az harcayan başta
+  coban usage                         hesap kullanımı (5s % + haftalık %, Claude'un sunucu verisinden; yoksa tahmin), en az harcayan başta
   coban cost [--json]                 oturum maliyeti: agent başına token (config'te "prices" varsa $), hesap/plan toplamı
   coban log [--limit n]
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
@@ -128,6 +130,7 @@ async function main() {
     const { Tui } = await import('./tui.ts');
     try { await call('agents', {}); console.error('coban zaten açık (soket: ' + SOCK + ')'); process.exit(1); } catch {}
     const hub = new Hub(loadConfig());
+    hub.watchConfig();   // profile/model edits in config.json apply to the next spawn, no restart needed
     const tui = new Tui(hub);
     hub.size = tui.paneSize;
     hub.listen();
@@ -281,10 +284,16 @@ async function main() {
       // Works without a running coban too (then 'limited' is unknown → false).
       const r = await call('usage', {}).catch(() => ({ usage: allUsage(loadConfig()) }));
       const tok = fmtTokens;
+      const hm = (t: number) => new Date(t).toTimeString().slice(0, 5);
+      const day = (t: number) => (t - Date.now() < 20 * 3600_000 ? hm(t) : new Date(t).toLocaleDateString('tr-TR', { weekday: 'short' }) + ' ' + hm(t));
+      const lim = (u: AccountUsage) => !u.limited ? '' : `LİMİTLİ${u.limitKind ? ` (${u.limitKind}${u.limitResetAt ? ', açılır ' + day(u.limitResetAt) : ''})` : ''}`;
       const line = (u: AccountUsage) => !u.limit5h
-        ? [u.profileId, 'bilinmiyor', u.limited ? 'LİMİTLİ' : ''].filter(Boolean).join('  ')
-        : [u.profileId, `5s ${Math.round(u.pct5h * 100)}% (${tok(u.used5h)}/${tok(u.limit5h)})`, `7g ${tok(u.used7d)}`,
-          u.resetAt ? `reset ${new Date(u.resetAt).toTimeString().slice(0, 5)}` : 'reset -', u.limited ? 'LİMİTLİ' : ''].filter(Boolean).join('  ');
+        ? [u.profileId, 'bilinmiyor', lim(u)].filter(Boolean).join('  ')
+        : [u.profileId,
+          u.src === 'sunucu' ? `5s ${Math.round(u.pct5h * 100)}%` : `5s ~${Math.round(u.pct5h * 100)}% (${tok(u.used5h)}/${tok(u.limit5h)} tahmin)`,
+          u.resetAt ? `reset ${hm(u.resetAt)}` : 'reset -',
+          u.pct7d !== null && u.pct7d !== undefined ? `hafta ${Math.round(u.pct7d * 100)}%${u.resetAt7d ? ` (reset ${day(u.resetAt7d)})` : ''}` : 'hafta ?',
+          `7g ${tok(u.used7d)} token`, lim(u)].filter(Boolean).join('  ');
       return print(r, () => r.usage.map(line).join('\n'));
     }
     case 'cost': {
@@ -308,7 +317,8 @@ async function main() {
       // ctx works like spawn --ctx: the code goes into the task text here, so the hub only ever sees plain tasks
       for (const n of Array.isArray(plan?.nodes) ? plan.nodes : []) {
         if (!n || typeof n !== 'object' || !Array.isArray(n.ctx) || !n.ctx.every((s: unknown) => typeof s === 'string')) continue;
-        if (typeof n.task === 'string' && n.task.trim()) n.task += snippets(n.ctx, cwd);
+        const at = typeof n.cwd === 'string' && n.cwd.trim() ? path.resolve(cwd, n.cwd.trim().replace(/^~(?=\/|$)/, os.homedir())) : cwd;
+        if (typeof n.task === 'string' && n.task.trim()) n.task += snippets(n.ctx, at);
         delete n.ctx;
       }
       const r = await call('plan_set', plan && typeof plan === 'object' && !Array.isArray(plan) ? { ...plan, cwd } : plan);

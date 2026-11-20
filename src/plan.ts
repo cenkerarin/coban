@@ -11,13 +11,15 @@ export type PlanNode = {
   files?: string[];               // files it will write (only used for the conflict warning)
   worktree?: boolean | string;    // true or a branch name (spawn --worktree[=branch])
   verify?: string;
+  cwd?: string;                   // where this worker runs (absolute, ~/…, or relative to the plan's cwd); default: the plan's
   ctx?: string[];                 // applied by the CLI (snippets into task) before the plan reaches the hub
 };
 export type Plan = { title: string; nodes: PlanNode[]; cwd?: string };
 // The one plan waiting for the user's decision (hub.plan); `from` is who sent it, `seq` binds a decision to it.
 export type PendingPlan = Plan & { warnings: string[]; order: string[]; from: string; at: number; seq: number };
 export type PlanCheck = { errors: string[]; warnings: string[]; order: string[]; plan?: Plan };
-export type PlanEnv = { profiles: string[]; agents?: string[]; reserved?: string[] };
+// killed: agents killed before finishing; a node may depend on one (it waits for a respawn under that name) or be it.
+export type PlanEnv = { profiles: string[]; agents?: string[]; reserved?: string[]; killed?: string[] };
 
 export const MAX_PLAN_NODES = 40;
 const CTRL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -69,7 +71,7 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
   if (p.nodes.length > MAX_PLAN_NODES) { errors.push(`en fazla ${MAX_PLAN_NODES} düğüm`); return fail(); }
   if (p.cwd !== undefined && typeof p.cwd !== 'string') errors.push('cwd metin olmalı');
 
-  const profiles = new Set(env.profiles), agents = new Set(env.agents ?? []), reserved = new Set(env.reserved ?? []);
+  const profiles = new Set(env.profiles), agents = new Set(env.agents ?? []), reserved = new Set(env.reserved ?? []), killed = new Set(env.killed ?? []);
   const nodes: PlanNode[] = [];
   const seen = new Set<string>();
   p.nodes.forEach((x: any, i: number) => {
@@ -88,6 +90,7 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
     if (x.files !== undefined && (!isStrs(x.files) || x.files.some((f: string) => !f.trim() || CTRL.test(f)))) errors.push(`${tag}: files dosya yolu dizisi olmalı`);
     if (x.worktree !== undefined && typeof x.worktree !== 'boolean' && !(typeof x.worktree === 'string' && BRANCH_RE.test(x.worktree) && !x.worktree.includes('..'))) errors.push(`${tag}: worktree true/false ya da geçerli bir dal adı olmalı`);
     if (x.verify !== undefined && (typeof x.verify !== 'string' || !x.verify.trim())) errors.push(`${tag}: verify komut metni olmalı`);
+    if (x.cwd !== undefined && (typeof x.cwd !== 'string' || !x.cwd.trim() || CTRL.test(x.cwd))) errors.push(`${tag}: cwd dizin yolu olmalı`);
     if (x.ctx !== undefined && !isStrs(x.ctx)) errors.push(`${tag}: ctx metin dizisi olmalı`);
     nodes.push({
       id, profile: x.profile, task: x.task,
@@ -95,13 +98,14 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
       ...(isStrs(x.files) && x.files.length ? { files: x.files } : {}),
       ...(x.worktree ? { worktree: x.worktree } : {}),
       ...(typeof x.verify === 'string' && x.verify.trim() ? { verify: x.verify } : {}),
+      ...(typeof x.cwd === 'string' && x.cwd.trim() ? { cwd: x.cwd.trim() } : {}),
     });
   });
   if (errors.length) return fail();
 
   for (const n of nodes) for (const d of n.after ?? []) {
     if (d === n.id) errors.push(`${n.id}: kendine bağımlı (after)`);
-    else if (!seen.has(d) && !agents.has(d)) errors.push(`${n.id}: after "${d}" ne planda ne de mevcut bir agent`);
+    else if (!seen.has(d) && !agents.has(d) && !killed.has(d)) errors.push(`${n.id}: after "${d}" ne planda ne de mevcut bir agent`);
   }
   if (errors.length) return fail();
   const order = topoOrder(nodes);

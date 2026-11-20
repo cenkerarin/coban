@@ -175,9 +175,11 @@ const usageBarSegs = (u: AccountUsage[], room: number): { segs: Seg[]; len: numb
   for (const a of u) {
     const pct = Math.max(0, a.pct5h || 0);
     const n = Math.round(clamp(pct, 0, 1) * bw);
-    const col = a.limited ? '1;38;5;203' : pct > 0.8 ? '1;38;5;214' : GOLD;
+    const col = a.limited ? '1;38;5;203' : Math.max(pct, a.pct7d ?? 0) > 0.8 ? '1;38;5;214' : GOLD;
     const known = a.limit5h > 0; // non-Claude accounts have no usage logs
-    const label = `${a.profileId} `, tail = ` ${known ? Math.round(pct * 100) + '%' : '?'}${a.limited ? '⧗' : ''}`;
+    // the weekly %, when the server reports it and it is the tighter one (≥ 5h % or ≥ 80%), follows as "·h54%"
+    const wk = a.pct7d !== null && a.pct7d !== undefined && (a.pct7d >= pct || a.pct7d >= 0.8) ? `·h${Math.round(a.pct7d * 100)}%` : '';
+    const label = `${a.profileId} `, tail = ` ${known ? Math.round(pct * 100) + '%' : '?'}${wk}${a.limited ? '⧗' : ''}`;
     const w = label.length + bw + tail.length + 2;
     if (len + w > room) break;
     segs.push([label, DIM], ['▰'.repeat(n), col], ['▱'.repeat(bw - n), '38;5;238'], [tail + '  ', a.limited ? col : '38;5;250']);

@@ -176,6 +176,11 @@ export const DEFAULT_CONFIG: Config = {
 
 const expand = (v: string) => v.replace(/^~(?=\/|$)/, os.homedir());
 
+// Identity of the config file's current contents (null when missing): a change means it must be read again.
+export function configStamp(): string | null {
+  try { const st = fs.statSync(CONFIG_PATH); return `${st.mtimeMs}:${st.size}:${st.ino}`; } catch { return null; }
+}
+
 export function loadConfig(): Config {
   if (!fs.existsSync(CONFIG_PATH)) {
     fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true });

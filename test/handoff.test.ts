@@ -18,7 +18,7 @@ assert.ok(!limitBanner('the doc says: usage limit reached'), 'mid-sentence');
 assert.ok(!limitBanner('  grep -n "rate limit" src/x.ts'), 'tool output');
 assert.ok(!limitBanner('"You\'ve hit your usage limit"'), 'quoted');
 assert.ok(!limitBanner('[You\'ve hit your usage l*mit]'), 'masked');
-assert.ok(!limitBanner('You\'ve hit your usage limit\na\nb\nc\nd'), 'banner scrolled away from the bottom');
+assert.ok(!limitBanner('You\'ve hit your usage limit\na\nb\nc\nd\ne\nf'), 'banner scrolled away from the bottom');
 assert.ok(!limitBanner('» You\'ve hit your usage limit'), 'quoted handoff screen');
 const masked = maskLimitText("You've hit your usage limit\n5-hour limit reached\nrate limit\nout of extra usage");
 assert.ok(!/limit/i.test(masked), masked);
@@ -35,7 +35,7 @@ const cfg: Config = {
     { id: 'a2', title: 'A2', cmd: sh('sleep 30'), promptArg: '' },
     { id: 'x', title: 'other kind', cmd: 'sleep 30', promptArg: '' },
     // Injection: limit words in a prompt echo, mid-sentence, in tool output, and a real-looking banner that scrolled up.
-    { id: 'inj', title: 'INJ', cmd: `/bin/sh -c 'echo "> You have hit your usage limit"; echo "the doc says: usage limit reached"; echo "  grep -n rate limit src/x.ts"; ${BANNER}; echo step 2; echo step 3; echo step 4; echo step 5; sleep 30'`, promptArg: '' },
+    { id: 'inj', title: 'INJ', cmd: `/bin/sh -c 'echo "> You have hit your usage limit"; echo "the doc says: usage limit reached"; echo "  grep -n rate limit src/x.ts"; ${BANNER}; echo step 2; echo step 3; echo step 4; echo step 5; echo step 6; echo step 7; sleep 30'`, promptArg: '' },
     { id: 'inj2', title: 'INJ2', cmd: '/bin/sh -c "sleep 30"', promptArg: '' },
     // Failed spawn: the only eligible target exits at once.
     { id: 'e1', title: 'E1', cmd: `env sh -c '${BANNER}; sleep 30'`, promptArg: '' },

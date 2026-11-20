@@ -103,7 +103,8 @@ On first start coban writes `~/.config/coban/config.json` and only offers what i
 `opencode` and `cursor-agent` that are on your `PATH`. A plain `claude` login (`~/.claude`) becomes profile `h1`.
 Add more Claude accounts with `coban account add` (run it while the app is closed): it opens `claude` for the next
 free profile (`h2`, `h3`...) in its own `~/.claude-hesapN` dir, you log in in the browser and type `/exit`, and the
-profile is written to the config. Restart coban to see it. Edit the file any time, see Config below.
+profile is written to the config. Edit the file any time (see Config below): coban re-reads it before the next
+spawn, so a changed model or a new profile applies without a restart (running agents keep theirs).
 
 Note: the prompts coban gives the orchestrator and workers, and `coban --help`, are currently in Turkish.
 
@@ -174,9 +175,19 @@ Config: `"notify": false` turns it off, `"notifyDelay": 30` changes the delay (s
 
 `coban usage` (and the bars in the status bar) read each Claude profile's session logs
 (`$CLAUDE_CONFIG_DIR/projects/**/*.jsonl`) and sum input + output + cache-creation tokens over 5 hours and 7 days.
-The percentage is against the profile's `limit5h`; plans don't publish a token number, so the 5M default is a guess —
-tune it per account. The orchestrator is told to give new work to the least-spent account.
+When Claude Code has cached the server's own numbers (`cachedUsageUtilization` in `$CLAUDE_CONFIG_DIR/.claude.json`,
+the figures behind `/usage`), those are shown instead: the real 5-hour **and weekly** percentages and reset times
+(`5s 98%  reset 19:00  hafta 54% (reset Pzt 06:00)`); the highest scoped weekly limit (e.g. Opus-only) counts.
+Otherwise the percentage is an estimate against the profile's `limit5h` (marked `tahmin`); plans don't publish a token
+number, so the 5M default is a guess — tune it per account. Accounts are ordered by the tighter of the two windows,
+and the orchestrator is told to give new work to the least-spent account.
 
+An account is `LİMİTLİ` (with which window and when it opens) when an agent showed a limit banner, its logs end in an
+unanswered limit error (`apiError: usage_limit_reached`), or the server reports ≥100% for 5 hours or the week.
+
+A worker counts as `limited` on its limit banner (including Claude Code's lower-priority wait, "Working at lower
+priority · waiting for capacity", which keeps a spinner going), on a limit error in its own session log, or when its
+account is full on the server and its log has been silent for 90 s while it looks busy.
 When a worker hits a usage limit, coban **hands its task off** to the least-spent account of the same kind: the new
 worker gets the original task plus the old worker's last screen, undelivered mail follows it, and the board and the
 orchestrator are told.
@@ -200,7 +211,9 @@ so coban keeps running the unmodified Claude Code with your own login.
 
 ## Agents talking
 
-- **Direct messages** (`coban post <id>`) are typed into the recipient's terminal once it is idle.
+- **Direct messages** (`coban post <id>`) are typed into the recipient's terminal once it is idle. A one-line slash
+  command from you or the orchestrator (`coban send w "/model claude-opus-5-5"`) is typed as-is and on its own, so the
+  CLI runs it; from a worker it stays an ordinary message.
 - **The board** (`coban post all`) is for things everyone should know — changed interfaces, who is on which file,
   decisions. Notes are pulled, not pushed: `coban inbox` returns each note once, and workers are told to check it
   after every major step and before editing shared files, so idle agents aren't woken (and billed) for every note.
@@ -213,8 +226,11 @@ so coban keeps running the unmodified Claude Code with your own login.
 Three `coban spawn` flags let the orchestrator hand off sequencing, isolation and checking to coban itself:
 
 - **`--after id1,id2`** queues the spawn. It starts once every listed agent is done: idle or exited after having
-  worked, with its verify gate passed (or given up), or killed. `coban agents` lists queued spawns as
-  `kuyrukta (bekliyor: …)`; `coban kill <id>` cancels one. Dependencies may themselves be queued (chains).
+  worked, with its verify gate passed (or given up). A worker **killed before it was done is not done**: its
+  dependents keep waiting (the orchestrator is told) until an agent spawned again under the same `--name` finishes;
+  one killed after finishing still counts. A limit handoff moves the dependency to the `-devir` worker.
+  `coban agents` lists queued spawns as `kuyrukta (bekliyor: …)`; `coban kill <id>` cancels one (its own dependents
+  then wait too). Dependencies may themselves be queued (chains).
 - **`--worktree[=branch]`** creates a git worktree next to the repo (`<repo>-<id>`, branch `coban/<id>` unless
   named; an existing branch is checked out) and starts the worker there, so two workers can edit the same files.
   `coban kill <id> --rm-worktree` removes it afterwards — only when it has no uncommitted changes; the branch is
@@ -246,8 +262,11 @@ coban plan --show           # one-line summary of the pending plan
   { "id": "docs", "profile": "h2", "task": "HEDEF: …", "after": ["api", "ui"], "verify": "npm test" } ] }
 ```
 
-Every node takes the `coban spawn` options as fields (`after`, `worktree`, `verify`; `ctx` is pasted into the task by
-the CLI, like `--ctx`). coban rejects a plan with a duplicate/invalid/taken id, an unknown profile, or an `after` that
+Every node takes the `coban spawn` options as fields (`after`, `worktree`, `verify`, `cwd`; `ctx` is pasted into the
+task by the CLI, like `--ctx`). `cwd` is the node's working directory (absolute, `~/…`, or relative to where `coban plan`
+ran); without it the worker starts where `coban plan` ran — start workers in the repo they work on, since a CLI opened
+in an untrusted folder (e.g. home) stops at its "trust this folder" question. A node whose `cwd` doesn't exist is
+reported as not started. coban rejects a plan with a duplicate/invalid/taken id, an unknown profile, or an `after` that
 is neither in the plan nor an existing agent or that forms a cycle. It **warns** when two nodes list the same file (or
 a directory and a file in it) in `files`, neither runs after the other (also transitively), and neither has its own
 worktree. One plan is pending at a time; a new one replaces it. While it waits, the graph column shows it under the

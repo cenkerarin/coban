@@ -9,7 +9,8 @@ const { Terminal } = xterm;
 export type Status = 'starting' | 'working' | 'blocked' | 'limited' | 'error' | 'idle' | 'exited';
 export type Role = 'orchestrator' | 'worker' | 'manual';
 
-export type Msg = { id: number; from: string; to: string; text: string; ts: number; delivered: boolean };
+// raw: typed as-is, alone (a slash command such as /model from the user or the orchestrator), never wrapped or batched.
+export type Msg = { id: number; from: string; to: string; text: string; ts: number; delivered: boolean; raw?: boolean };
 
 // Screen heuristics. Checked against the bottom of the visible screen.
 const BLOCKED = /Do you want to (proceed|make this edit|create|allow|run)|Would you like to (run|make|proceed|allow)|Allow (this|command|once)|Approve\b.*\?|Press enter to confirm|trust (this|the files in this) folder|Do you trust/i;
@@ -18,9 +19,14 @@ const YN = /\(y\/n\)|\[y\/N\]|\[Y\/n\]/;
 // A CLI's own limit banner: a short line of its own, optionally behind one bullet/box glyph, sitting in the last few
 // non-chrome lines of the screen (just above the idle prompt). Line-anchored on purpose: the same words inside a task
 // text, a prompt echo ('> …'), a quote or mid-sentence tool output must never trigger a handoff.
-const LIMIT_BANNER = /^\s{0,4}(?:[⎿●•✻*·]\s{0,4})?(?:(?:Claude(?: AI)? )?usage limit reached|(?:5-hour|weekly|session|daily|opus|sonnet) limit reached|You(?:'|’)?ve (?:hit|reached) your (?:\w+[ -])?(?:usage )?limit|You have (?:hit|reached) your (?:\w+[ -])?(?:usage )?limit|You(?:'|’)re out of (?:credits|extra usage))(?:\s*$|[\s.!,:;|∙·–—(-])/i;
+// Seen in Claude Code 2.1.x: "You've hit your session limit · resets 6:30pm (Europe/Istanbul)", "…your weekly limit…",
+// "…your 5-hour limit…", "Opus weekly limit reached", and the lower-priority wait it can switch to at a limit
+// ("Working at lower priority · waiting for capacity", "Continuing now at lower priority until …", "new messages wait for
+// your usage limit to reset"): the agent then sits behind a spinner, which used to look like 'working'.
+const LIMIT_BANNER = /^\s{0,4}(?:[⎿●•✻*·]\s{0,4})?(?:(?:Claude(?: AI)? )?usage limit reached|(?:(?:5-hour|weekly|session|daily|opus|sonnet|fable)\s+){1,2}limit reached|You(?:'|’)?ve (?:hit|reached) your (?:[\w-]+ ){0,3}(?:usage )?limit|You have (?:hit|reached) your (?:[\w-]+ ){0,3}(?:usage )?limit|You(?:'|’)re out of (?:credits|extra usage)|(?:Working|Continuing now) at lower priority|Lower priority until|[^\n]{0,40}new messages wait for your usage limit to reset)(?:\s*$|[\s.!,:;|∙·–—(-])/i;
 const LIMIT_CHROME = /^\s*([─━═╌┄\-]{8,}|[╭╰│┃].*|❯.*|>.*|[⏵►▶]{2}.*|\? for shortcuts.*)$/;
-const LIMIT_TAIL_LINES = 4;
+const LOW_PRIORITY_WAIT = /(?:Working|Continuing now) at lower priority|waiting for (?:spare )?capacity/i;
+const LIMIT_TAIL_LINES = 6; // room for a custom status line or two under the prompt box
 // Broad form, only for masking quoted screen text (handoff tasks) so it can't re-trigger a limit in the new worker.
 const LIMIT_WORDS = /(?:(?:usage|rate) limit|limit reached|(?:hit|reached) your[^\n]{0,24}?limit|out of (?:credits|extra usage))/gi;
 
@@ -107,6 +113,7 @@ export class Agent extends EventEmitter {
   error = '';           // the error line while status is 'error'
   errorNotified = '';   // last error line already reported to the orchestrator/user
   briefed = false;      // has received the coban worker brief
+  limitHint: { kind: string; resetAt: number | null; why: string } | null = null; // set by Hub.checkLimits
   handedOff = false;    // hit a limit and its task was already handed to another account (hub.handoff)
 
   constructor(o: { id: string; profile: Profile; role: Role; task: string; cwd: string; cmd: string; env: Record<string, string>; cols: number; rows: number }) {
@@ -155,7 +162,9 @@ export class Agent extends EventEmitter {
     const tail = this.screenText(18);
     let next: Status;
     const err = BUSY.test(tail) ? null : agentError(tail);
-    if (limitBanner(tail) && !BUSY.test(tail)) next = 'limited';
+    // A spinner normally means the banner is stale (work resumed after a reset), except the lower-priority wait, which
+    // keeps one going at the limit. limitHint: the hub's log/server check (Hub.checkLimits) found this agent limited.
+    if ((limitBanner(tail) && (!BUSY.test(tail) || LOW_PRIORITY_WAIT.test(tail))) || this.limitHint) next = 'limited';
     else if (err) next = 'error';
     else if (waitingForAnswer(tail)) next = 'blocked';
     // A visible "esc to interrupt" means real work, even right after launch (workers get their task as an argv

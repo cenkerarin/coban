@@ -51,16 +51,40 @@ test('verify gives up after verifyTries and tells the orchestrator', async () =>
   hub.cfg.verifyTries = 3;
 });
 
-test('queue: a killed dependency counts as done; a queued spawn can be cancelled', async () => {
+test('queue: a worker killed before finishing is NOT done — dependents wait until one of that name finishes', async () => {
   const dir = tmp();
   hub.spawn({ profile: 'fake', role: 'worker', name: 'k', task: 'iş', cwd: dir });
   hub.enqueue({ profile: 'fake', name: 'k2', task: 'x', cwd: dir, after: ['k'] });
   hub.enqueue({ profile: 'fake', name: 'k3', task: 'x', cwd: dir, after: ['k2'] });
+  hub.enqueue({ profile: 'fake', name: 'k4', task: 'x', cwd: dir, after: ['k3'] });
   hub.kill('k3');
   assert.ok(!hub.queue.some((j) => j.id === 'k3'), 'cancelled');
-  hub.kill('k');
-  await until(() => hub.agents.has('k2'), 3000);
-  assert.ok(!hub.agents.has('k3'));
+  assert.ok(!hub.depDone('k3'), 'a cancelled queue entry is not done either');
+  hub.kill('k');                                   // still working: killed unfinished
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.ok(!hub.agents.has('k2'), 'dependent of a killed worker must not start');
+  assert.ok(!said('user', 'k2 kuyruktan başlatıldı'), 'no false "started from the queue" notice');
+  assert.ok(said('user', 'k bitmeden kapatıldı; ona bağlı k2 kuyrukta bekliyor'));
+  assert.ok(hub.queue.some((j) => j.id === 'k2'));
+  // still accepted as a dependency while it waits for a respawn
+  assert.equal(hub.enqueue({ profile: 'fake', name: 'k5', task: 'x', cwd: dir, after: ['k'] }), 'k5');
+
+  hub.spawn({ profile: 'fake', role: 'worker', name: 'k', task: 'yeniden', cwd: dir });   // same --name
+  assert.ok(!hub.depDone('k'), 'the respawned one has to finish first');
+  await until(() => hub.agents.has('k2') && hub.agents.has('k5'), 10000);
+  assert.ok(said('user', 'k2 kuyruktan başlatıldı (k bitti)'));
+  assert.ok(hub.queue.some((j) => j.id === 'k4'), 'k4 still waits on the cancelled k3');
+
+  // killed after it had finished (idle after working): done, its dependents run
+  await until(() => hub.depDone('k2'), 10000);
+  hub.enqueue({ profile: 'fake', name: 'k6', task: 'x', cwd: dir, after: ['k2'] });
+  await until(() => hub.agents.has('k6'), 5000);
+  hub.enqueue({ profile: 'fake', name: 'k7', task: 'x', cwd: dir, after: ['k5'] });
+  await until(() => hub.depDone('k5'), 10000);
+  hub.kill('k5');
+  assert.ok(hub.depDone('k5') && !hub.killed.has('k5'), 'finished then killed still counts as done');
+  await until(() => hub.agents.has('k7'), 5000);
+  for (const id of ['k4']) hub.kill(id);
 });
 
 test('worktree: own dir and branch; kill --rm-worktree removes a clean one, keeps a dirty one', async () => {

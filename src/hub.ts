@@ -1,12 +1,13 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { notify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, DEFAULT_SOCK, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, type ApprovalRule, type Config, type Profile } from './config.ts';
-import { agentBreakdown, agentTokens, allUsage, buildCost, forecast, isClaude, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, type ApprovalRule, type Config, type Profile } from './config.ts';
+import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, type Job, type Queued } from './orch.ts';
@@ -61,6 +62,8 @@ export function describeRequest(method: string, p: any): string[] {
 }
 
 // Ids an agent can never get: they name the human, the board, coban itself and unauthenticated callers.
+// One-line slash command: "/model claude-opus-5-5", "/compact", "/clear".
+const SLASH_CMD = /^\s*\/[a-z][\w:-]*(?:[ \t][^\n]*)?\s*$/i;
 const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
@@ -88,8 +91,8 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban spawn <profil> "<görev>" [--name ad] [--cwd dizin] [--ctx yer]...
                                        --ctx "dosya#sembol1,sembol2" | "dosya:10-80" | "dosya": o kodu satır numaralı olarak görevin içine ekler
                                        --after id1,id2: onlar bitince başlar (kuyruk) · --worktree[=dal]: ayrı git worktree'de çalışır · --verify "<komut>": işçi durunca coban komutu koşar, başarısızsa çıktıyı işçiye geri yollar
-  coban plan <plan.json | ->            görev grafiğini kullanıcı onayına sunar; JSON: {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","ctx":["dosya#sembol"]}]} (after/files/worktree/verify/ctx isteğe bağlı) · coban plan --show
-  coban send <id> "<mesaj>" [--ctx yer]...   meşgulse boşalınca iletilir
+  coban plan <plan.json | ->            görev grafiğini kullanıcı onayına sunar; JSON: {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","cwd":"dizin","ctx":["dosya#sembol"]}]} (after/files/worktree/verify/cwd/ctx isteğe bağlı; cwd verilmezse senin dizinin — işçiyi işin repo'sunda aç, ev klasöründe "trust this folder" sorusunda takılır) · coban plan --show
+  coban send <id> "<mesaj>" [--ctx yer]...   meşgulse boşalınca iletilir; tek satırlık "/komut" (ör. "/model claude-opus-5-5") işçinin CLI'ına olduğu gibi yazılır
   coban wait [id...] [--timeout 600]   bir işçi durunca veya sana mesaj gelince döner
   coban read <id> [--lines 20]         işçinin ekranının son satırları (arayüz süsleri ayıklanmış)
   coban approvals                      izin bekleyen agent'lar: soru, komut/dosya, seçenekler
@@ -98,7 +101,7 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban post all "<not>"               ORTAK KUTU: herkesin göreceği kısa not (karar, arayüz/şema değişikliği, kim hangi dosyada)
   coban inbox                          sana gelen mesajlar + ortak kutudaki yeni notlar (yalnızca okumadıkların)
   coban board [--limit 20]             ortak kutunun son notları (yeni katılan biri için)
-  coban usage                          hesap başına kullanım: 5 saatlik %, 7 günlük token, reset; en az harcayan başta
+  coban usage                          hesap başına kullanım: 5 saatlik % ve HAFTALIK % (sunucu verisi), reset; en az harcayan başta. Haftalık %90+ hesaba iş verme
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
   coban kill <id> [--rm-worktree]  ·  coban post user "<mesaj>"
 
@@ -175,6 +178,15 @@ export function compactScreen(text: string, lines: number): string {
   return out.slice(-lines).join('\n');
 }
 
+// A plan node's own cwd (absolute, ~/…, or relative to the plan's cwd). It must exist: a worker started somewhere
+// unexpected (say the home folder) stalls on the CLI's "trust this folder" question.
+export function nodeCwd(cwd: string | undefined, base: string | undefined): string | undefined {
+  if (!cwd) return base;
+  const abs = path.resolve(base ?? process.cwd(), cwd.replace(/^~(?=\/|$)/, os.homedir()));
+  if (!fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`cwd yok: ${abs}`);
+  return abs;
+}
+
 export class Hub extends EventEmitter {
   cfg: Config;
   agents = new Map<string, Agent>();
@@ -199,6 +211,8 @@ export class Hub extends EventEmitter {
   jobs = new Map<string, Job>();                   // worker → worktree / verify gate (spawn --worktree / --verify)
   queue: Queued[] = [];                            // spawns waiting for other agents (spawn --after)
   worked = new Set<string>();                      // agents that have been 'working' at least once
+  killed = new Set<string>();                      // ids killed before they were done: `--after` on them keeps waiting
+                                                   // until an agent of the same name is spawned again and finishes
   private msgSeq = 0;
   private server?: net.Server;
   // Caller identity comes from a secret, never from a name the caller states: every agent gets its own random token
@@ -215,11 +229,42 @@ export class Hub extends EventEmitter {
   constructor(cfg: Config) {
     super();
     this.cfg = cfg;
-    setInterval(() => { for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog(); }, 400).unref();
+    let n = 0;
+    setInterval(() => {
+      if (++n % 25 === 0) this.checkLimits();   // ~10 s: reads session logs, keep it off the 400 ms path
+      for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog();
+    }, 400).unref();
     this.on('change', () => this.drainQueue());
   }
 
+  // ── config reload: the file (~/.config/coban/config.json) is re-read whenever it changed, before anything that picks a
+  // profile (spawn, queue, plan, usage). Running agents keep the profile they started with. Only for a hub built from
+  // the file (`watchConfig`, done by the CLI); a hub given a config object (tests, scripts) keeps it.
+  private cfgStamp: string | null = null;
+  private cfgWatch = false;
+  watchConfig() { this.cfgWatch = true; this.cfgStamp = configStamp(); }
+  refreshConfig(): boolean {
+    if (!this.cfgWatch) return false;
+    const st = configStamp();
+    if (!st || st === this.cfgStamp) return false;
+    this.cfgStamp = st;
+    let fresh: Config;
+    try {
+      fresh = loadConfig();
+      if (!Array.isArray(fresh.profiles) || !fresh.profiles.length) throw new Error('profiles boş');
+    } catch (e: any) {
+      try { this.post('coban', 'user', `config yeniden okunamadı (${e?.message ?? e}); önceki ayarlar geçerli`); } catch {}
+      return false;
+    }
+    for (const k of Object.keys(this.cfg)) if (!(k in fresh)) delete (this.cfg as any)[k];
+    Object.assign(this.cfg, fresh);   // in place: the TUI and closures hold this object
+    this.emit('config');
+    this.emit('change');
+    return true;
+  }
+
   profile(id: string): Profile {
+    this.refreshConfig();
     const p = this.cfg.profiles.find((x) => x.id === id);
     if (!p) throw new Error(`bilinmeyen profil: ${id} (var olanlar: ${this.cfg.profiles.map((x) => x.id).join(', ')})`);
     return p;
@@ -238,6 +283,7 @@ export class Hub extends EventEmitter {
     const p = this.profile(o.profile);
     checkVerify(o.verify, this.cfg.verifyAllow);
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id));
+    this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
     const token = newToken();
     const launch = launchFor(p);
     const parts = [p.cmd, ...launch.args];
@@ -336,6 +382,34 @@ export class Hub extends EventEmitter {
     return a;
   }
 
+  // ── limit check beyond the screen: Claude Code logs a limit error into the session (apiError usage_limit_reached)
+  // and caches the server's utilization in <config dir>/.claude.json. Either one marks the agent limited (Agent.tick
+  // reads limitHint), so a limit is caught even when no banner shows (e.g. a lower-priority wait behind a spinner):
+  //  · log: an unanswered limit error in the agent's own session log since it started;
+  //  · server: its account is at ≥100% (5h or weekly) and the agent, 'working', hasn't logged anything for limitStallMs.
+  limitStallMs = 90_000;
+  checkLimits(now = Date.now()) {
+    const srv = new Map<string, AccountUsage>();
+    const account = (p: Profile) => {
+      if (!srv.has(p.id)) srv.set(p.id, applyLimits(profileUsageBase(p), serverUsage(p), null, now));
+      return srv.get(p.id)!;
+    };
+    for (const a of this.agents.values()) {
+      if (a.status === 'exited' || !isClaude(a.profile)) continue;
+      let hint: Agent['limitHint'] = null;
+      try {
+        const hit = agentLimit(a.profile, a.cwd, a.startedAt, now);
+        if (hit) hint = { kind: hit.kind, resetAt: hit.resetsAt, why: 'log' };
+        else if (a.status === 'working' || a.status === 'limited') {
+          const u = account(a.profile);
+          const age = agentLogAge(a.profile, a.cwd, a.startedAt, now) ?? now - a.startedAt;
+          if (u.limited && u.limitKind && age >= this.limitStallMs) hint = { kind: u.limitKind, resetAt: u.limitResetAt, why: 'server' };
+        }
+      } catch {}
+      if (JSON.stringify(hint) !== JSON.stringify(a.limitHint)) { a.limitHint = hint; a.tick(); }
+    }
+  }
+
   // ── watchdog: a worker 'working' with an unchanged screen for stuckMinutes is reported once ──
   private watches = new Map<string, Watch>();
   get stuckMs() { return Math.max(0, this.cfg.stuckMinutes ?? 8) * 60_000; }
@@ -383,10 +457,16 @@ export class Hub extends EventEmitter {
   kill(id: string, opts: { removeWorktree?: boolean } = {}): string | undefined {
     if (!this.agents.has(id) && this.queue.some((j) => j.id === id)) {
       this.queue = this.queue.filter((j) => j.id !== id);
+      this.killed.add(id);   // dropped before it ever ran: not done either
       this.emit('change');
       return;
     }
     const a = this.get(id);
+    // Killed unfinished ≠ done: whatever waits on it keeps waiting (see depDone). A worker that had already finished
+    // (or exited by itself, e.g. the auto-removal after a clean exit) still counts as done.
+    const finished = this.depDone(id);
+    if (finished) this.killed.delete(id); else this.killed.add(id);
+    const waiting = finished ? [] : this.queue.filter((j) => j.after.includes(id)).map((j) => j.id);
     this.finalizeCost(a, 'kapatıldı');
     a.kill();
     for (const [t, x] of this.tokens) if (x === id) this.tokens.delete(t);
@@ -401,6 +481,12 @@ export class Hub extends EventEmitter {
     this.agents.delete(id);
     this.order = this.order.filter((x) => x !== id);
     if (this.focus === id) this.focus = this.order[0] ?? '';
+    if (waiting.length) {
+      try {
+        this.post('coban', this.orchestratorId || 'user', `${id} bitmeden kapatıldı; ona bağlı ${waiting.join(', ')} kuyrukta bekliyor. ` +
+          `Aynı adla yeniden başlat (\`coban spawn … --name ${id}\`) ya da bekleyenleri \`coban kill <id>\` ile kuyruktan çıkar.`);
+      } catch {}
+    }
     this.emit('change');
     return note;
   }
@@ -410,7 +496,7 @@ export class Hub extends EventEmitter {
   enqueue(o: { profile: string; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; after: string[] }): string {
     const p = this.profile(o.profile);
     checkVerify(o.verify, this.cfg.verifyAllow);
-    for (const d of o.after) if (!this.agents.has(d) && !this.queue.some((j) => j.id === d)) throw new Error(`agent yok: ${d}`);
+    for (const d of o.after) if (!this.agents.has(d) && !this.queue.some((j) => j.id === d) && !this.killed.has(d)) throw new Error(`agent yok: ${d}`);
     const id = this.newId(o.name || p.id);
     this.queue.push({ id, after: o.after, spawn: { profile: o.profile, task: o.task, cwd: o.cwd, worktree: o.worktree, verify: o.verify } });
     queueMicrotask(() => this.emit('change'));
@@ -420,7 +506,7 @@ export class Hub extends EventEmitter {
   depDone(id: string): boolean {
     if (this.queue.some((j) => j.id === id)) return false;
     const a = this.agents.get(id);
-    if (!a) return true;
+    if (!a) return !this.killed.has(id);
     if (!(a.status === 'exited' || (a.status === 'idle' && this.worked.has(id)))) return false;
     const st = this.jobs.get(id)?.verify ? this.jobs.get(id)!.verifyState : 'pass';
     return st === 'pass' || st === 'gaveup';
@@ -446,7 +532,8 @@ export class Hub extends EventEmitter {
   private planSeq = 0;
 
   private planEnv() {
-    return { profiles: this.cfg.profiles.map((p) => p.id), agents: [...this.agents.keys(), ...this.queue.map((j) => j.id)], reserved: [...RESERVED_IDS] };
+    this.refreshConfig();
+    return { profiles: this.cfg.profiles.map((p) => p.id), agents: [...this.agents.keys(), ...this.queue.map((j) => j.id)], reserved: [...RESERVED_IDS], killed: [...this.killed] };
   }
 
   setPlan(raw: unknown, from = 'user'): { title: string; n: number; warnings: string[]; replaced?: string } {
@@ -474,8 +561,8 @@ export class Hub extends EventEmitter {
     for (const id of chk.order) {
       const n = by.get(id)!;
       const worktree: string | true | undefined = n.worktree === true ? true : typeof n.worktree === 'string' ? n.worktree : undefined;
-      const o = { profile: n.profile, task: n.task, name: n.id, cwd: pl.cwd, worktree, verify: n.verify };
       try {
+        const o = { profile: n.profile, task: n.task, name: n.id, cwd: nodeCwd(n.cwd, pl.cwd), worktree, verify: n.verify };
         if (n.after?.length) { this.enqueue({ ...o, after: n.after }); queued.push(`${id} (← ${n.after.join(', ')})`); }
         else { this.spawn({ ...o, role: 'worker' }); started.push(id); }
       } catch (e: any) { failed.push(`${id}: ${e?.message ?? e}`); }
@@ -571,8 +658,12 @@ export class Hub extends EventEmitter {
     }
     else {
       const a = this.get(to);
+      // A slash command (`coban send w "/model opus"`) from the user or the orchestrator goes to the CLI as typed: wrapped
+      // in the "[coban mesajı …]" header it would be an ordinary chat message. Busy → it waits like any mail and is
+      // then typed on its own once the agent is idle. Workers can't send one (it would drive another agent's CLI).
+      if (SLASH_CMD.test(text) && this.privileged(from)) { m.raw = true; m.text = text.trim(); }
       // First coban message to an agent that never got the worker brief (opened by hand): brief it now.
-      if (!a.briefed && a.role !== 'orchestrator') {
+      else if (!a.briefed && a.role !== 'orchestrator') {
         m.text = WORKER_PREAMBLE(a.id, this.orchestratorId || from) + m.text;
         a.briefed = true;
       }
@@ -584,9 +675,13 @@ export class Hub extends EventEmitter {
   }
 
   private flushInbox(a: Agent) {
-    const pending = a.inbox.filter((m) => !m.delivered);
+    let pending = a.inbox.filter((m) => !m.delivered);
     if (!pending.length || a.exitCode !== null) return;
+    // a raw command goes alone; otherwise the mail up to the next raw one goes as one batch (the rest at the next idle)
+    const cut = pending.findIndex((m) => m.raw);
+    pending = cut === 0 ? pending.slice(0, 1) : cut > 0 ? pending.slice(0, cut) : pending;
     for (const m of pending) m.delivered = true;
+    if (pending[0].raw) { a.deliver(pending[0].text); return; }
     a.deliver(pending.map((m) => `[coban mesajı · ${m.from} → ${m.to}] ${m.text}`).join('\n\n'));
   }
 
@@ -628,7 +723,7 @@ export class Hub extends EventEmitter {
   takeInbox(id: string): Msg[] {
     if (id === 'user') return [];
     const a = this.get(id);
-    const pending = a.inbox.filter((m) => !m.delivered);
+    const pending = a.inbox.filter((m) => !m.delivered && !m.raw);   // raw commands are typed into the CLI, not read
     for (const m of pending) m.delivered = true;
     return pending;
   }
@@ -643,7 +738,7 @@ export class Hub extends EventEmitter {
         .map((id) => this.agents.get(id))
         .filter((a): a is Agent => !!a && SETTLED.includes(a.status) && a.settledSeq > (seen.get(a.id) ?? 0));
       const gone = ids.filter((id) => !this.agents.has(id));
-      const mail = caller !== 'user' && this.agents.has(caller) ? this.agents.get(caller)!.inbox.some((m) => !m.delivered) : false;
+      const mail = caller !== 'user' && this.agents.has(caller) ? this.agents.get(caller)!.inbox.some((m) => !m.delivered && !m.raw) : false;
       if (!settled.length && !mail && !gone.length) return null;
       for (const a of settled) seen.set(a.id, a.settledSeq);
       return {
@@ -728,6 +823,7 @@ export class Hub extends EventEmitter {
     const pending = a.inbox.filter((m) => !m.delivered);
     const job = this.jobs.get(a.id);
     if (job) this.jobs.set(b.id, { ...job, verifyState: undefined }); // worktree and verify gate follow the task
+    for (const j of this.queue) j.after = j.after.map((d) => (d === a.id ? b.id : d)); // so do `--after` dependents
     try { this.kill(a.id); } catch {}
     for (const m of pending) { m.to = b.id; b.inbox.push(m); } // undelivered mail follows the task
     const note = `${a.id} ${crash ? 'çökmesi nedeniyle' : 'limitten'} ${target.profileId} hesabına devredildi → ${b.id}`;
@@ -791,7 +887,7 @@ export class Hub extends EventEmitter {
   }
 
   // Per-account usage, least spent first (for `coban usage` and the TUI).
-  usage(): AccountUsage[] { return allUsage(this.cfg, this.limitedAt); }
+  usage(): AccountUsage[] { this.refreshConfig(); return allUsage(this.cfg, this.limitedAt); }
 
   // Persistent session history (feed events + messages) → STATE_DIR/history.jsonl.
   record(e: HistoryEntry) { appendHistory(e); }

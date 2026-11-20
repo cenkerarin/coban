@@ -14,9 +14,17 @@ export type AccountUsage = {
   used30m: number;        // recent burn, for the time-to-limit estimate
   limit5h: number;
   pct5h: number;          // used5h / limit5h, can exceed 1; 0 when unknown
-  resetAt: number | null; // oldest message in the 5h window + 5h
-  limited: boolean;       // one of this account's agents hit a limit in the last 5h
+  resetAt: number | null; // oldest message in the 5h window + 5h (or the server's reset time when known)
+  limited: boolean;       // hit a limit: an agent showed the banner (last 5h), the logs have an unanswered limit error, or the server says ≥100%
+  // Server-side utilization Claude Code caches in <config dir>/.claude.json (cachedUsageUtilization): the real numbers
+  // behind /usage. null when absent or stale; then pct5h is the local token estimate (src 'tahmin').
+  src: 'sunucu' | 'tahmin';
+  pct7d: number | null;   // weekly (all models, or the highest scoped weekly limit such as Opus-only), 0..1+
+  resetAt7d: number | null;
+  limitKind: LimitKind | null;   // which window is full, when known
+  limitResetAt: number | null;   // when that window resets, when known
 };
+export type LimitKind = '5s' | 'haftalık' | 'diğer';
 
 export const WINDOW_5H = 5 * 3600_000;
 const WINDOW_30M = 30 * 60_000;
@@ -31,7 +39,9 @@ export const addTok = (a: Tok, b: Tok): Tok => ({ in: a.in + b.in, out: a.out + 
 export const tokTotal = (t: Tok) => t.in + t.out + t.cacheWrite;   // same definition of "spent" as AccountUsage.used*
 
 type Entry = { ts: number; tokens: number; tok: Tok };
-type FileCache = { mtime: number; size: number; entries: Map<string, Entry> };
+// A usage-limit error Claude Code logged as a synthetic assistant message (isApiErrorMessage, apiError usage_limit_reached).
+export type LimitHit = { ts: number; kind: LimitKind; resetsAt: number | null };
+type FileCache = { mtime: number; size: number; entries: Map<string, Entry>; lastReal: number; limits: LimitHit[] };
 const cache = new Map<string, FileCache>(); // keeps hub-side re-scans cheap
 
 export const isClaude = (p: Profile) => /^claude\b/.test(p.cmd.trim());
@@ -50,15 +60,32 @@ function jsonlFiles(dir: string, since: number, out: string[] = []): string[] {
   return out;
 }
 
+export function limitKindOf(rateLimitType: unknown): LimitKind {
+  const t = String(rateLimitType ?? '');
+  return /five_hour|session/.test(t) ? '5s' : /seven_day|week/.test(t) ? 'haftalık' : 'diğer';
+}
+
 // One entry per API message: Claude Code writes a line per content block, all sharing message.id.
-function readFile(f: string): Map<string, Entry> {
+function scanFile(f: string): FileCache {
   const st = fs.statSync(f);
   const c = cache.get(f);
-  if (c && c.mtime === st.mtimeMs && c.size === st.size) return c.entries;
+  if (c && c.mtime === st.mtimeMs && c.size === st.size) return c;
   const entries = new Map<string, Entry>();
+  const limits: LimitHit[] = [];
+  let lastReal = 0;
   for (const line of fs.readFileSync(f, 'utf8').split('\n')) {
-    if (!line.includes('"assistant"') || !line.includes('"usage"')) continue;
+    if (!line.includes('"assistant"')) continue;
     let d: any;
+    if (line.includes('"isApiErrorMessage":true')) {
+      try { d = JSON.parse(line); } catch { continue; }
+      const q = d.quotaLimits ?? d.apiErrorParams?.rate_limit_info;
+      if (d.type === 'assistant' && (d.apiError === 'usage_limit_reached' || (d.error === 'rate_limit' && q?.status === 'rejected'))) {
+        const ts = Date.parse(d.timestamp);
+        if (Number.isFinite(ts)) limits.push({ ts, kind: limitKindOf(q?.rateLimitType), resetsAt: typeof q?.resetsAt === 'number' ? q.resetsAt * 1000 : null });
+      }
+      continue; // synthetic: no real usage, and it is not progress
+    }
+    if (!line.includes('"usage"')) continue;
     try { d = JSON.parse(line); } catch { continue; }
     const u = d?.message?.usage;
     if (d.type !== 'assistant' || !u) continue;
@@ -66,20 +93,102 @@ function readFile(f: string): Map<string, Entry> {
     const tokens = tokTotal(tok);
     const key = d.message.id ?? d.requestId ?? d.uuid;
     const prev = entries.get(key);
-    if (!prev || tokens > prev.tokens) entries.set(key, { ts: Date.parse(d.timestamp), tokens, tok });
+    const ts = Date.parse(d.timestamp);
+    if (Number.isFinite(ts) && d.message?.model !== '<synthetic>') lastReal = Math.max(lastReal, ts);
+    if (!prev || tokens > prev.tokens) entries.set(key, { ts, tokens, tok });
   }
-  cache.set(f, { mtime: st.mtimeMs, size: st.size, entries });
-  return entries;
+  const fc = { mtime: st.mtimeMs, size: st.size, entries, lastReal, limits };
+  cache.set(f, fc);
+  return fc;
+}
+const readFile = (f: string) => scanFile(f).entries;
+
+// The newest limit error in these logs that no real answer has followed since, and whose window hasn't reset yet.
+// `since`: ignore anything older (an agent's own start). Without a reset time, a hit counts for 5h.
+function openLimit(files: string[], since: number, now: number): LimitHit | null {
+  let hit: LimitHit | null = null, real = 0;
+  for (const f of files) {
+    let c: FileCache;
+    try { c = scanFile(f); } catch { continue; }
+    real = Math.max(real, c.lastReal);
+    for (const l of c.limits) if (l.ts >= since && (!hit || l.ts > hit.ts)) hit = l;
+  }
+  if (!hit || real > hit.ts) return null;
+  if (hit.resetsAt !== null ? hit.resetsAt <= now : now - hit.ts >= WINDOW_5H) return null;
+  return hit;
+}
+
+// ── server-side utilization (Claude Code's own cache of the /usage numbers) ──
+export type ServerUsage = { at: number; pct5h: number | null; reset5h: number | null; pct7d: number | null; reset7d: number | null };
+const SERVER_MAX_AGE = WINDOW_5H;   // older than this, the 5h number says nothing any more
+const srvCache = new Map<string, { mtime: number; size: number; v: ServerUsage | null }>();
+const claudeJson = (p: Profile) => (p.env?.CLAUDE_CONFIG_DIR ? path.join(p.env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(os.homedir(), '.claude.json'));
+
+export function parseServerUsage(raw: any): ServerUsage | null {
+  const c = raw?.cachedUsageUtilization;
+  const u = c?.utilization;
+  if (!c || !u || typeof c.fetchedAtMs !== 'number') return null;
+  const t = (x: unknown) => { const n = typeof x === 'string' ? Date.parse(x) : NaN; return Number.isFinite(n) ? n : null; };
+  const pct = (x: any) => (typeof x?.utilization === 'number' ? x.utilization / 100 : null);
+  let pct5h = pct(u.five_hour), reset5h = t(u.five_hour?.resets_at);
+  let pct7d = pct(u.seven_day), reset7d = t(u.seven_day?.resets_at);
+  // Scoped weeklies (e.g. Opus-only) can fill before the overall one: the worst one counts.
+  for (const k of Object.keys(u)) {
+    if (!/^seven_day_/.test(k) || typeof u[k]?.utilization !== 'number') continue;
+    if (pct7d === null || u[k].utilization / 100 > pct7d) { pct7d = u[k].utilization / 100; reset7d = t(u[k].resets_at) ?? reset7d; }
+  }
+  for (const l of Array.isArray(u.limits) ? u.limits : []) {
+    if (typeof l?.percent !== 'number') continue;
+    const v = l.percent / 100;
+    if (l.group === 'session' && (pct5h === null || v > pct5h)) { pct5h = v; reset5h = t(l.resets_at) ?? reset5h; }
+    if (l.group === 'weekly' && (pct7d === null || v > pct7d)) { pct7d = v; reset7d = t(l.resets_at) ?? reset7d; }
+  }
+  return { at: c.fetchedAtMs, pct5h, reset5h, pct7d, reset7d };
+}
+
+export function serverUsage(p: Profile): ServerUsage | null {
+  const f = claudeJson(p);
+  try {
+    const st = fs.statSync(f);
+    const c = srvCache.get(f);
+    if (c && c.mtime === st.mtimeMs && c.size === st.size) return c.v;
+    let v: ServerUsage | null = null;
+    try { v = parseServerUsage(JSON.parse(fs.readFileSync(f, 'utf8'))); } catch {}
+    srvCache.set(f, { mtime: st.mtimeMs, size: st.size, v });
+    return v;
+  } catch { return null; }
+}
+
+// Limit error in one agent's own project logs since it started (see openLimit). null for non-Claude CLIs.
+export function agentLimit(p: Profile, cwd: string, since: number, now = Date.now()): LimitHit | null {
+  if (!isClaude(p)) return null;
+  let real = cwd;
+  try { real = fs.realpathSync(cwd); } catch {}
+  const files = [...new Set([cwd, real])].flatMap((c) => jsonlFiles(path.join(configDir(p), 'projects', encodeCwd(c)), since));
+  return openLimit(files, since, now);
+}
+
+// ms since one agent's project logs last changed (any line), or null when it has none yet.
+export function agentLogAge(p: Profile, cwd: string, since: number, now = Date.now()): number | null {
+  if (!isClaude(p)) return null;
+  let latest = 0;
+  let real = cwd;
+  try { real = fs.realpathSync(cwd); } catch {}
+  for (const c of new Set([cwd, real])) for (const f of jsonlFiles(path.join(configDir(p), 'projects', encodeCwd(c)), since)) {
+    try { latest = Math.max(latest, fs.statSync(f).mtimeMs); } catch {}
+  }
+  return latest ? now - latest : null;
 }
 
 export function profileUsage(p: Profile, limitedAt?: number, now = Date.now()): AccountUsage {
-  const limited = !!limitedAt && now - limitedAt < WINDOW_5H;
-  const base = { profileId: p.id, title: p.title, limited };
+  const banner = !!limitedAt && now - limitedAt < WINDOW_5H;
+  const base = { profileId: p.id, title: p.title, limited: banner, src: 'tahmin' as const, pct7d: null, resetAt7d: null, limitKind: null, limitResetAt: null };
   if (!isClaude(p)) return { ...base, used5h: 0, used7d: 0, used30m: 0, limit5h: 0, pct5h: 0, resetAt: null };
   const limit5h = p.limit5h ?? DEFAULT_LIMIT_5H;
   const seen = new Set<string>(); // a message can appear in several files (resumed/forked sessions)
   let used5h = 0, used7d = 0, used30m = 0, oldest5h = Infinity;
-  for (const f of jsonlFiles(path.join(configDir(p), 'projects'), now - WINDOW_7D)) {
+  const files = jsonlFiles(path.join(configDir(p), 'projects'), now - WINDOW_7D);
+  for (const f of files) {
     let entries: Map<string, Entry>;
     try { entries = readFile(f); } catch { continue; }
     for (const [id, e] of entries) {
@@ -90,13 +199,48 @@ export function profileUsage(p: Profile, limitedAt?: number, now = Date.now()): 
       if (now - e.ts < WINDOW_5H) { used5h += e.tokens; oldest5h = Math.min(oldest5h, e.ts); }
     }
   }
-  return { ...base, used5h, used7d, used30m, limit5h, pct5h: used5h / limit5h, resetAt: oldest5h === Infinity ? null : oldest5h + WINDOW_5H };
+  const est = { ...base, used5h, used7d, used30m, limit5h, pct5h: used5h / limit5h, resetAt: oldest5h === Infinity ? null : oldest5h + WINDOW_5H };
+  return applyLimits(est, serverUsage(p), openLimit(files, now - WINDOW_7D, now), now);
+}
+
+// An account's usage record with no log scan (for frequent checks that only need the server's numbers).
+export function profileUsageBase(p: Profile): AccountUsage {
+  return { profileId: p.id, title: p.title, limited: false, src: 'tahmin', pct7d: null, resetAt7d: null, limitKind: null, limitResetAt: null,
+    used5h: 0, used7d: 0, used30m: 0, limit5h: isClaude(p) ? p.limit5h ?? DEFAULT_LIMIT_5H : 0, pct5h: 0, resetAt: null };
+}
+
+// Server numbers replace the estimate where fresh (a window whose reset time has passed reads 0); the account is
+// limited when any source says so, and limitKind/limitResetAt tell which window and until when.
+export function applyLimits(u: AccountUsage, srv: ServerUsage | null, hit: LimitHit | null, now = Date.now()): AccountUsage {
+  const r: AccountUsage = { ...u };
+  if (srv && now - srv.at < SERVER_MAX_AGE) {
+    r.src = 'sunucu';
+    if (srv.pct5h !== null) {
+      const over = srv.reset5h !== null && srv.reset5h <= now;
+      r.pct5h = over ? 0 : srv.pct5h;
+      r.resetAt = over ? null : srv.reset5h ?? r.resetAt;
+    }
+    if (srv.pct7d !== null) {
+      const over = srv.reset7d !== null && srv.reset7d <= now;
+      r.pct7d = over ? 0 : srv.pct7d;
+      r.resetAt7d = over ? null : srv.reset7d;
+    }
+  } else if (srv && srv.pct7d !== null && srv.reset7d !== null && srv.reset7d > now) {
+    // stale for the 5h window, but a weekly number stays meaningful until its reset
+    r.pct7d = srv.pct7d; r.resetAt7d = srv.reset7d;
+  }
+  if (r.pct7d !== null && r.pct7d >= 1) { r.limited = true; r.limitKind = 'haftalık'; r.limitResetAt = r.resetAt7d; }
+  else if (r.src === 'sunucu' && r.pct5h >= 1) { r.limited = true; r.limitKind = '5s'; r.limitResetAt = r.resetAt; }
+  if (hit && (!r.limitKind || hit.kind === 'haftalık')) { r.limited = true; r.limitKind = hit.kind; r.limitResetAt = hit.resetsAt ?? r.limitResetAt; }
+  return r;
 }
 
 // Least-spent account first; accounts with unknown usage (non-Claude) last, limited ones after the rest.
+// The weekly percentage, when known, is weighed in: an account at 30% of 5h but 95% of its week is not "least spent".
 export function sortUsage(list: AccountUsage[]): AccountUsage[] {
   const rank = (u: AccountUsage) => (u.limited ? 2 : 0) + (u.limit5h ? 0 : 1);
-  return [...list].sort((a, b) => rank(a) - rank(b) || a.pct5h - b.pct5h || a.used7d - b.used7d);
+  const load = (u: AccountUsage) => Math.max(u.pct5h, u.pct7d ?? 0);
+  return [...list].sort((a, b) => rank(a) - rank(b) || load(a) - load(b) || a.pct5h - b.pct5h || a.used7d - b.used7d);
 }
 
 // limitedAt: profileId → last time one of its agents went 'limited' (the hub tracks this).
@@ -193,7 +337,8 @@ export type Forecast = { remaining: number; remainPct: number; etaMs: number | n
 // What is left of an account's 5h budget, and (at the last 30 min's pace) how long until it runs out.
 export function forecast(u: AccountUsage): Forecast | null {
   if (!u.limit5h) return null;
-  const remaining = Math.max(0, u.limit5h - u.used5h);
+  // With the server's percentage, "left" follows it (the token budget is only a guess at the real one).
+  const remaining = u.src === 'sunucu' ? Math.max(0, 1 - u.pct5h) * u.limit5h : Math.max(0, u.limit5h - u.used5h);
   const rate = u.used30m / WINDOW_30M; // tokens per ms
   return { remaining, remainPct: remaining / u.limit5h, etaMs: !remaining ? 0 : rate > 0 ? remaining / rate : null };
 }
