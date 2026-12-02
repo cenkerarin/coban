@@ -73,14 +73,23 @@ const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without
 const newToken = () => randomBytes(24).toString('hex');
 
 // A linked git worktree keeps its index/HEAD in <repo>/.git/worktrees/<name> and its objects/refs in <repo>/.git:
-// both outside the worktree, and codex protects git metadata unless each dir is granted by its exact path.
-function worktreeGitDirs(cwd: string | undefined): string[] {
-  if (!cwd) return [];
+// both outside the worktree, and codex protects git metadata unless each path is granted exactly. Grant only what a
+// commit needs: the worktree's own git dir and the shared object/ref store (packed-refs and its lock/temp files are
+// files, which codex accepts; paths that do not exist yet are fine too). The common dir itself (config, hooks, info)
+// stays read-only, and so do the worktree's config.worktree and its commondir/gitdir pointers: any of them would let
+// the worker plant a hook (core.hooksPath, a fake common dir) that git later runs outside the sandbox.
+function worktreeGitPerms(cwd: string | undefined): Record<string, 'read' | 'write'> {
+  if (!cwd) return {};
   try {
     const out = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
     const [dir, common] = out.toString().trim().split('\n').map((d) => fs.realpathSync(d));
-    return dir && common && dir !== common ? [common, dir] : [];
-  } catch { return []; }
+    if (!dir || !common || dir === common) return {};
+    const under = (root: string, names: string[], mode: 'read' | 'write') => names.map((n) => [path.join(root, n), mode]);
+    return Object.fromEntries([
+      [dir, 'write'], ...under(dir, ['config.worktree', 'commondir', 'gitdir'], 'read'),
+      ...under(common, ['objects', 'refs', 'logs', 'packed-refs', 'packed-refs.lock', 'packed-refs.new'], 'write'),
+    ]);
+  } catch { return {}; }
 }
 
 export function launchFor(p: Profile, cwd?: string): { args: string[]; env: Record<string, string> } {
@@ -91,8 +100,8 @@ export function launchFor(p: Profile, cwd?: string): { args: string[]; env: Reco
     const set = (k: string, v: string) => args.push(`-c ${q(`permissions.coban.${k}=${v}`)}`);
     args.push(`-c ${q('default_permissions="coban"')}`);
     set('extends', '":workspace"');
-    const git = worktreeGitDirs(cwd);
-    if (git.length) set('filesystem', toml(Object.fromEntries(git.map((d) => [d, 'write']))));
+    const git = worktreeGitPerms(cwd);
+    if (Object.keys(git).length) set('filesystem', toml(git));
     set('network.enabled', 'true');
     set('network.unix_sockets', toml({ [SOCK]: 'allow' }));
     if (!p.network) args.push('--enable network_proxy');   // the proxy allows no domain: only the socket gets through

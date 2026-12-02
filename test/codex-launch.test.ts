@@ -44,16 +44,32 @@ test('codex: network: true lifts the proxy (full network), still with the socket
   assert.ok(conf(args, 'permissions.coban.network.unix_sockets'));
 });
 
-test('codex in a git worktree: both the shared git dir and the worktree git dir are writable (absolute)', () => {
+// The codex filesystem table as a plain object: {"<path>"="write",...} → { '<path>': 'write', ... }.
+const fsTable = (args: string[]) => {
+  const v = tomlValue(conf(args, 'permissions.coban.filesystem'));
+  return v === undefined ? undefined : JSON.parse(v.replace(/"=("(?:read|write)")/g, '":$1')) as Record<string, string>;
+};
+
+test('codex in a git worktree: only what a commit needs is writable, never hooks/config/the common dir itself', () => {
   const r = repoWithWorktree();
   try {
-    const fsArg = tomlValue(conf(launchFor(codex, r.wt).args, 'permissions.coban.filesystem'));
-    assert.ok(fsArg?.includes(`"${path.join(r.repo, '.git')}"="write"`), String(fsArg));
-    assert.ok(fsArg?.includes(`"${path.join(r.repo, '.git', 'worktrees', 'wt')}"="write"`), String(fsArg));
+    const common = path.join(r.repo, '.git'), own = path.join(common, 'worktrees', 'wt');
+    const t = fsTable(launchFor(codex, r.wt).args)!;
+    assert.deepEqual(t, {
+      [own]: 'write',
+      [path.join(own, 'config.worktree')]: 'read', [path.join(own, 'commondir')]: 'read', [path.join(own, 'gitdir')]: 'read',
+      [path.join(common, 'objects')]: 'write', [path.join(common, 'refs')]: 'write', [path.join(common, 'logs')]: 'write',
+      [path.join(common, 'packed-refs')]: 'write', [path.join(common, 'packed-refs.lock')]: 'write', [path.join(common, 'packed-refs.new')]: 'write',
+    });
+    for (const p of [common, path.join(common, 'hooks'), path.join(common, 'config'), path.join(common, 'info')])
+      assert.notEqual(t[p], 'write', p);
+    // no write root contains the common dir's hooks or config
+    for (const [p, mode] of Object.entries(t)) if (mode === 'write')
+      for (const bad of ['hooks', 'config']) assert.ok(!path.join(common, bad).startsWith(p + path.sep) && p !== common, `${p} covers ${bad}`);
     // a plain checkout (or no cwd / not a repo) gets no extra roots
-    assert.equal(conf(launchFor(codex, r.repo).args, 'permissions.coban.filesystem'), undefined);
-    assert.equal(conf(launchFor(codex, r.root).args, 'permissions.coban.filesystem'), undefined);
-    assert.equal(conf(launchFor(codex).args, 'permissions.coban.filesystem'), undefined);
+    assert.equal(fsTable(launchFor(codex, r.repo).args), undefined);
+    assert.equal(fsTable(launchFor(codex, r.root).args), undefined);
+    assert.equal(fsTable(launchFor(codex).args), undefined);
   } finally { fs.rmSync(r.root, { recursive: true, force: true }); }
 });
 
