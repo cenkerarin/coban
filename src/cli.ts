@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { appendProfile, CONFIG_PATH, loadConfig, nextAccount, ruleRegex, saveRules, SOCK, type ApprovalRule } from './config.ts';
 import { repoMap, snippets } from './context.ts';
-import { allUsage, fmtEta, fmtTokens, renderCost, type AccountUsage } from './usage.ts';
+import { allUsage, fmtAge, fmtEta, fmtTokens, pctLabel, renderCost, shownPct5h, type AccountUsage } from './usage.ts';
 import { readHistory } from './history.ts';
 
 const HELP = `coban — çok hesaplı agent orkestratörü
@@ -46,7 +46,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban kill <id> [--rm-worktree]     --rm-worktree: işçinin worktree'sini de sil (değişiklik varsa silmez; dal kalır)
   coban inbox                         özel mesajlar + ortak kutudaki yeniler
   coban board [--limit n]             ortak kutunun son notları
-  coban usage                         hesap kullanımı (5s % + haftalık %, Claude'un sunucu verisinden; yoksa tahmin), en az harcayan başta
+  coban usage                         hesap kullanımı (5s % + haftalık %, sunucu verisinden; taze değilse '?' ya da '~%NN?' + yaşı), en az harcayan başta
   coban cost [--json]                 oturum maliyeti: agent başına token (config'te "prices" varsa $), hesap/plan toplamı
   coban log [--limit n]
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
@@ -171,7 +171,7 @@ async function main() {
   const print = (r: unknown, text: () => string) => console.log(json ? JSON.stringify(r) : text());
   const short = (m?: string) => (m ? m.replace(/^claude-/, '') : '');
   const one = (s: string) => s.replace(/\s+/g, ' ').trim();
-  const usageTag = (u: any) => `tok=${fmtTokens(u.tokens)}` + (u.remainPct === undefined ? '' : ` kalan=%${Math.round(u.remainPct * 100)}${u.etaMs === null ? '' : ' ' + fmtEta(u.etaMs)}`);
+  const usageTag = (u: any) => `tok=${fmtTokens(u.tokens)}` + (u.remainPct === undefined ? '' : ` kalan=${u.exact ? '' : '~'}%${Math.round(u.remainPct * 100)}${u.exact ? '' : '?'}${u.etaMs === null ? '' : ' ' + fmtEta(u.etaMs)}`);
   const agentLine = (a: any) =>
     [a.id, `${a.profile}${a.model ? '/' + short(a.model) : ''}`, a.role === 'orchestrator' ? '★' : a.role === 'manual' ? 'manuel' : '', a.status + (a.stuckMin ? ` (takıldı ${a.stuckMin}dk)` : ''),
       a.unreadMessages ? `✉${a.unreadMessages}` : '', a.usage ? usageTag(a.usage) : '', a.verify ? `doğrulama:${a.verify}` : '', a.boardUnread ? `▤${a.boardUnread}` : '', a.cwd ? `cwd=${a.cwd}` : '', a.task ? `"${a.task}"` : '']
@@ -311,10 +311,16 @@ async function main() {
       const hm = (t: number) => new Date(t).toTimeString().slice(0, 5);
       const day = (t: number) => (t - Date.now() < 20 * 3600_000 ? hm(t) : new Date(t).toLocaleDateString('tr-TR', { weekday: 'short' }) + ' ' + hm(t));
       const lim = (u: AccountUsage) => !u.limited ? '' : `LİMİTLİ${u.limitKind ? ` (${u.limitKind}${u.limitResetAt ? ', açılır ' + day(u.limitResetAt) : ''})` : ''}`;
+      // Not from fresh server numbers: never a bare %. Say how old the server data is and what the guess rests on.
+      const unknownWhy = (u: AccountUsage) => [
+        u.srvAt ? `sunucu verisi ${fmtAge(Date.now() - u.srvAt)} önce` : 'sunucu verisi yok',
+        u.srvErr ? `son deneme: ${u.srvErr}` : '',
+        shownPct5h(u) === null ? `${tok(u.used5h)} token, plan limiti bilinmiyor` : `tahmin ${tok(u.used5h)}/${tok(u.limit5h)} (${u.limitSrc === 'kalibre' ? 'kalibre' : 'config'})`,
+      ].filter(Boolean).join('; ');
       const line = (u: AccountUsage) => !u.limit5h
         ? [u.profileId, 'bilinmiyor', lim(u)].filter(Boolean).join('  ')
         : [u.profileId,
-          u.src === 'sunucu' ? `5s ${Math.round(u.pct5h * 100)}%` : `5s ~${Math.round(u.pct5h * 100)}% (${tok(u.used5h)}/${tok(u.limit5h)} tahmin)`,
+          u.src === 'sunucu' ? `5s ${pctLabel(u)}` : `5s ${pctLabel(u)} (${unknownWhy(u)})`,
           u.resetAt ? `reset ${hm(u.resetAt)}` : 'reset -',
           u.pct7d !== null && u.pct7d !== undefined ? `hafta ${Math.round(u.pct7d * 100)}%${u.resetAt7d ? ` (reset ${day(u.resetAt7d)})` : ''}` : 'hafta ?',
           `7g ${tok(u.used7d)} token`, lim(u)].filter(Boolean).join('  ');

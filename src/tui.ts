@@ -1,6 +1,6 @@
 import type { Agent, Msg, Role, Status } from './agent.ts';
 import type { Hub } from './hub.ts';
-import { fmtTokens, fmtUsd, type AccountUsage, type CostSummary } from './usage.ts';
+import { fmtTokens, fmtUsd, pctLabel, shownPct5h, type AccountUsage, type CostSummary } from './usage.ts';
 import { pickOption, type Choice, type Prompt } from './prompt.ts';
 import { saveLayout } from './config.ts';
 import { McpWatch } from './mcp.ts';
@@ -170,18 +170,19 @@ export const doneLine = (summary: string | undefined, rand: () => number) => {
 
 // ── per-account usage bars (cached; refreshed every 30 s, never in the render path) ──
 const USAGE_MS = 30_000;
-const usageBarSegs = (u: AccountUsage[], room: number): { segs: Seg[]; len: number } => {
+const usageBarSegs = (u: AccountUsage[], room: number, now = Date.now()): { segs: Seg[]; len: number } => {
   const segs: Seg[] = [];
   let len = 0;
   const bw = room >= u.length * 20 ? 6 : 4;
   for (const a of u) {
-    const pct = Math.max(0, a.pct5h || 0);
+    // the bar and % only when honest: fresh server numbers, or a guess drawn dim and labelled "~NN%?"; else "?" + age
+    const shown = shownPct5h(a), exact = a.src === 'sunucu';
+    const pct = Math.max(0, shown ?? 0);
     const n = Math.round(clamp(pct, 0, 1) * bw);
-    const col = a.limited ? '1;38;5;203' : Math.max(pct, a.pct7d ?? 0) > 0.8 ? '1;38;5;214' : GOLD;
-    const known = a.limit5h > 0; // non-Claude accounts have no usage logs
+    const col = a.limited ? '1;38;5;203' : !exact ? '38;5;244' : Math.max(pct, a.pct7d ?? 0) > 0.8 ? '1;38;5;214' : GOLD;
     // the weekly %, when the server reports it and it is the tighter one (≥ 5h % or ≥ 80%), follows as "·h54%"
     const wk = a.pct7d !== null && a.pct7d !== undefined && (a.pct7d >= pct || a.pct7d >= 0.8) ? `·h${Math.round(a.pct7d * 100)}%` : '';
-    const label = `${a.profileId} `, tail = ` ${known ? Math.round(pct * 100) + '%' : '?'}${wk}${a.limited ? '⧗' : ''}`;
+    const label = `${a.profileId} `, tail = ` ${pctLabel(a, now)}${wk}${a.limited ? '⧗' : ''}`;
     const w = label.length + bw + tail.length + 2;
     if (len + w > room) break;
     segs.push([label, DIM], ['▰'.repeat(n), col], ['▱'.repeat(bw - n), '38;5;238'], [tail + '  ', a.limited ? col : '38;5;250']);
@@ -1023,7 +1024,7 @@ export class Tui {
     if (level === 'mini') return [head];
     if (level === 'compact') return [[...head, [' ' + a.profile.title, pc]]];
     const st = this.stats.get(a.id);
-    const tok: Seg[] = st ? [[' · ' + fmtTokens(st.tokens) + (st.remainPct === undefined ? '' : ` · %${Math.round(st.remainPct * 100)}`), DIM]] : [];
+    const tok: Seg[] = st ? [[' · ' + fmtTokens(st.tokens) + (st.remainPct === undefined ? '' : st.exact ? ` · %${Math.round(st.remainPct * 100)}` : ` · ~%${Math.round(st.remainPct * 100)}?`), DIM]] : [];
     return [head, [[a.profile.title, pc], [' · ' + this.label(a), DIM], ...tok]];
   }
 
@@ -1763,7 +1764,7 @@ export class Tui {
   }
 
   usage: AccountUsage[] = [];
-  stats = new Map<string, { tokens: number; remainPct?: number }>(); // per worker, refreshed with usage
+  stats = new Map<string, { tokens: number; remainPct?: number; exact?: boolean }>(); // per worker, refreshed with usage
   usageAt = 0;
   refreshUsage() {
     if (this.now - this.usageAt < USAGE_MS) return;
@@ -1796,7 +1797,7 @@ export class Tui {
     const last = hub.log.at(-1);
     const feedVisible = this.geo?.fw > 0;
     this.refreshUsage();
-    const ub = this.usage.length && !this.prefix && this.mode === 'normal' && !this.selectMode ? usageBarSegs(this.usage, room - l.length - 1) : null;
+    const ub = this.usage.length && !this.prefix && this.mode === 'normal' && !this.selectMode ? usageBarSegs(this.usage, room - l.length - 1, this.now) : null;
     if (ub?.len) {
       const pad = room - l.length - ub.len - 1;
       const body = ub.segs.map(([t, g]) => `\x1b[${g};48;5;235m${t}`).join('');

@@ -23,7 +23,13 @@ export type AccountUsage = {
   resetAt7d: number | null;
   limitKind: LimitKind | null;   // which window is full, when known
   limitResetAt: number | null;   // when that window resets, when known
+  // Where limit5h comes from: the profile's config, a per-profile calibration from fresh server samples, or the
+  // DEFAULT_LIMIT_5H guess (then a token-based % means nothing and is never shown as one).
+  limitSrc?: LimitSrc;
+  srvAt?: number | null;  // when the last server numbers were taken (any age), null = never
+  srvErr?: string;        // why Coban's own fetch failed last (no secrets: status / short reason only)
 };
+export type LimitSrc = 'config' | 'kalibre' | 'varsayılan';
 export type LimitKind = '5s' | 'haftalık' | 'diğer';
 
 export const WINDOW_5H = 5 * 3600_000;
@@ -120,7 +126,8 @@ function openLimit(files: string[], since: number, now: number): LimitHit | null
 
 // ── server-side utilization (Claude Code's own cache of the /usage numbers) ──
 export type ServerUsage = { at: number; pct5h: number | null; reset5h: number | null; pct7d: number | null; reset7d: number | null };
-const SERVER_MAX_AGE = WINDOW_5H;   // older than this, the 5h number says nothing any more
+// Older than this, the server's % is not shown as the real one any more (the hub refreshes it every few minutes).
+export const SERVER_MAX_AGE = 15 * 60_000;
 const srvCache = new Map<string, { mtime: number; size: number; v: ServerUsage | null }>();
 const claudeJson = (p: Profile) => (p.env?.CLAUDE_CONFIG_DIR ? path.join(p.env.CLAUDE_CONFIG_DIR, '.claude.json') : path.join(os.homedir(), '.claude.json'));
 
@@ -146,7 +153,7 @@ export function parseServerUsage(raw: any): ServerUsage | null {
   return { at: c.fetchedAtMs, pct5h, reset5h, pct7d, reset7d };
 }
 
-export function serverUsage(p: Profile): ServerUsage | null {
+function cachedServerUsage(p: Profile): ServerUsage | null {
   const f = claudeJson(p);
   try {
     const st = fs.statSync(f);
@@ -157,6 +164,62 @@ export function serverUsage(p: Profile): ServerUsage | null {
     srvCache.set(f, { mtime: st.mtimeMs, size: st.size, v });
     return v;
   } catch { return null; }
+}
+
+// Numbers Coban fetched itself (usage-fetch.ts, only while a hub runs), by account config dir. A failed fetch keeps
+// the last good value and records why it failed.
+const fetched = new Map<string, { v: ServerUsage | null; err?: string }>();
+export const accountKey = (p: Profile) => path.resolve(configDir(p));
+export function setFetched(p: Profile, v: ServerUsage | null, err?: string) {
+  const k = accountKey(p);
+  fetched.set(k, { v: v ?? fetched.get(k)?.v ?? null, ...(err ? { err } : {}) });
+}
+export const fetchError = (p: Profile) => fetched.get(accountKey(p))?.err;
+
+// The newest server numbers for this account: Claude Code's own cache or Coban's fetch.
+export function serverUsage(p: Profile): ServerUsage | null {
+  const a = cachedServerUsage(p), b = fetched.get(accountKey(p))?.v ?? null;
+  return !a ? b : !b ? a : b.at >= a.at ? b : a;
+}
+
+// ── per-profile 5h token budget learnt from fresh server samples (used5h / server %), kept in ~/.coban ──
+type Calib = { limit5h: number; n: number; lastAt: number };
+const calibPath = () => process.env.COBAN_USAGE_CALIB || path.join(os.homedir(), '.coban', 'usage-calib.json');
+let calibMem: { file: string; mtime: number; data: Record<string, Calib> } | null = null;
+function readCalib(): Record<string, Calib> {
+  const file = calibPath();
+  let mtime = -1;
+  try { mtime = fs.statSync(file).mtimeMs; } catch {}
+  if (calibMem && calibMem.file === file && calibMem.mtime === mtime) return calibMem.data;
+  let data: Record<string, Calib> = {};
+  try { if (mtime >= 0) data = JSON.parse(fs.readFileSync(file, 'utf8')) ?? {}; } catch {}
+  calibMem = { file, mtime, data };
+  return data;
+}
+export function calibratedLimit(p: Profile): number | null {
+  const c = readCalib()[accountKey(p)];
+  return c && c.limit5h > 0 ? c.limit5h : null;
+}
+const CALIB_MIN_PCT = 0.05, CALIB_MIN_TOKENS = 100_000;
+// One sample per server reading: tokens this machine's logs show inside the server's 5h window, over its %.
+// Smoothed (the account may also be used elsewhere, which makes one sample read low).
+function calibrate(p: Profile, srv: ServerUsage | null, win: { ts: number; tokens: number }[], now: number) {
+  if (!srv || now - srv.at >= SERVER_MAX_AGE || srv.pct5h === null || srv.pct5h < CALIB_MIN_PCT || srv.pct5h > 1.5) return;
+  if (srv.reset5h === null || srv.reset5h <= now) return;
+  const start = srv.reset5h - WINDOW_5H;
+  const tokens = win.reduce((n, e) => (e.ts >= start && e.ts <= srv.at ? n + e.tokens : n), 0);
+  if (tokens < CALIB_MIN_TOKENS) return;
+  const data = { ...readCalib() }, k = accountKey(p), old = data[k];
+  if (old?.lastAt === srv.at) return;
+  const sample = tokens / srv.pct5h;
+  data[k] = { limit5h: Math.round(old ? old.limit5h * 0.7 + sample * 0.3 : sample), n: (old?.n ?? 0) + 1, lastAt: srv.at };
+  const file = calibPath();
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    const t = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(t, JSON.stringify(data, null, 1));
+    fs.renameSync(t, file);
+  } catch {}
 }
 
 // Limit error in one agent's own project logs since it started (see openLimit). null for non-Claude CLIs.
@@ -184,7 +247,10 @@ export function profileUsage(p: Profile, limitedAt?: number, now = Date.now()): 
   const banner = !!limitedAt && now - limitedAt < WINDOW_5H;
   const base = { profileId: p.id, title: p.title, limited: banner, src: 'tahmin' as const, pct7d: null, resetAt7d: null, limitKind: null, limitResetAt: null };
   if (!isClaude(p)) return { ...base, used5h: 0, used7d: 0, used30m: 0, limit5h: 0, pct5h: 0, resetAt: null };
-  const limit5h = p.limit5h ?? DEFAULT_LIMIT_5H;
+  const cal = p.limit5h ? null : calibratedLimit(p);
+  const limit5h = p.limit5h ?? cal ?? DEFAULT_LIMIT_5H;
+  const limitSrc: LimitSrc = p.limit5h ? 'config' : cal ? 'kalibre' : 'varsayılan';
+  const win: { ts: number; tokens: number }[] = [];
   const seen = new Set<string>(); // a message can appear in several files (resumed/forked sessions)
   let used5h = 0, used7d = 0, used30m = 0, oldest5h = Infinity;
   const files = jsonlFiles(path.join(configDir(p), 'projects'), now - WINDOW_7D);
@@ -196,17 +262,40 @@ export function profileUsage(p: Profile, limitedAt?: number, now = Date.now()): 
       seen.add(id);
       used7d += e.tokens;
       if (now - e.ts < WINDOW_30M) used30m += e.tokens;
-      if (now - e.ts < WINDOW_5H) { used5h += e.tokens; oldest5h = Math.min(oldest5h, e.ts); }
+      if (now - e.ts < WINDOW_5H) { used5h += e.tokens; oldest5h = Math.min(oldest5h, e.ts); win.push(e); }
     }
   }
-  const est = { ...base, used5h, used7d, used30m, limit5h, pct5h: used5h / limit5h, resetAt: oldest5h === Infinity ? null : oldest5h + WINDOW_5H };
-  return applyLimits(est, serverUsage(p), openLimit(files, now - WINDOW_7D, now), now);
+  const srv = serverUsage(p);
+  calibrate(p, srv, win, now);
+  const err = fetchError(p);
+  const est = { ...base, used5h, used7d, used30m, limit5h, pct5h: used5h / limit5h, resetAt: oldest5h === Infinity ? null : oldest5h + WINDOW_5H,
+    limitSrc, srvAt: srv?.at ?? null, ...(err ? { srvErr: err } : {}) };
+  return applyLimits(est, srv, openLimit(files, now - WINDOW_7D, now), now);
 }
 
 // An account's usage record with no log scan (for frequent checks that only need the server's numbers).
 export function profileUsageBase(p: Profile): AccountUsage {
+  const cal = isClaude(p) && !p.limit5h ? calibratedLimit(p) : null;
   return { profileId: p.id, title: p.title, limited: false, src: 'tahmin', pct7d: null, resetAt7d: null, limitKind: null, limitResetAt: null,
-    used5h: 0, used7d: 0, used30m: 0, limit5h: isClaude(p) ? p.limit5h ?? DEFAULT_LIMIT_5H : 0, pct5h: 0, resetAt: null };
+    used5h: 0, used7d: 0, used30m: 0, limit5h: isClaude(p) ? p.limit5h ?? cal ?? DEFAULT_LIMIT_5H : 0, pct5h: 0, resetAt: null,
+    limitSrc: p.limit5h ? 'config' : cal ? 'kalibre' : 'varsayılan' };
+}
+
+// The 5h % that may be shown: the server's (fresh), else the token estimate when its budget is configured or
+// calibrated (shown as a guess), else null: unknown. The DEFAULT_LIMIT_5H estimate is never a percentage.
+export function shownPct5h(u: AccountUsage): number | null {
+  if (!u.limit5h) return null;
+  if (u.src === 'sunucu') return u.pct5h;
+  return u.limitSrc === 'config' || u.limitSrc === 'kalibre' ? u.pct5h : null;
+}
+export const fmtAge = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round(ms / 60_000))}dk` : ms < 48 * 3600_000 ? `${Math.round(ms / 3600_000)}sa` : `${Math.round(ms / 86400_000)}g`);
+// Status-bar / `coban usage` text for the 5h window: "40%" (server, fresh), "40% 12dk" (server, a little old),
+// "~35%? 2sa" (guess, with the age of the last server data), "? 2g" or "?" (unknown).
+export function pctLabel(u: AccountUsage, now = Date.now()): string {
+  const age = u.srvAt ? Math.max(0, now - u.srvAt) : null;
+  const pct = shownPct5h(u);
+  if (u.src === 'sunucu' && pct !== null) return `${Math.round(pct * 100)}%` + (age !== null && age >= 10 * 60_000 ? ` ${fmtAge(age)}` : '');
+  return (pct === null ? '?' : `~${Math.round(pct * 100)}%?`) + (age !== null ? ` ${fmtAge(age)}` : '');
 }
 
 // Server numbers replace the estimate where fresh (a window whose reset time has passed reads 0); the account is
@@ -239,7 +328,8 @@ export function applyLimits(u: AccountUsage, srv: ServerUsage | null, hit: Limit
 // The weekly percentage, when known, is weighed in: an account at 30% of 5h but 95% of its week is not "least spent".
 export function sortUsage(list: AccountUsage[]): AccountUsage[] {
   const rank = (u: AccountUsage) => (u.limited ? 2 : 0) + (u.limit5h ? 0 : 1);
-  const load = (u: AccountUsage) => Math.max(u.pct5h, u.pct7d ?? 0);
+  // an unknown 5h % counts as half full: neither "unused" (it may be at 90%) nor full
+  const load = (u: AccountUsage) => Math.max(shownPct5h(u) ?? 0.5, u.pct7d ?? 0);
   return [...list].sort((a, b) => rank(a) - rank(b) || load(a) - load(b) || a.pct5h - b.pct5h || a.used7d - b.used7d);
 }
 
@@ -336,7 +426,7 @@ export type Forecast = { remaining: number; remainPct: number; etaMs: number | n
 
 // What is left of an account's 5h budget, and (at the last 30 min's pace) how long until it runs out.
 export function forecast(u: AccountUsage): Forecast | null {
-  if (!u.limit5h) return null;
+  if (shownPct5h(u) === null) return null;   // no honest % → no "left" either
   // With the server's percentage, "left" follows it (the token budget is only a guess at the real one).
   const remaining = u.src === 'sunucu' ? Math.max(0, 1 - u.pct5h) * u.limit5h : Math.max(0, u.limit5h - u.used5h);
   const rate = u.used30m / WINDOW_30M; // tokens per ms
