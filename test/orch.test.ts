@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { Hub } from '../src/hub.ts';
+import { workFingerprint } from '../src/orch.ts';
 import type { Config } from '../src/config.ts';
 import { fakeProfile, until } from './helpers.ts';
 
@@ -193,4 +194,20 @@ test('verify: a worker that settles again with no new changes is not re-verified
   hub.post('user', 'rv', 'devam');
   await until(() => passes() === 2, 15000);
   assert.equal(runs(), 2);
+});
+
+test('workFingerprint runs nothing in the worker dir: a hostile git config / attributes is never executed', () => {
+  const dir = tmp();
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q'); fs.writeFileSync(path.join(dir, 'a.txt'), '1');
+  g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  const pwned = path.join(tmp(), 'pwned');
+  for (const k of ['core.fsmonitor', 'diff.external', 'filter.x.clean', 'diff.x.textconv']) g('config', k, `touch ${pwned}; true`);
+  fs.writeFileSync(path.join(dir, '.gitattributes'), '* filter=x diff=x\n');
+  const a = workFingerprint(dir);
+  assert.ok(a && !fs.existsSync(pwned), 'nothing executed');
+  assert.equal(workFingerprint(dir), a, 'stable');
+  fs.writeFileSync(path.join(dir, 'a.txt'), '22');
+  assert.notEqual(workFingerprint(dir), a, 'a file change changes it');
+  assert.equal(workFingerprint(dir, 1), null, 'too many files → null');
 });

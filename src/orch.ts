@@ -62,13 +62,45 @@ export function tail(text: string, lines = 40, chars = 3000): string {
   return t;
 }
 
-// What a worker has changed in `cwd`: HEAD + status + uncommitted diff. null outside a git repo (then nothing to compare).
-export function workFingerprint(cwd: string | undefined): string | null {
+// What a worker has changed in `cwd`, without running anything there: the worker controls that directory (and its .git
+// config/attributes, where fsmonitor, diff drivers or filters would run as coban, outside the worker's sandbox), so this
+// only stats files. Key = HEAD (read from .git) + path/size/mtime of every file, skipping .git and bulky generated dirs.
+// null when there is nothing sensible to compare (no cwd, too many files): the caller then falls back to re-running.
+const FP_SKIP = new Set(['.git', 'node_modules', 'Pods', '.expo', 'dist', 'build', 'cdk.out', 'DerivedData', '.coban']);
+export function workFingerprint(cwd: string | undefined, maxFiles = 20000): string | null {
   if (!cwd) return null;
   try {
     const h = createHash('sha1');
-    for (const a of [['rev-parse', 'HEAD'], ['status', '--porcelain'], ['diff', 'HEAD']]) h.update(execFileSync('git', a, { cwd, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 << 20 }));
-    return h.digest('hex');
+    h.update(gitHead(cwd) ?? '-');
+    let n = 0;
+    const walk = (dir: string): boolean => {
+      for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
+        if (FP_SKIP.has(e.name) || e.isSymbolicLink()) continue;
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) { if (!walk(p)) return false; continue; }
+        if (!e.isFile()) continue;
+        if (++n > maxFiles) return false;
+        const st = fs.statSync(p);
+        h.update(`${path.relative(cwd, p)}\0${st.size}\0${st.mtimeMs}\n`);
+      }
+      return true;
+    };
+    return walk(cwd) ? h.digest('hex') : null;
+  } catch { return null; }
+}
+
+// HEAD commit read from files (no git process). Handles worktrees (.git file → gitdir), loose and packed refs.
+function gitHead(cwd: string): string | null {
+  try {
+    let gd = path.join(cwd, '.git');
+    if (fs.statSync(gd).isFile()) gd = path.resolve(cwd, fs.readFileSync(gd, 'utf8').replace(/^gitdir:\s*/, '').trim());
+    const head = fs.readFileSync(path.join(gd, 'HEAD'), 'utf8').trim();
+    if (!head.startsWith('ref: ')) return head;
+    const ref = head.slice(5);
+    const common = fs.existsSync(path.join(gd, 'commondir')) ? path.resolve(gd, fs.readFileSync(path.join(gd, 'commondir'), 'utf8').trim()) : gd;
+    for (const d of [gd, common]) { try { return fs.readFileSync(path.join(d, ref), 'utf8').trim(); } catch {} }
+    const packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8').split('\n').find((l) => l.endsWith(' ' + ref));
+    return packed ? packed.split(' ')[0] : ref;
   } catch { return null; }
 }
 
