@@ -171,6 +171,41 @@ On macOS coban shows a notification only when you actually need to act:
 
 Config: `"notify": false` turns it off, `"notifyDelay": 30` changes the delay (seconds). `COBAN_NO_NOTIFY=1` also disables it.
 
+## Phone (Telegram)
+
+Optional and off by default: with it, coban sends what needs you to one Telegram chat, and you answer from the phone.
+The bot long-polls Telegram (no open port on the Mac); it runs inside the coban window's process, so it only answers
+while coban is open (messages sent while it was closed are dropped, never replayed).
+
+**Setup (once, by you):**
+
+1. In Telegram, create a bot with **@BotFather** and copy its token.
+2. Put the token in the login Keychain (it is stored nowhere else: not in config, logs or history; you type it at the
+   prompt, it never appears in your shell history):
+   `security add-generic-password -s coban/telegram-bot -a coban -w`
+3. Send the bot any message (e.g. `/start`), then run `coban telegram link` in your own terminal: it shows the chat that
+   wrote last and, on `y`, saves its id as `"telegram": { "chatId": … }` in `config.json`. (Refused inside an agent.)
+4. Reopen coban.
+5. **Turn on two-step verification in Telegram.** Whoever holds that Telegram account can approve gates and permission
+   prompts.
+
+**To the phone** (each event once; text is redacted (JWTs, PEM keys, `sk-`/`ghp_`/`xox?-` tokens, long base64) and cut
+at 1500 characters):
+- `⛔` gate opened, with ✅ Onayla / ❌ Reddet;
+- `🔐` worker waiting for permission (after `notifyDelay`, like the macOS notice), with Evet / Hayır (never "always");
+- `📋` plan waiting, with Onayla / Reddet;
+- info without buttons: worker done, stuck, usage limit, and messages to you (`coban post user`).
+
+After a decision the message is edited to `— ✅ onaylandı 14:32`. A button for a question that changed or was already
+answered (at the Mac, say) does nothing and replies `artık geçerli değil`.
+
+**From the phone:** plain text goes to the orchestrator as your message; commands: `/durum` (agents), `/maliyet` (cost),
+`/oku <id>` (last 30 lines of a worker's screen, redacted), `/onaylar` (re-sends what is pending, with buttons),
+`/dur <id>` (kill). The phone can only call `gate_decide`, `approve` (yes/no), `plan_approve`, `plan_reject`, `post`,
+`read`, `agents`, `cost`, `kill`, `gates`, `approvals`, `plan_show`. Rules, agent tokens and "always" stay at the Mac.
+Messages from any other chat are ignored and written to history as `telegram_rejected`. If Telegram is unreachable the
+bridge retries with backoff (up to 60 s) and the macOS notifications keep working.
+
 ## Accounts and limits
 
 `coban usage` (and the bars in the status bar) read each Claude profile's session logs

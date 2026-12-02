@@ -52,6 +52,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
   coban export [--out dosya.md]         geçmişi Markdown rapora çevirir (zaman çizelgesi, işçi tablosu, kararlar)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
+  coban telegram link                   (yalnız kullanıcı) bota son yazan sohbeti telefon köprüsüne bağlar (README: Telefon)
   coban doctor [--json]                 ortam kontrolü: Node, config, profil komutları, Claude girişi, soket, git (hata varsa çıkış 1)
 
 spawn/approve/key/kill/rule agent dışından (bu terminalden) çalıştırılınca coban penceresinde onay ister: y onayla, n reddet.
@@ -122,6 +123,21 @@ async function main() {
     return;
   }
 
+  if (cmd === 'telegram') {
+    if (pos[0] !== 'link') { console.error('kullanım: coban telegram link'); process.exit(2); }
+    // Linking decides which chat may approve gates and permissions from a phone: never from inside an agent.
+    if (inAgent()) { console.error('coban: telegram link yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
+    const { linkTelegram } = await import('./telegram.ts');
+    const { saveTelegram } = await import('./config.ts');
+    const { createInterface } = await import('node:readline/promises');
+    loadConfig();   // creates the config file on a first run, so saveTelegram has something to update
+    const ask = async (q: string) => {
+      const rl = createInterface({ input: process.stdin, output: process.stdout });
+      try { return /^(y|e|evet|yes)$/i.test((await rl.question(q)).trim()); } finally { rl.close(); }
+    };
+    process.exit(await linkTelegram({ ask, out: (s) => console.log(s), save: saveTelegram }));
+  }
+
   if (cmd === 'doctor') {
     const { runDoctor, formatDoctor, doctorFailed } = await import('./doctor.ts');
     const checks = await runDoctor();
@@ -139,8 +155,11 @@ async function main() {
     const tui = new Tui(hub);
     hub.size = tui.paneSize;
     hub.listen();
+    // Phone bridge (Telegram): only when config.json has a `telegram` block; never blocks or breaks the TUI.
+    const tgStop = new AbortController();
+    import('./telegram.ts').then(({ startTelegram }) => startTelegram(hub, hub.cfg, { signal: tgStop.signal })).catch(() => {});
     tui.start();
-    const quit = () => { tui.stop(); hub.shutdown(); process.exit(0); };
+    const quit = () => { tgStop.abort(); tui.stop(); hub.shutdown(); process.exit(0); };
     process.on('SIGTERM', quit);
     process.on('SIGHUP', quit);
     process.on('uncaughtException', (e) => { tui.stop(); hub.shutdown(); console.error(e); process.exit(1); });

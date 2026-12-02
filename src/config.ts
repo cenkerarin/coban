@@ -27,6 +27,7 @@ export type Config = {
   rules?: ApprovalRule[];        // standing approvals, see `coban rule`; none by default
   verifyAllow?: string[];        // spawn --verify: when set, only commands fully matching one of these regexes may run
   verifyTries?: number;          // spawn --verify: how many failed runs are sent back to the worker before giving up (default 3)
+  telegram?: { chatId?: number };   // phone bridge (src/telegram.ts): the one chat it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link` sets it
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };
@@ -82,6 +83,11 @@ export function saveLayout(patch: Partial<Pick<Config, 'chatWidth' | 'feedHidden
   Object.assign(raw, patch);
   if (raw.feedWidth == null) delete raw.feedWidth;   // null/undefined = back to automatic
   writeConfigAtomic(raw);
+}
+export function saveTelegram(chatId: number) {
+  const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as Config;
+  raw.telegram = { ...(raw.telegram ?? {}), chatId };
+  writeConfigAtomic(raw, 0o600);
 }
 export const saveChatWidth = (share: number) => saveLayout({ chatWidth: share });
 
