@@ -32,15 +32,7 @@ test('codex folder-trust question is an approval coban can answer', () => {
   assert.equal(p.options[pickOption(p, 'yes')].label, 'Yes, continue');
 });
 
-test('launchFor: codex gets the socket dir, network only on opt-in; opencode may run only read/messaging coban', () => {
-  const codex = launchFor({ id: 'codex', title: 'Codex', cmd: 'codex' });
-  assert.equal(codex.args[0], '--sandbox workspace-write');
-  assert.match(codex.args[1], /^-c 'sandbox_workspace_write\.writable_roots=\[".*"\]'$/);
-  assert.ok(!codex.args.some((a) => a.includes('network_access')), 'no network by default');
-  const net = launchFor({ id: 'codex', title: 'Codex', cmd: 'codex', network: true });
-  assert.ok(net.args.includes('-c sandbox_workspace_write.network_access=true'));
-  assert.deepEqual(launchFor({ id: 'c', title: 'C', cmd: 'codex --sandbox danger-full-access' }).args, []);
-  assert.deepEqual(launchFor({ id: 'c', title: 'C', cmd: 'codex --full-auto' }).args, []);
+test('launchFor (codex: see codex-launch.test.ts): opencode may run only read/messaging coban', () => {
   const oc = launchFor({ id: 'opencode', title: 'OpenCode', cmd: 'opencode' });
   const bash = JSON.parse(oc.env.OPENCODE_CONFIG_CONTENT).permission.bash;
   assert.equal(bash['coban *'], undefined, 'no blanket allow');
