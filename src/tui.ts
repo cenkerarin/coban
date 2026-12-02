@@ -28,6 +28,7 @@ const GOLD = '38;2;203;163;67';      // #cba343 root
 const GOLD_DEEP = '38;2;184;134;42'; // #b8862a root edges
 const DIM = '38;5;244';
 const MARK = '38;5;114';
+const GATE_RED = '38;5;203';
 const SEP = '0;38;5;238';
 
 type RGB = [number, number, number];
@@ -83,6 +84,7 @@ const hash = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const CONFIRM_GUARD_MS = 600;
 export const PLAN_HINT = 'Ctrl+B sonra p: onayla · Ctrl+B sonra P: reddet';
+export const GATE_HINT = 'Ctrl+B sonra g: aç, y/n ile karar ver';
 // What a human types into the orchestrator's line to mean "start/drop the plan" (case/punctuation loose).
 export function planWord(text: string): 'approve' | 'reject' | undefined {
   const t = text.toLocaleLowerCase('tr').replace(/[^\p{L}]/gu, '');
@@ -304,7 +306,8 @@ export class Tui {
   planHits: { x0: number; x1: number; y: number; act: 'approve' | 'reject' }[] = [];
   planAsk?: { seq: number; act: 'approve' | 'reject'; at: number };   // inline y/n after a typed "onayla"
   planTyped = '';   // what the human typed into the orchestrator's line since the last Enter (only tracked while a plan waits)
-  planSeen?: { seq: number; at: number };   // the plan on screen and since when (^b p/P only act on a plan shown a moment)
+  planSeen?: { seq: number; at: number };
+  gateView?: { seq: number; at: number };   // ^b g: the gate shown in its box (only the human decides it: y/n)   // the plan on screen and since when (^b p/P only act on a plan shown a moment)
   noticeTimer?: NodeJS.Timeout;
   outerAppCursor = false;
   outerMouse = '';
@@ -357,6 +360,10 @@ export class Tui {
     hub.on('plan', (e: { kind: 'set' | 'approved' | 'rejected'; title: string; n: number; from: string }) => {
       if (e.kind === 'set') this.event(e.from, '◇', GOLD, `plan önerdi: ${e.title} · ${e.n} iş`, PLAN_HINT);
       else this.event('user', e.kind === 'approved' ? '◆' : '✗', e.kind === 'approved' ? MARK : DIM, `plan ${e.kind === 'approved' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
+    });
+    hub.on('gate', (e: { kind: 'open' | 'yes' | 'no'; seq: number; from: string; title: string }) => {
+      if (e.kind === 'open') this.event(e.from, '⛔', GATE_RED, `gate #${e.seq}: ${e.title}`, GATE_HINT);
+      else this.event('user', e.kind === 'yes' ? '◆' : '✗', e.kind === 'yes' ? MARK : DIM, `gate #${e.seq} ${e.kind === 'yes' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
     });
   }
 
@@ -540,6 +547,16 @@ export class Tui {
       else if (d === 'n' || d === 'N' || d === '\x1b' || d === '\x03') this.hub.resolveConfirm(cf.id, false);
       return;
     }
+    const gv = this.gateView;
+    if (gv) {
+      if (!this.hub.gates.get(gv.seq)) this.gateView = undefined;   // decided elsewhere or its agent is gone
+      else {
+        if (Date.now() - gv.at < CONFIRM_GUARD_MS) return;
+        if (d === 'y' || d === 'Y' || d === 'n' || d === 'N') this.decideGate(gv.seq, d.toLowerCase() === 'y' ? 'yes' : 'no');
+        else if (d === '\x1b' || d === '\x03' || d === 'q') { this.gateView = undefined; this.schedule(); }   // close, no decision
+        return;
+      }
+    }
     const ask = this.planAsk;
     if (ask) {
       if (!this.hub.plan || this.hub.plan.seq !== ask.seq) this.planAsk = undefined;
@@ -627,6 +644,12 @@ export class Tui {
         this.decidePlan(seen.seq, c === 'p' ? 'approve' : 'reject');
         break;
       }
+      case 'g': {   // oldest pending gate: its detail in a box, y/n decides (only the human, here or `coban gate-approve`)
+        const g = hub.gates.list()[0];
+        if (!g) { this.flash('bekleyen gate yok'); break; }
+        this.gateView = { seq: g.seq, at: Date.now() };
+        break;
+      }
       case 'u': { const u = hub.order.find((id) => hub.agents.get(id)!.unread); if (u) hub.setFocus(u); break; }
       case 'x': {
         const a = hub.agents.get(hub.focus);
@@ -680,6 +703,12 @@ export class Tui {
     if (!hub.plan) return this.flash('bekleyen plan yok');
     if (!seen || seen.seq !== hub.plan.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) return this.flash('plan az önce değişti — bak, sonra tekrar tıkla');
     this.decidePlan(seen.seq, act);
+  }
+
+  decideGate(seq: number, d: 'yes' | 'no') {
+    try { this.hub.decideGate(seq, d); } catch (e: any) { this.flash(e.message); }
+    this.gateView = undefined;
+    this.schedule();
   }
 
   decidePlan(seq: number, act: 'approve' | 'reject') {
@@ -1332,6 +1361,29 @@ export class Tui {
     return { c, x, y };
   }
 
+  // The gate opened with ^b g: who asks, the title and the whole detail (wrapped, cut to fit), y/n decides.
+  gateBox(W: number, H: number): { c: Canvas; x: number; y: number } | undefined {
+    const gv = this.gateView, g = gv && this.hub.gates.get(gv.seq);
+    if (!g) { this.gateView = undefined; return; }
+    const w = clamp(W - 8, 30, 110);
+    const wrap = (l: string) => { const r: string[] = []; for (let i = 0; i < l.length || i === 0; i += w - 4) r.push(l.slice(i, i + w - 4)); return r; };
+    const more = this.hub.gates.list().length - 1;
+    const body = [`#${g.seq} · isteyen: ${g.from}`, ...wrap(g.title), '', ...(g.detail ? g.detail.replace(/\t/g, '  ').split(/\r?\n/).flatMap(wrap) : ['(detay yok)'])];
+    const max = Math.max(3, H - 6);
+    const shown = body.length > max ? [...body.slice(0, max - 1), `… (+${body.length - max + 1} satır: coban gates --json)`] : body;
+    const h = shown.length + 4;
+    const x = Math.floor((W - w) / 2), y = clamp(Math.floor((H - 1 - h) / 2), 0, Math.max(0, H - 1 - h));
+    const c = new Canvas(w, h);
+    const bs = `0;1;${GATE_RED}`, bg = ';48;5;234';
+    c.put(0, 0, '╭' + '─'.repeat(w - 2) + '╮', bs);
+    c.put(2, 0, ` ⛔ GATE${more > 0 ? ` (+${more} bekliyor)` : ''} `, bs);
+    for (let i = 1; i < h - 1; i++) { c.put(0, i, '│', bs); c.put(1, i, ' '.repeat(w - 2), `0${bg}`); c.put(w - 1, i, '│', bs); }
+    shown.forEach((l, i) => c.put(2, 1 + i, l, `0${bg}`));
+    c.put(2, h - 2, 'y onayla · n reddet · esc kapat (karar vermeden)', `0;1;${GOLD}${bg}`);
+    c.put(0, h - 1, '╰' + '─'.repeat(w - 2) + '╯', bs);
+    return { c, x, y };
+  }
+
   // ── feed: who said what to whom, plus lifecycle events ───────
   feed(w: number, h: number): Canvas {
     const c = new Canvas(w, h);
@@ -1589,7 +1641,7 @@ export class Tui {
       if (focus) head.segs(0, 0, L.pw, [[' ▍', this.tint(focus, rgbOf(focus.profile.color) ?? GOLD_RGB, false)], ['SOHBET ', `1;${DIM}`], ...this.paneTitle(focus)], ';48;5;235', false);
       else head.segs(0, 0, L.pw, [[' ▍SOHBET', `1;${DIM}`]], ';48;5;235', false);
     }
-    const ov = hub.confirms.length ? this.confirmBox(W, H) : this.mode === 'pick' ? this.picker(W, H) : undefined;
+    const ov = hub.confirms.length ? this.confirmBox(W, H) : this.gateView ? this.gateBox(W, H) : this.mode === 'pick' ? this.picker(W, H) : undefined;
     if (!ov) this.pickBox = undefined;
     const bp = this.showBoard && !ov ? this.boardPanel(W, H, full ? 0 : L.p.G) : undefined;
     if (!bp) this.boardBox = undefined;
@@ -1719,12 +1771,14 @@ export class Tui {
     const unreadBoard = hub.boardUnread('user');
     if (this.planAsk && hub.plan) left = ` Planı ${this.planAsk.act === 'approve' ? 'onayla' : 'reddet'}: ${hub.plan.title} · y evet / n hayır `;
     else if (hub.confirms.length) left = ' ! ONAY GEREKİYOR · y onayla · n/esc reddet ';
+    else if (this.gateView) left = ' ⛔ GATE · y onayla · n reddet · esc kapat ';
     else if (this.mode === 'pick') left = ' ↑↓ / 1-9 seç · enter onayla · esc iptal ';
     else if (this.selectMode && !this.prefix) left = ' SEÇİM MODU · fareyle seç ve kopyala (⌘C) · çıkmak için ^b s ';
-    else if (this.prefix) left = (hub.plan ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
+    else if (this.prefix) left = (hub.gates.list().length ? ' ^b → g:gate ·' : '') + (hub.plan ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
     else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ${PLAN_HINT}${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
+    else if (hub.gates.list().length) left = ` ⛔ ${hub.gates.list().length} gate onay bekliyor · ${GATE_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else left = ` ^b komut · ${hub.focus || '-'}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor (^b y/a/r${this.geo?.mode === 'stack' ? ', ^b i' : ''})` : ''}${unreadBoard ? `  ▤${unreadBoard} ortak kutu (^b m)` : ''} `;
-    const bg = this.prefix || this.mode !== 'normal' || this.selectMode || hub.plan ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
+    const bg = this.prefix || this.mode !== 'normal' || this.selectMode || hub.plan || this.gateView || hub.gates.list().length ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
     const right = this.notice ? ` ${this.notice} ` : '';
     const room = Math.max(0, w - right.length);
     if (room < 10) return `${bg}${fit(left, w)}\x1b[0m`;

@@ -276,6 +276,18 @@ orchestrator — dashed, dimmed nodes by depth, `after` edges, warnings in red �
 tells it `plan reddedildi`. Only the orchestrator (or you) may propose; only you decide — in the window, or with
 `coban plan --approve|--reject` from your own terminal (confirmed in the window like other user-rights requests).
 
+## Gates (`coban gate`)
+
+A gate is the human's word on an irreversible step, for tools that run inside a worker (e.g. `tavan` before submitting
+for review, changing a price or buying a domain). `coban gate "<title>" [--detail-file f] [--timeout s]` opens one and
+waits: exit **0** yes, **1** no, **2** timeout (no `--timeout` waits for as long as it takes; a timed-out or Ctrl+C'd
+gate is withdrawn, so a late yes never counts). Anyone may open one (its `from` is the caller's identity, never a stated
+name) and `coban gates` lists them. **Only you decide**: in the window, the feed shows `⛔ <id> gate #N: <title>` and the
+status bar `⛔ N gate onay bekliyor`; `ctrl+b g` opens the oldest with its full detail, `y` approves, `n` rejects, `esc`
+closes without deciding. From your own terminal, `coban gate-approve <N> [yes|no]` (confirmed in the window like other
+user-rights requests, showing the hub's record of the gate). `gate_decide` is user-only: the orchestrator and workers
+get `yalnız kullanıcıdan`. When the agent that opened a gate is killed, its gates are dropped (answered no).
+
 ## Keeping context small
 
 Each request an agent makes re-reads its whole context (Claude Code alone is ~45k tokens before any work), so coban
@@ -294,7 +306,7 @@ keeps what lands there lean:
 Mouse: click a bubble to focus it, click `+` to add an agent, scroll the feed with the wheel. Mouse events in the
 chat are forwarded when the agent asks for them.
 
-`ctrl+b` then: `c` input line · `y`/`a`/`r` approve / always / reject · `i` next approval · `p`/`P` approve / reject the pending plan · `n` new agent · `1-9` select · `j`/`k` next/prev · `o` orchestrator · `m` board panel ·
+`ctrl+b` then: `c` input line · `y`/`a`/`r` approve / always / reject · `i` next approval · `p`/`P` approve / reject the pending plan · `g` open the oldest gate (`y`/`n`) · `n` new agent · `1-9` select · `j`/`k` next/prev · `o` orchestrator · `m` board panel ·
 `l` toggle feed · `←`/`→` (or `<`/`>`) widen / narrow the chat, arrows repeat for a second without `ctrl+b` (saved as `chatWidth`, 0.3-0.6; the `l` feed toggle is saved as `feedHidden`) · `[`/`]` narrow / widen the feed, `=` reset widths · **drag** the borders between feed│graph│chat with the mouse (hover highlights, live redraw, saved as `feedWidth`/`chatWidth`; columns keep minimum widths) · `s` select mode (release the mouse to copy text) · `u` next unread · `x` close agent · `q` quit ·
 `ctrl+b` send a literal ctrl+b.
 
@@ -311,7 +323,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for how the code is laid out.
 ### Who may do what
 
 Only the user (the `coban` CLI outside an agent) and the orchestrator may call `spawn` (incl. `--worktree` /
-`--verify`), `approve`, `key`, `kill`, `rule` and `plan`; approving or rejecting a plan is the user's alone; workers read and message (`post`, `send`, `inbox`, `board`,
+`--verify`), `approve`, `key`, `kill`, `rule` and `plan`; approving or rejecting a plan, and deciding a gate (`coban gate`), is the user's alone; workers read and message (`post`, `send`, `inbox`, `board`,
 `agents`, `read`, `map`, `wait`), so a worker cannot approve its own permission prompt. OpenCode workers get a
 prompt-free allow only for those read/messaging subcommands. When an agent can't work, the orchestrator is told a
 fixed category (no login / expired token / provider rejected), never the raw screen line (shown to you in the feed).
