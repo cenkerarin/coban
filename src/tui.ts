@@ -273,6 +273,8 @@ type Rect = { x: number; y: number; w: number; h: number };
 export class Tui {
   hub: Hub;
   prev: string[] = [];
+  drawn = '';           // "W×H" of the last frame; a different size means a full repaint (resize event or not)
+  winch = () => { this.prev = []; this.drawn = ''; this.schedule(); };
   scheduled = false;
   animPending = false;
   prefix = false;
@@ -377,16 +379,22 @@ export class Tui {
     process.stdin.setRawMode(true);
     process.stdin.resume();
     process.stdin.on('data', (d: Buffer) => this.input(d.toString('utf8')));
-    out.on('resize', () => {
-      this.prev = [];
-      out.write('\x1b[2J');
-      this.render(); // recomputes layout and resizes every agent's pty
-    });
+    this.watchSize();
     this.schedule();
+  }
+
+  onResize = () => { this.drawn = ''; this.render(); };   // recomputes layout and resizes every agent's pty
+  watchSize() {
+    out.on('resize', this.onResize);
+    // a pane shrunk and regrown between two reads of the size (cmux) emits no 'resize', but the terminal has already
+    // scrolled our rows: every SIGWINCH repaints the whole screen
+    process.on('SIGWINCH', this.winch);
   }
 
   stop() {
     this.flushChatWidth();
+    process.off('SIGWINCH', this.winch);
+    out.off('resize', this.onResize);
     out.write('\x1b[0m\x1b[?25h\x1b[?1l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\x1b[?1049l');
     process.stdin.setRawMode(false);
   }
@@ -1688,8 +1696,10 @@ export class Tui {
     lines.push(this.statusBar(W));
 
     let buf = '\x1b[?2026h\x1b[?25l'; // synchronized update
+    if (this.drawn !== `${W}x${H}`) { buf += '\x1b[2J'; this.prev = []; this.drawn = `${W}x${H}`; }
+    // each changed row is erased first (2K, not a trailing K: a full-width row leaves the cursor on the last column)
     for (let y = 0; y < lines.length; y++) {
-      if (this.prev[y] !== lines[y]) buf += `${ESC}${y + 1};1H${lines[y]}\x1b[0m`;
+      if (this.prev[y] !== lines[y]) buf += `${ESC}${y + 1};1H\x1b[2K${lines[y]}\x1b[0m`;
     }
     this.prev = lines;
 
