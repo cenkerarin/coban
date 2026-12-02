@@ -1,0 +1,252 @@
+// Phone bridge core (src/telegram.ts) against a fake hub and a fake Telegram API; secret redaction (src/redact.ts).
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { createHash } from 'node:crypto';
+import { Bridge, phoneAllowed, type BridgeHub } from '../src/telegram.ts';
+import { redact } from '../src/redact.ts';
+import type { TgApi, TgButton, TgUpdate } from '../src/telegram-api.ts';
+
+const CHAT = 777;
+const h8 = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
+const GHP = 'ghp_' + 'A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8';
+const JWT = 'eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U';
+
+class FakeHub extends EventEmitter implements BridgeHub {
+  calls: [string, string, any][] = [];
+  appr: any[] = [];
+  gateList: { seq: number; from: string; title: string; detail: string; at: number }[] = [];
+  plan: any = undefined;
+  orchestratorId = 'orch';
+  agentList: any[] = [];
+  recorded: any[] = [];
+  gates = { list: () => this.gateList };
+  approvals() { return this.appr; }
+  list() { return this.agentList; }
+  record(e: any) { this.recorded.push(e); }
+  async handle(caller: string, method: string, p: any): Promise<unknown> {
+    this.calls.push([caller, method, p]);
+    if (method === 'agents') return { agents: [{ id: 'w1', profile: 'h2', status: 'working', task: 'iş' }], queued: [] };
+    if (method === 'gate_decide') { this.gateList = this.gateList.filter((g) => g.seq !== p.seq); return { ok: true }; }
+    if (method === 'approve') return { picked: 'y' };
+    if (method === 'read') return { id: p.id, status: 'working', screen: `ekran ${GHP}` };
+    return { ok: true };
+  }
+}
+
+class FakeApi {
+  sent: { chatId: number; text: string; buttons?: TgButton[][]; id: number }[] = [];
+  edits: { chatId: number; messageId: number; text: string }[] = [];
+  answers: { id: string; text?: string }[] = [];
+  private n = 100;
+  async send(chatId: number, text: string, buttons?: TgButton[][]) { const id = ++this.n; this.sent.push({ chatId, text, buttons, id }); return id; }
+  async edit(chatId: number, messageId: number, text: string) { this.edits.push({ chatId, messageId, text }); }
+  async answer(id: string, text?: string) { this.answers.push({ id, text }); }
+  async getUpdates(): Promise<TgUpdate[]> { return []; }
+}
+
+function setup(notifyDelay = 0) {
+  const hub = new FakeHub();
+  const api = new FakeApi();
+  let t = 1_000_000;
+  const clock = { now: () => t, advance: (ms: number) => { t += ms; } };
+  const b = new Bridge(hub, { chatId: CHAT, notifyDelay }, api as unknown as TgApi, clock.now);
+  b.attach();
+  return { hub, api, b, clock };
+}
+
+const prompt = (key: string, body = 'rm -rf build') => ({ title: 'Bash command', body: [body], question: 'Do you want to proceed?', options: [], kind: 'yn', key, text: '', complete: true });
+const cb = (data: string, messageId: number, chatId = CHAT): TgUpdate => ({ id: 1, chatId, callback: { id: 'cb' + messageId, data, messageId } });
+
+test('redact masks JWT, PEM, provider prefixes and long base64; keeps ordinary text', () => {
+  const pem = '-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg\n-----END PRIVATE KEY-----';
+  const s = redact(`a ${JWT} b ${pem} c sk-ant-api03-abcdefghijklmnop d ${GHP} e xoxb-1234567890-abcdef f ${'Ab1'.repeat(15)} g`);
+  for (const bad of [JWT, 'MIGTAgEAMBMG', 'sk-ant', GHP, 'xoxb-', 'Ab1Ab1Ab1']) assert.ok(!s.includes(bad), `${bad} in ${s}`);
+  assert.match(s, /‹gizli›/);
+  const plain = 'git commit 2821d8b0c1a2b3c4d5e6f7a8b9c0d1e2f3a4b5c6 /Users/x/coban-tg/node_modules/typescript ok';
+  assert.equal(redact(plain), plain);
+});
+
+test('gate opened → one message with two buttons', async () => {
+  const { hub, api, b } = setup();
+  hub.gateList = [{ seq: 7, from: 'w1', title: 'App Store’a gönder', detail: 'sürüm 1.2', at: 0 }];
+  hub.emit('gate', { kind: 'open', seq: 7 });
+  hub.emit('change');
+  await b.flush();
+  assert.equal(api.sent.length, 1);
+  assert.match(api.sent[0].text, /gate #7/);
+  assert.match(api.sent[0].text, /App Store/);
+  assert.deepEqual(api.sent[0].buttons![0].map((x) => x.data), ['g:7:yes', 'g:7:no']);
+  assert.equal(api.sent[0].chatId, CHAT);
+});
+
+test('same prompt sent once', async () => {
+  const { hub, api, b } = setup();
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1') }];
+  for (let i = 0; i < 10; i++) hub.emit('change');
+  await b.flush();
+  for (let i = 0; i < 10; i++) hub.emit('change');
+  await b.flush();
+  assert.equal(api.sent.length, 1);
+  assert.deepEqual(api.sent[0].buttons![0].map((x) => x.data), [`a:w1:${h8('K1')}:yes`, `a:w1:${h8('K1')}:no`]);
+  // a new question from the same agent is a new event
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K2') }];
+  hub.emit('change');
+  await b.flush();
+  assert.equal(api.sent.length, 2);
+});
+
+test('blocked under notifyDelay not sent', async () => {
+  const { hub, api, b, clock } = setup(20);
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1') }];
+  hub.emit('change');
+  await b.flush();
+  clock.advance(19_000);
+  hub.emit('change');
+  await b.flush();
+  assert.equal(api.sent.length, 0);
+  clock.advance(2_000);
+  hub.emit('change');
+  await b.flush();
+  assert.equal(api.sent.length, 1);
+  // answered quickly (gone before the delay) → never sent
+  hub.appr = [{ id: 'w2', profile: 'h2', title: 'Claude 2', prompt: prompt('K9') }];
+  hub.emit('change'); await b.flush();
+  hub.appr = [];
+  hub.emit('change'); await b.flush();
+  clock.advance(60_000);
+  hub.emit('change'); await b.flush();
+  assert.equal(api.sent.length, 1);
+  b.detach();
+});
+
+test('stale approval button rejected', async () => {
+  const { hub, api, b } = setup();
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1') }];
+  hub.emit('change'); await b.flush();
+  const msg = api.sent[0];
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K2', 'git push --force') }];
+  await b.onUpdate(cb(`a:w1:${h8('K1')}:yes`, msg.id));
+  assert.ok(!hub.calls.some((c) => c[1] === 'approve'), 'old button must not answer the new question');
+  assert.match(api.answers[0].text!, /geçerli değil/);
+  // already answered (no question any more) → stale too
+  hub.appr = [];
+  await b.onUpdate(cb(`a:w1:${h8('K2')}:yes`, msg.id));
+  assert.ok(!hub.calls.some((c) => c[1] === 'approve'));
+  assert.match(api.answers[1].text!, /geçerli değil/);
+  // a decided gate's button
+  await b.onUpdate(cb('g:99:yes', msg.id));
+  assert.ok(!hub.calls.some((c) => c[1] === 'gate_decide'));
+  assert.match(api.answers[2].text!, /geçerli değil/);
+  // a replaced plan's button
+  hub.plan = { seq: 5, title: 'yeni', nodes: [], warnings: [] };
+  await b.onUpdate(cb('p:4:ok', msg.id));
+  assert.ok(!hub.calls.some((c) => c[1] === 'plan_approve'));
+  assert.match(api.answers[3].text!, /geçerli değil/);
+});
+
+test('current approval button answers with the prompt key', async () => {
+  const { hub, api, b } = setup();
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1') }];
+  hub.emit('change'); await b.flush();
+  await b.onUpdate(cb(`a:w1:${h8('K1')}:no`, api.sent[0].id));
+  const c = hub.calls.find((x) => x[1] === 'approve')!;
+  assert.deepEqual(c, ['user', 'approve', { id: 'w1', choice: 'no', key: 'K1' }]);
+});
+
+test('approve always never sent from phone', async () => {
+  const { hub, api, b } = setup();
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1') }];
+  hub.emit('change'); await b.flush();
+  assert.ok(!api.sent[0].buttons!.flat().some((x) => /always/.test(x.data)), 'no "always" button');
+  await b.onUpdate(cb(`a:w1:${h8('K1')}:always`, api.sent[0].id));
+  assert.ok(!hub.calls.some((c) => c[1] === 'approve'));
+  assert.equal(api.answers.length, 1);
+  assert.equal(phoneAllowed('approve', { id: 'w1', choice: 'always' }), false);
+  assert.equal(phoneAllowed('approve', { id: 'w1' }), false, 'missing choice is not yes/no');
+  assert.equal(phoneAllowed('approve', { id: 'w1', choice: 'yes' }), true);
+});
+
+test('foreign chat ignored', async () => {
+  const { hub, api, b } = setup();
+  hub.gateList = [{ seq: 7, from: 'w1', title: 'gönder', detail: '', at: 0 }];
+  const rejected: any[] = [];
+  b.on('rejected', (x) => rejected.push(x));
+  await b.onUpdate({ id: 1, chatId: 666, text: '/dur w1' });
+  await b.onUpdate(cb('g:7:yes', 5, 666));
+  await b.onUpdate({ id: 2, chatId: 666, text: 'merhaba orkestra' });
+  assert.equal(hub.calls.length, 0);
+  assert.equal(api.sent.length + api.edits.length + api.answers.length, 0, 'nothing said to the stranger');
+  assert.equal(rejected.length, 3);
+  assert.ok(hub.recorded.length >= 1 && hub.recorded.every((e) => /telegram_rejected/.test(e.text + e.id)));
+});
+
+test('disallowed method blocked', async () => {
+  const { hub, b } = setup();
+  for (const m of ['rule_add', 'rule_rm', 'agent_token', 'spawn', 'key', 'merge', 'plan_set', 'history']) {
+    assert.equal(phoneAllowed(m, {}), false, m);
+    await assert.rejects(b.call(m, { match: '.*' }), /izin|telefondan/);
+  }
+  assert.equal(hub.calls.length, 0);
+  for (const m of ['gate_decide', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']) assert.equal(phoneAllowed(m, {}), true, m);
+});
+
+test('screen text redacted before send', async () => {
+  const { hub, api, b } = setup();
+  hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1', `curl -H "Authorization: Bearer ${JWT}" -d token=${GHP}`) }];
+  hub.emit('change'); await b.flush();
+  await b.onUpdate({ id: 3, chatId: CHAT, text: '/oku w1' });
+  hub.emit('notify', { id: 9, from: 'orch', to: 'user', text: `anahtar: ${GHP}`, ts: 0 });
+  await b.flush();
+  assert.equal(api.sent.length, 3);
+  for (const s of api.sent) {
+    assert.ok(!s.text.includes(GHP) && !s.text.includes('ghp_'), s.text);
+    assert.ok(!s.text.includes(JWT) && !s.text.includes('eyJhbGci'), s.text);
+  }
+  assert.ok(hub.calls.some((c) => c[1] === 'read' && c[2].lines === 30));
+  // long text is cut at 1500 characters
+  hub.emit('notify', { id: 10, from: 'orch', to: 'user', text: 'x '.repeat(2000), ts: 0 });
+  await b.flush();
+  assert.ok(api.sent.at(-1)!.text.length <= 1500);
+});
+
+test('free text goes to orchestrator', async () => {
+  const { hub, api, b } = setup();
+  await b.onUpdate({ id: 4, chatId: CHAT, text: 'login sayfasına şifremi unuttum ekle' });
+  assert.deepEqual(hub.calls[0], ['user', 'post', { to: 'orch', text: 'login sayfasına şifremi unuttum ekle' }]);
+  assert.match(api.sent[0].text, /orkestratöre iletildi/);
+  // commands
+  await b.onUpdate({ id: 5, chatId: CHAT, text: '/durum' });
+  assert.equal(hub.calls[1][1], 'agents');
+  assert.match(api.sent[1].text, /w1/);
+  await b.onUpdate({ id: 6, chatId: CHAT, text: '/dur w1' });
+  assert.deepEqual(hub.calls[2], ['user', 'kill', { id: 'w1' }]);
+  await b.onUpdate({ id: 7, chatId: CHAT, text: '/maliyet' });
+  assert.equal(hub.calls[3][1], 'cost');
+  // no orchestrator → told so, nothing posted
+  hub.orchestratorId = '';
+  await b.onUpdate({ id: 8, chatId: CHAT, text: 'merhaba' });
+  assert.equal(hub.calls.length, 4);
+  assert.match(api.sent.at(-1)!.text, /orkestratör/);
+});
+
+test('decision edits message', async () => {
+  const { hub, api, b, clock } = setup();
+  hub.gateList = [{ seq: 7, from: 'w1', title: 'gönder', detail: '', at: 0 }];
+  hub.emit('change'); await b.flush();
+  const msg = api.sent[0];
+  await b.onUpdate(cb('g:7:yes', msg.id));
+  assert.deepEqual(hub.calls[0], ['user', 'gate_decide', { seq: 7, decision: 'yes' }]);
+  const hhmm = new Date(clock.now()).toTimeString().slice(0, 5);
+  assert.equal(api.edits[0].messageId, msg.id);
+  assert.equal(api.edits[0].text, `${msg.text}\n— ✅ onaylandı ${hhmm}`);
+  assert.equal(api.answers.length, 1);
+  // plan rejected from the phone
+  hub.plan = { seq: 3, title: 'login', nodes: [{ id: 'a', profile: 'h2', task: 't' }], warnings: [] };
+  hub.emit('plan', { kind: 'set' }); await b.flush();
+  const pm = api.sent.at(-1)!;
+  assert.deepEqual(pm.buttons![0].map((x) => x.data), ['p:3:ok', 'p:3:no']);
+  await b.onUpdate(cb('p:3:no', pm.id));
+  assert.deepEqual(hub.calls.at(-1), ['user', 'plan_reject', { seq: 3 }]);
+  assert.equal(api.edits.at(-1)!.text, `${pm.text}\n— ❌ reddedildi ${hhmm}`);
+});
