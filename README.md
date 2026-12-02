@@ -119,7 +119,7 @@ Run `coban doctor` first: it checks Node, the config, each profile's CLI on `PAT
 | a profile is missing | its CLI is not on `PATH` when coban first ran: install it and delete the config file, or add the profile by hand |
 | `coban çalışmıyor` from a `coban ...` command | open the TUI first with plain `coban`: those commands talk to the running app |
 | stale socket after a crash | `rm ~/.coban/coban.sock` (coban also replaces it at start) |
-| Codex: `coban: connect EPERM` | coban launches codex with `--sandbox workspace-write` and the socket's directory as a writable root, **without network access**. Some sandboxes (macOS Seatbelt) still refuse the unix socket then; opt in per profile with `"network": true` (adds `-c sandbox_workspace_write.network_access=true`: the agent's commands can then reach the internet too). If your profile sets its own `--sandbox`, it must allow the socket itself |
+| Codex: `coban: connect EPERM` / can't commit in a worktree | coban launches codex with a permission profile `coban` (`-c default_permissions="coban"`, extends `:workspace`) that allows only coban's socket as a unix socket and turns on codex's network proxy with no domain allowed, so `coban` works but the internet stays off; `"network": true` drops the proxy (full network). In a `--worktree` checkout the shared git dir and the worktree's git dir are added as writable so it can `git commit`. Applies to codex workers started after coban restarts. If your profile sets its own `--sandbox`/`permissions`, it must allow the socket itself |
 | Cursor asks before every `coban` call | add `"Shell(coban)"` to `permissions.allow` in `~/.cursor/cli-config.json`, or answer from coban's approval box |
 
 ### From source (development)

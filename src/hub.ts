@@ -4,6 +4,7 @@ import net from 'node:net';
 import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
 import { notify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, type ApprovalRule, type Config, type Profile } from './config.ts';
@@ -19,10 +20,11 @@ const CLEAN_EXIT = [0, 130, 143];
 const SETTLED: Status[] = ['idle', 'blocked', 'limited', 'error', 'exited'];
 
 // What each non-Claude CLI needs to cooperate with coban, added at launch unless the profile already decides it:
-// - codex: its default (read-only) sandbox can't use coban's unix socket. coban runs it with workspace-write and adds
-//   the socket's directory as a writable root. Network stays OFF unless the profile sets `network: true`: on some
-//   platforms (macOS Seatbelt) the sandbox then still refuses the socket (`coban: connect EPERM …/coban.sock`) and
-//   every coban call fails. That is the price of the safer default; opt in per profile if you hit it.
+// - codex: its default (read-only) sandbox can't use coban's unix socket, and on macOS (Seatbelt) the legacy
+//   workspace-write sandbox refuses it too (`coban: connect EPERM …/coban.sock`) unless the whole network is on. So coban
+//   selects a permission profile "coban" = :workspace + coban.sock as the only allowed unix socket, with codex's network
+//   proxy on and no domain allowed: the socket works, the internet doesn't. `network: true` drops the proxy (full network).
+//   In a linked git worktree the shared git dir and the worktree's git dir are added as writable, so it can commit.
 // - opencode: allow only coban's read/messaging subcommands without a prompt (inline config, merged with the user's);
 //   approve/key/kill/spawn/rule still ask, and the hub refuses them from workers anyway.
 // Claude gets the same through --allowedTools 'Bash(coban:*)' in its cmd. Cursor has no per-run allow flag: its
@@ -70,12 +72,30 @@ const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
 
-export function launchFor(p: Profile): { args: string[]; env: Record<string, string> } {
+// A linked git worktree keeps its index/HEAD in <repo>/.git/worktrees/<name> and its objects/refs in <repo>/.git:
+// both outside the worktree, and codex protects git metadata unless each dir is granted by its exact path.
+function worktreeGitDirs(cwd: string | undefined): string[] {
+  if (!cwd) return [];
+  try {
+    const out = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-dir', '--git-common-dir'], { cwd, stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 });
+    const [dir, common] = out.toString().trim().split('\n').map((d) => fs.realpathSync(d));
+    return dir && common && dir !== common ? [common, dir] : [];
+  } catch { return []; }
+}
+
+export function launchFor(p: Profile, cwd?: string): { args: string[]; env: Record<string, string> } {
   const bin = p.cmd.trim().split(/\s+/)[0].split('/').pop();
   const args: string[] = [], env: Record<string, string> = {};
-  if (bin === 'codex' && !/\s(-s|--sandbox|--full-auto|--dangerously-bypass-approvals-and-sandbox)\b|network_access|writable_roots/.test(' ' + p.cmd)) {
-    args.push('--sandbox workspace-write', `-c ${q(`sandbox_workspace_write.writable_roots=${JSON.stringify([path.dirname(SOCK)])}`)}`);
-    if (p.network) args.push('-c sandbox_workspace_write.network_access=true');
+  if (bin === 'codex' && !/\s(-s|--sandbox|--full-auto|--dangerously-bypass-approvals-and-sandbox)\b|network_access|writable_roots|default_permissions|permissions\./.test(' ' + p.cmd)) {
+    const toml = (o: Record<string, string>) => `{${Object.entries(o).map(([k, v]) => `${JSON.stringify(k)}=${JSON.stringify(v)}`).join(',')}}`;
+    const set = (k: string, v: string) => args.push(`-c ${q(`permissions.coban.${k}=${v}`)}`);
+    args.push(`-c ${q('default_permissions="coban"')}`);
+    set('extends', '":workspace"');
+    const git = worktreeGitDirs(cwd);
+    if (git.length) set('filesystem', toml(Object.fromEntries(git.map((d) => [d, 'write']))));
+    set('network.enabled', 'true');
+    set('network.unix_sockets', toml({ [SOCK]: 'allow' }));
+    if (!p.network) args.push('--enable network_proxy');   // the proxy allows no domain: only the socket gets through
   }
   if (bin === 'opencode' && !p.env?.OPENCODE_CONFIG_CONTENT && !p.env?.OPENCODE_PERMISSION) {
     const bash: Record<string, string> = {};
@@ -289,7 +309,10 @@ export class Hub extends EventEmitter {
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id));
     this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
     const token = newToken();
-    const launch = launchFor(p);
+    let cwd = o.cwd || process.cwd();
+    const wt = o.worktree ? addWorktree(cwd, id, typeof o.worktree === 'string' ? o.worktree : undefined) : undefined;
+    if (wt) cwd = wt.dir;
+    const launch = launchFor(p, cwd);
     const parts = [p.cmd, ...launch.args];
     // orchestratorModel is a Claude model id: applying it to codex/opencode/cursor breaks them ("model not supported").
     const model = (o.role === 'orchestrator' && p.cmd.startsWith('claude') && this.cfg.orchestratorModel) || p.model;
@@ -316,9 +339,6 @@ export class Hub extends EventEmitter {
     };
     delete env.CLAUDECODE; // don't let a parent Claude session leak into children
 
-    let cwd = o.cwd || process.cwd();
-    const wt = o.worktree ? addWorktree(cwd, id, typeof o.worktree === 'string' ? o.worktree : undefined) : undefined;
-    if (wt) cwd = wt.dir;
     if (o.role === 'worker') ensureReportsDir(cwd);
     const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd: parts.join(' '), env, ...this.size });
     a.model = model ?? '';
