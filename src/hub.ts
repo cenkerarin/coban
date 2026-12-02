@@ -9,6 +9,7 @@ import { notify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, type ApprovalRule, type Config, type Profile } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
+import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, type Job, type Queued } from './orch.ts';
@@ -132,7 +133,7 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban post all "<not>"               ORTAK KUTU: herkesin göreceği kısa not (karar, arayüz/şema değişikliği, kim hangi dosyada)
   coban inbox                          sana gelen mesajlar + ortak kutudaki yeni notlar (yalnızca okumadıkların)
   coban board [--limit 20]             ortak kutunun son notları (yeni katılan biri için)
-  coban usage                          hesap başına kullanım: 5 saatlik % ve HAFTALIK % (sunucu verisi), reset; en az harcayan başta. Haftalık %90+ hesaba iş verme
+  coban usage                          hesap başına kullanım: 5 saatlik % ve HAFTALIK % (sunucu verisi), reset; en az harcayan başta. Haftalık %90+ hesaba iş verme. '?' = bilinmiyor, '~%NN?' = tahmin: bunları kesin sanma
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
   coban kill <id> [--rm-worktree]  ·  coban post user "<mesaj>"
 
@@ -927,15 +928,18 @@ export class Hub extends EventEmitter {
   record(e: HistoryEntry) { appendHistory(e); }
 
   // Per-agent token spend and its account's remaining 5h budget; absent for non-Claude agents.
-  stats(): Map<string, { tokens: number; remainPct?: number; etaMs?: number | null }> {
-    const out = new Map<string, { tokens: number; remainPct?: number; etaMs?: number | null }>();
-    const fc = new Map(this.usage().map((u) => [u.profileId, forecast(u)]));
+  // `exact`: the remaining % comes from fresh server numbers (else it is a calibrated/configured guess).
+  stats(): Map<string, { tokens: number; remainPct?: number; etaMs?: number | null; exact?: boolean }> {
+    const out = new Map<string, { tokens: number; remainPct?: number; etaMs?: number | null; exact?: boolean }>();
+    const us = this.usage();
+    const fc = new Map(us.map((u) => [u.profileId, forecast(u)]));
+    const exact = new Map(us.map((u) => [u.profileId, u.src === 'sunucu']));
     for (const [id, a] of this.agents) {
       let tokens: number | null = null;
       try { tokens = agentTokens(a.profile, a.cwd, a.startedAt); } catch {}
       if (tokens === null) continue;
       const f = fc.get(a.profile.id);
-      out.set(id, { tokens, ...(f ? { remainPct: f.remainPct, etaMs: f.etaMs } : {}) });
+      out.set(id, { tokens, ...(f ? { remainPct: f.remainPct, etaMs: f.etaMs, exact: exact.get(a.profile.id) } : {}) });
     }
     return out;
   }
@@ -1169,7 +1173,14 @@ export class Hub extends EventEmitter {
     }
   }
 
+  // Fresh server usage for the Claude accounts while this hub runs (see usage-fetch.ts); COBAN_NO_USAGE_FETCH=1 turns it off.
+  private usagePoller: UsagePoller | null = null;
+
   listen() {
+    if (process.env.COBAN_NO_USAGE_FETCH !== '1' && !this.usagePoller) {
+      this.usagePoller = new UsagePoller({ profiles: () => { this.refreshConfig(); return this.cfg.profiles; } });
+      this.usagePoller.start();
+    }
     // Only this OS user may reach the socket and read the user token: private dir, 0600 socket and token file.
     fs.mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(STATE_DIR, 0o700); } catch {}
@@ -1199,6 +1210,7 @@ export class Hub extends EventEmitter {
   }
 
   shutdown() {
+    this.usagePoller?.stop();
     for (const a of this.agents.values()) this.finalizeCost(a, 'oturum kapandı');
     for (const a of this.agents.values()) a.kill();
     this.server?.close();

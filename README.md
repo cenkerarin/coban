@@ -213,8 +213,16 @@ bridge retries with backoff (up to 60 s) and the macOS notifications keep workin
 When Claude Code has cached the server's own numbers (`cachedUsageUtilization` in `$CLAUDE_CONFIG_DIR/.claude.json`,
 the figures behind `/usage`), those are shown instead: the real 5-hour **and weekly** percentages and reset times
 (`5s 98%  reset 19:00  hafta 54% (reset Pzt 06:00)`); the highest scoped weekly limit (e.g. Opus-only) counts.
-Otherwise the percentage is an estimate against the profile's `limit5h` (marked `tahmin`); plans don't publish a token
-number, so the 5M default is a guess — tune it per account. Accounts are ordered by the tighter of the two windows,
+While a hub runs, Coban also fetches those numbers itself every ~3 minutes per account: the same read-only endpoint
+Claude Code's `/usage` uses (`GET api.anthropic.com/api/oauth/usage`), with the account's OAuth token read from the
+macOS Keychain for that one call (never logged; an expired token is not refreshed, the account just reads `?`). Errors
+back off (up to 30 min, honouring 429 `retry-after`) and the last numbers stay, with their age. `COBAN_NO_USAGE_FETCH=1`
+turns this off.
+
+A percentage is shown as real only when it is server data younger than 15 minutes (`40%`, or `40% 12dk` when a bit
+old). Otherwise it is `~35%? 2sa` — a token estimate against a `limit5h` you configured or one Coban calibrated for
+that account from earlier fresh samples (kept in `~/.coban/usage-calib.json`), with the server data's age — or plain
+`? 2g` when there is nothing to base it on: the 5M default never turns into a percentage. Accounts are ordered by the tighter of the two windows,
 and the orchestrator is told to give new work to the least-spent account.
 
 An account is `LİMİTLİ` (with which window and when it opens) when an agent showed a limit banner, its logs end in an
