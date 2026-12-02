@@ -28,6 +28,12 @@ test('send builds inline keyboard', async () => {
   assert.equal(calls[0].body.reply_markup.inline_keyboard[0][1].text, '❌ Reddet');
 });
 
+test('edit clears inline keyboard explicitly', async () => {
+  const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: true } }));
+  await new TgApi(TOKEN, f).edit(5, 42, 'done');
+  assert.equal(calls[0].body.reply_markup.inline_keyboard.length, 0);
+});
+
 test('callback_data over 64 bytes throws', async () => {
   const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: { message_id: 1 } } }));
   const api = new TgApi(TOKEN, f);
