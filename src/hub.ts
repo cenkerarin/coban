@@ -11,7 +11,7 @@ import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TE
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
-import { answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
+import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates } from './gate.ts';
@@ -33,10 +33,10 @@ const SETTLED: Status[] = ['idle', 'blocked', 'limited', 'error', 'exited'];
 // coban subcommands a worker may run without asking: reading and messaging only.
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
 // RPC methods that act on other agents or widen permissions: only the user or the orchestrator may call them.
-const PRIVILEGED = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
+const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
 // RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
 // The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide']);
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option']);
 // Agent-authored message text, made safe to paste into another agent: NFKC + no invisible format characters (so
 // "[\u200bcoban" can't slip past), "[coban" defused, and every line after the first quoted with "  » " so nothing in
 // it starts a line of its own (coban's framing "[coban mesajı · from → to]" always starts a line).
@@ -504,6 +504,7 @@ export class Hub extends EventEmitter {
     this.finalizeCost(a, 'kapatıldı');
     a.kill();
     for (const [t, x] of this.tokens) if (x === id) this.tokens.delete(t);
+    for (const g of this.gates.list().filter((x) => x.from === id)) this.emit('gate', { kind: 'withdrawn', seq: g.seq });
     this.gates.dropFrom(id);   // nobody left to act on a yes
     const job = this.jobs.get(id);
     this.jobs.delete(id);
@@ -890,6 +891,17 @@ export class Hub extends EventEmitter {
     return p.kind === 'yn' ? (choice === 'no' ? 'n' : 'y') : p.options[pickOption(p, choice)].label;
   }
 
+  async answerOption(id: string, index: number, key: string): Promise<string> {
+    const a = this.get(id), p = parsePrompt(a.screenText(40));
+    if (a.status !== 'blocked' || !p || p.key !== key) throw new Error(`${id}: soru değişti, tekrar bak`);
+    if (p.options[index] && /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) throw new Error(`${id}: bu seçenek telefondan verilemez`);
+    const keys = answerIndexKeys(p, index, a.term.modes.applicationCursorKeysMode);
+    if (!keys) throw new Error(`${id}: seçenek artık geçerli değil`);
+    for (const k of keys) { a.proc.write(k); await new Promise((r) => setTimeout(r, 80)); }
+    a.lastOutput = Date.now(); this.emit('change');
+    return p.options[index].label;
+  }
+
   // Standing approvals (config `rules`): answer "yes" to a blocked agent whose prompt fully matches a rule.
   // Never "always". Rules see the whole dialog (title, every line, Tip: lines too: p.text); a prompt the parser can't
   // prove it read completely (no top separator, line limit hit, a (y/n) question, ambiguous " · ") is left to a human.
@@ -1116,6 +1128,7 @@ export class Hub extends EventEmitter {
       case 'usage': return { usage: this.usage() };
       case 'approvals': return { approvals: this.approvals() };
       case 'approve': return { picked: await this.answer(p.id, (p.choice ?? 'yes') as Choice, p.key) };
+      case 'approve_option': return { picked: await this.answerOption(p.id, Number(p.index), String(p.key ?? '')) };
       case 'rules': return { rules: this.cfg.rules ?? [] };
       case 'rule_add': {   // only the human: an agent must not be able to widen its own permissions
         if (caller !== 'user') throw new Error('kural ekleme yalnız kullanıcıdan (agent içinden değil)');
@@ -1157,13 +1170,16 @@ export class Hub extends EventEmitter {
       case 'gate_request': return { seq: this.openGate(caller, p.title, p.detail) };   // anyone; from = the caller's identity
       case 'gate_wait': {
         const t = Math.min(Math.max(Number(p.timeout ?? 300) || 0, 0), 3600);
-        return { decision: await this.gates.wait(Number(p.seq), t * 1000) };
+        const seq = Number(p.seq), decision = await this.gates.wait(seq, t * 1000);
+        if (decision === 'pending') this.emit('gate', { kind: 'timeout', seq });
+        return { decision };
       }
       case 'gates': return { gates: this.gates.list() };
       case 'gate_cancel': {   // only the gate's own opener withdraws it (gave up waiting): nobody is left to act on a yes
         const g = this.gates.get(Number(p.seq));
         if (!g) return { ok: false };
         if (g.from !== caller) throw new Error(`gate #${g.seq} ${g.from}'in; yalnız açan geri çekebilir`);
+        this.emit('gate', { kind: 'withdrawn', seq: g.seq });
         this.gates.decide(g.seq, 'no');
         this.emit('change');
         return { ok: true };

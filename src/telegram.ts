@@ -14,11 +14,12 @@ import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 import type { Config } from './config.ts';
 
-export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
+export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
 
 export function phoneAllowed(method: string, p: any): boolean {
   if (!PHONE_ALLOWED.has(method)) return false;
   if (method === 'approve') return p?.choice === 'yes' || p?.choice === 'no';
+  if (method === 'approve_option') return Number.isInteger(p?.index) && p.index >= 0 && typeof p?.key === 'string';
   return true;
 }
 
@@ -50,7 +51,11 @@ export class Bridge extends EventEmitter {
   private firstSeen = new Map<string, number>();    // a:<agent>:<key> → first time it was seen (notifyDelay)
   private texts = new Map<number, string>();        // telegram message id → the text sent (to append the decision)
   private gateMsg = new Map<number, number>();      // gate seq → telegram message id
+  private planMsg = new Map<number, number>();
+  private approvalMsg = new Map<string, number>();
   private decidedHere = new Set<number>();          // gate seqs decided from the phone
+  private planDecidedHere = new Set<number>();
+  private approvalDecidedHere = new Set<string>();
   private status = new Map<string, string>();
   private idleSince = new Map<string, number>();
   private running?: Promise<void>;
@@ -77,9 +82,20 @@ export class Bridge extends EventEmitter {
 
   attach() {
     const on = (ev: string, fn: (...a: any[]) => void) => { this.hub.on(ev, fn); this.unsubs.push(() => this.hub.off(ev, fn)); };
-    for (const ev of ['change', 'plan']) on(ev, () => this.kick());
+    on('change', () => this.kick());
+    on('plan', (e: any) => {
+      if (e?.kind === 'approved' || e?.kind === 'rejected') {
+        for (const [seq, id] of this.planMsg) if (!this.planDecidedHere.has(seq)) { void this.mark(id, e.kind === 'approved', ' (Mac)'); this.planMsg.delete(seq); }
+      }
+      this.kick();
+    });
     on('gate', (e: any) => {
-      if ((e?.kind === 'yes' || e?.kind === 'no') && this.gateMsg.has(e.seq) && !this.decidedHere.has(e.seq)) void this.mark(this.gateMsg.get(e.seq)!, e.kind === 'yes', ' (Mac)');
+      if (this.gateMsg.has(e?.seq)) {
+        const id = this.gateMsg.get(e.seq)!;
+        if (e.kind === 'yes' || e.kind === 'no') { if (!this.decidedHere.has(e.seq)) void this.mark(id, e.kind === 'yes', ' (Mac)'); }
+        else if (e.kind === 'timeout') void this.mark(id, 'timeout');
+        else if (e.kind === 'withdrawn') void this.mark(id, null);
+      }
       this.kick();
     });
     on('stuck', (e: any) => { void this.say(`⏳ ${e?.id} ${e?.minutes} dakikadır ilerlemiyor — takılmış olabilir`); });
@@ -128,9 +144,10 @@ export class Bridge extends EventEmitter {
       if (id === null) this.sent.delete(k); else this.gateMsg.set(g.seq, id);
     }
     const pl = this.hub.plan;
+    for (const [seq, id] of this.planMsg) if ((!pl || pl.seq !== seq) && !this.planDecidedHere.has(seq)) { this.planMsg.delete(seq); void this.mark(id, null); }
     if (pl && !this.sent.has(`p:${pl.seq}`)) {
       this.sent.add(`p:${pl.seq}`);
-      if ((await this.sendPlan(pl)) === null) this.sent.delete(`p:${pl.seq}`);
+      const id = await this.sendPlan(pl); if (id === null) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, id);
     }
     const live = new Set<string>();
     for (const a of this.hub.approvals()) {
@@ -143,8 +160,10 @@ export class Bridge extends EventEmitter {
       if (now - first < delay) { next = Math.min(next, first + delay); continue; }
       this.sentPrompts.set(k, now);
       if ((await this.sendApproval(a)) === null) this.sentPrompts.delete(k);
+      else { const sent = this.sentPromptId; if (sent !== undefined) this.approvalMsg.set(k, sent); }
     }
     for (const k of this.firstSeen.keys()) if (!live.has(k)) this.firstSeen.delete(k);
+    for (const [k, id] of this.approvalMsg) if (!live.has(k) && !this.approvalDecidedHere.has(k)) { this.approvalMsg.delete(k); void this.mark(id, null); }
     // a question answered and gone for a while may come back as a new one (same command asked again later)
     for (const [k, t] of this.sentPrompts) if (!live.has(k) && now - t > 60_000) this.sentPrompts.delete(k);
     for (const a of this.hub.list?.() ?? []) {
@@ -178,11 +197,17 @@ export class Bridge extends EventEmitter {
     return this.say(`📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}\n${sum}`, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]]);
   }
 
-  private sendApproval(a: { id: string; title: string; prompt: Prompt | null }) {
+  private sentPromptId?: number;
+  private async sendApproval(a: { id: string; title: string; prompt: Prompt | null }) {
     const p = a.prompt!;
     const h = keyHash(p.key);
-    return this.say(`🔐 ${a.id} (${a.title}) izin istiyor\n${p.title}\n${p.body.join('\n')}\n${p.question}`.replace(/\n{2,}/g, '\n'),
-      [[{ text: '✅ Evet', data: `a:${a.id}:${h}:yes` }, { text: '❌ Hayır', data: `a:${a.id}:${h}:no` }]]);
+    const txt = `🔐 ${a.id} (${a.title}) izin istiyor\n${p.title}\n${p.body.join('\n')}\n${p.question}`.replace(/\n{2,}/g, '\n');
+    const yes = p.options.findIndex((o) => /^(yes|evet|trust|allow|approve|continue|proceed|accept|run|izin ver|İzin ver|devam)\b/i.test(o.label) && !/always|auto mode|bypass|yes,? and/i.test(o.label));
+    const no = p.options.findIndex((o) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(o.label));
+    const buttons: TgButton[][] = p.kind === 'yn' || yes >= 0 || no >= 0
+      ? [[{ text: '✅ Evet', data: `a:${a.id}:${h}:yes` }, { text: '❌ Hayır', data: `a:${a.id}:${h}:no` }]]
+      : [p.options.map((o, i) => ({ text: clip(o.label).slice(0, 60), data: `a:${a.id}:${h}:${i}` })).filter((_, i) => !/always|auto mode|bypass|yes,? and/i.test(p.options[i].label))];
+    const id = await this.say(txt, buttons); this.sentPromptId = id ?? undefined; return id;
   }
 
   // Everything that goes to the phone passes here: redacted, cut, failures swallowed (null).
@@ -201,11 +226,18 @@ export class Bridge extends EventEmitter {
 
   private hhmm() { return new Date(this.now()).toTimeString().slice(0, 5); }
 
-  private async mark(messageId: number, ok: boolean | null, note = '') {
+  private async mark(messageId: number, ok: boolean | null | 'timeout', note = '') {
     const orig = this.texts.get(messageId);
     if (orig === undefined) return;
-    const tail = ok === null ? `⌛ ${STALE}` : `${ok ? '✅ onaylandı' : '❌ reddedildi'}${note} ${this.hhmm()}`;
-    try { await this.api.edit(this.cfg.chatId, messageId, `${orig}\n— ${tail}`); } catch {}
+    this.texts.delete(messageId);
+    for (const [k, v] of this.gateMsg) if (v === messageId) this.gateMsg.delete(k);
+    for (const [k, v] of this.planMsg) if (v === messageId) this.planMsg.delete(k);
+    for (const [k, v] of this.approvalMsg) if (v === messageId) this.approvalMsg.delete(k);
+    for (const seq of this.decidedHere) if (!this.gateMsg.has(seq)) this.decidedHere.delete(seq);
+    for (const seq of this.planDecidedHere) if (!this.planMsg.has(seq)) this.planDecidedHere.delete(seq);
+    for (const key of this.approvalDecidedHere) if (!this.approvalMsg.has(key)) this.approvalDecidedHere.delete(key);
+    const tail = ok === 'timeout' ? '⌛ zaman aşımı' : ok === null ? `⏹ ${STALE}` : `${ok ? '✅ onaylandı' : '❌ reddedildi'}${note} ${this.hhmm()}`;
+    try { await this.api.edit(this.cfg.chatId, messageId, `${orig}\n— ${tail}`, true); } catch {}
   }
 
   private async reply(callbackId: string, text: string) {
@@ -232,7 +264,7 @@ export class Bridge extends EventEmitter {
   private async onButton(cb: NonNullable<TgUpdate['callback']>) {
     const parts = cb.data.split(':');
     const stale = async () => { await this.reply(cb.id, STALE); await this.mark(cb.messageId, null); };
-    const done = async (ok: boolean) => { await this.reply(cb.id, ok ? '✅ onaylandı' : '❌ reddedildi'); await this.mark(cb.messageId, ok); };
+    const done = async (ok: boolean) => { await this.reply(cb.id, ok ? '✅ onaylandı' : '❌ reddedildi'); await this.mark(cb.messageId, ok, ' (telefon)'); };
     try {
       if (parts[0] === 'g' && parts.length === 3 && (parts[2] === 'yes' || parts[2] === 'no')) {
         const seq = Number(parts[1]);
@@ -244,14 +276,20 @@ export class Bridge extends EventEmitter {
       if (parts[0] === 'p' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) {
         const seq = Number(parts[1]);
         if (this.hub.plan?.seq !== seq) return stale();
+        this.planDecidedHere.add(seq);
         await this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq });
         return done(parts[2] === 'ok');
       }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
-        if (choice !== 'yes' && choice !== 'no') return this.reply(cb.id, '“Her zaman” izni telefondan verilemez; Mac başından ver.');
+        const index = Number(choice);
         const p = this.hub.approvals().find((a) => a.id === id)?.prompt;
         if (!p || keyHash(p.key) !== hash) return stale();
+        this.approvalDecidedHere.add(`a:${id}:${p.key}`);
+        if (choice !== 'yes' && choice !== 'no') {
+          if (!Number.isInteger(index) || index < 0 || index >= p.options.length || /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) return this.reply(cb.id, 'Bu seçenek telefondan verilemez.');
+          await this.call('approve_option', { id, index, key: p.key }); return done(true);
+        }
         await this.call('approve', { id, choice, key: p.key });
         return done(choice === 'yes');
       }
@@ -302,8 +340,11 @@ export class Bridge extends EventEmitter {
           const pl = this.hub.plan;
           if (!items.length && !gates.length && !pl) { await this.say('bekleyen onay yok'); return; }
           for (const g of gates) { const id = await this.sendGate(g); if (id !== null) this.gateMsg.set(g.seq, id); }
-          if (pl) await this.sendPlan(pl);
-          for (const a of items) await this.sendApproval(a);
+          if (pl) { const id = await this.sendPlan(pl); if (id !== null) this.planMsg.set(pl.seq, id); }
+          for (const a of items) {
+            const id = await this.sendApproval(a);
+            if (id !== null && a.prompt) this.approvalMsg.set(`a:${a.id}:${a.prompt.key}`, id);
+          }
           return;
         }
         case '/dur': {

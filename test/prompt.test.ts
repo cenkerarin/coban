@@ -47,6 +47,12 @@ test('folder trust dialog: unnumbered, default is "No, exit"', () => {
   assert.equal(pickOption(p, 'always'), -1);
 });
 
+test('codex trust prompt yes picks Trust and continue', () => {
+  const p: any = { kind: 'menu', options: [{ label: 'Back', selected: true }, { label: 'Trust and continue', selected: false }] };
+  assert.equal(pickOption(p, 'yes'), 1);
+  assert.equal(pickOption({ ...p, options: [{ label: 'Back', selected: true }, { label: 'Trust and continue', selected: false }] }, 'no'), 0);
+});
+
 test('selection already moved, plain y/n prompts, and no prompt at all', () => {
   const moved = fx('claude-bash.txt').replace(' ❯ 1. Yes', '   1. Yes').replace('   4. No', ' ❯ 4. No');
   assert.deepEqual(answerKeys(parsePrompt(moved)!, 'yes', false), [UP, UP, UP, '\r']);

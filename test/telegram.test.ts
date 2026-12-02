@@ -29,6 +29,7 @@ class FakeHub extends EventEmitter implements BridgeHub {
     if (method === 'agents') return { agents: [{ id: 'w1', profile: 'h2', status: 'working', task: 'iş' }], queued: [] };
     if (method === 'gate_decide') { this.gateList = this.gateList.filter((g) => g.seq !== p.seq); return { ok: true }; }
     if (method === 'approve') return { picked: 'y' };
+    if (method === 'approve_option') return { picked: 'option' };
     if (method === 'read') return { id: p.id, status: 'working', screen: `ekran ${GHP}` };
     return { ok: true };
   }
@@ -36,11 +37,11 @@ class FakeHub extends EventEmitter implements BridgeHub {
 
 class FakeApi {
   sent: { chatId: number; text: string; buttons?: TgButton[][]; id: number }[] = [];
-  edits: { chatId: number; messageId: number; text: string }[] = [];
+  edits: { chatId: number; messageId: number; text: string; clearButtons?: boolean }[] = [];
   answers: { id: string; text?: string }[] = [];
   private n = 100;
   async send(chatId: number, text: string, buttons?: TgButton[][]) { const id = ++this.n; this.sent.push({ chatId, text, buttons, id }); return id; }
-  async edit(chatId: number, messageId: number, text: string) { this.edits.push({ chatId, messageId, text }); }
+  async edit(chatId: number, messageId: number, text: string, clearButtons?: boolean) { this.edits.push({ chatId, messageId, text, clearButtons }); }
   async answer(id: string, text?: string) { this.answers.push({ id, text }); }
   async getUpdates(): Promise<TgUpdate[]> { return []; }
 }
@@ -239,7 +240,7 @@ test('decision edits message', async () => {
   assert.deepEqual(hub.calls[0], ['user', 'gate_decide', { seq: 7, decision: 'yes' }]);
   const hhmm = new Date(clock.now()).toTimeString().slice(0, 5);
   assert.equal(api.edits[0].messageId, msg.id);
-  assert.equal(api.edits[0].text, `${msg.text}\n— ✅ onaylandı ${hhmm}`);
+  assert.equal(api.edits[0].text, `${msg.text}\n— ✅ onaylandı (telefon) ${hhmm}`);
   assert.equal(api.answers.length, 1);
   // plan rejected from the phone
   hub.plan = { seq: 3, title: 'login', nodes: [{ id: 'a', profile: 'h2', task: 't' }], warnings: [] };
@@ -248,5 +249,51 @@ test('decision edits message', async () => {
   assert.deepEqual(pm.buttons![0].map((x) => x.data), ['p:3:ok', 'p:3:no']);
   await b.onUpdate(cb('p:3:no', pm.id));
   assert.deepEqual(hub.calls.at(-1), ['user', 'plan_reject', { seq: 3 }]);
-  assert.equal(api.edits.at(-1)!.text, `${pm.text}\n— ❌ reddedildi ${hhmm}`);
+  assert.equal(api.edits.at(-1)!.text, `${pm.text}\n— ❌ reddedildi (telefon) ${hhmm}`);
+});
+
+test('gate decided on Mac edits phone message and removes buttons', async () => {
+  const { hub, api, b, clock } = setup();
+  hub.gateList = [{ seq: 21, from: 'w1', title: 'deploy', detail: '', at: 0 }]; hub.emit('change'); await b.flush();
+  const msg = api.sent[0]; hub.gateList = []; hub.emit('gate', { kind: 'yes', seq: 21 }); await b.flush();
+  assert.match(api.edits[0].text, /— ✅ onaylandı \(Mac\)/);
+  assert.equal(api.edits[0].clearButtons, true);
+});
+
+test('plan approved on Mac closes phone message', async () => {
+  const { hub, api, b } = setup(); hub.plan = { seq: 3, title: 'plan', nodes: [], warnings: [] };
+  hub.emit('plan', { kind: 'set' }); await b.flush(); hub.plan = undefined;
+  hub.emit('plan', { kind: 'approved' }); await b.flush();
+  assert.match(api.edits[0].text, /— ✅ onaylandı \(Mac\)/); assert.equal(api.edits[0].clearButtons, true);
+});
+
+test('permission answered on Mac closes phone message', async () => {
+  const { hub, api, b } = setup(); hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude', prompt: prompt('K1') }];
+  hub.emit('change'); await b.flush(); hub.appr = []; hub.emit('change'); await b.flush();
+  assert.match(api.edits[0].text, /— ⏹ artık geçerli değil/); assert.equal(api.edits[0].clearButtons, true);
+});
+
+test('gate timeout marks message expired', async () => {
+  const { hub, api, b } = setup(); hub.gateList = [{ seq: 22, from: 'w1', title: 'wait', detail: '', at: 0 }];
+  hub.emit('change'); await b.flush(); hub.emit('gate', { kind: 'timeout', seq: 22 });
+  assert.match(api.edits[0].text, /— ⌛ zaman aşımı/); assert.equal(api.edits[0].clearButtons, true);
+});
+
+test('phone decision edits once, not again on hub event', async () => {
+  const { hub, api, b } = setup(); hub.gateList = [{ seq: 23, from: 'w1', title: 'once', detail: '', at: 0 }];
+  hub.emit('change'); await b.flush(); const msg = api.sent[0]; await b.onUpdate(cb('g:23:yes', msg.id));
+  hub.emit('gate', { kind: 'yes', seq: 23 }); assert.equal(api.edits.length, 1);
+  assert.match(api.edits[0].text, /\(telefon\)/);
+});
+
+test('non yes/no prompt sends its own options as buttons', async () => {
+  const { hub, api, b } = setup(); hub.appr = [{ id: 'w1', profile: 'Codex', title: 'Codex', prompt: { ...prompt('K2'), kind: 'menu', options: [{ label: 'Inspect details', selected: true }, { label: 'Open settings', selected: false }] } }];
+  hub.emit('change'); await b.flush(); assert.deepEqual(api.sent[0].buttons![0].map((x) => x.data), [`a:w1:${h8('K2')}:0`, `a:w1:${h8('K2')}:1`]);
+  await b.onUpdate(cb(`a:w1:${h8('K2')}:1`, api.sent[0].id));
+  assert.deepEqual(hub.calls.at(-1), ['user', 'approve_option', { id: 'w1', index: 1, key: 'K2' }]);
+});
+
+test('always option never offered on phone', async () => {
+  const { hub, api, b } = setup(); hub.appr = [{ id: 'w1', profile: 'h2', title: 'Codex', prompt: { ...prompt('K3'), kind: 'menu', options: [{ label: 'Yes', selected: true }, { label: 'Yes, and always allow', selected: false }] } }];
+  hub.emit('change'); await b.flush(); assert.ok(!api.sent[0].buttons!.flat().some((x) => /always/i.test(x.text)));
 });

@@ -68,8 +68,8 @@ export class TgApi {
   }
 
   // Replaces the text and, since no reply_markup is given, removes the buttons.
-  async edit(chatId: number, messageId: number, text: string): Promise<void> {
-    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true } });
+  async edit(chatId: number, messageId: number, text: string, clearButtons = true): Promise<void> {
+    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
   }
 
   async answer(callbackId: string, text?: string): Promise<void> {

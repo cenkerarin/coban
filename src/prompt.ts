@@ -117,10 +117,13 @@ export function pickOption(p: Prompt, choice: Choice): number {
   const o = p.options.map((x) => x.label);
   if (choice === 'yes') {
     const plain = o.findIndex((l) => /^(yes|evet)\b/i.test(l) && !/^yes,? and\b/i.test(l));
-    return plain >= 0 ? plain : o.findIndex((l) => /^(yes|evet)\b/i.test(l));
+    if (plain >= 0) return plain;
+    const yes = o.findIndex((l) => /^(yes|evet)\b/i.test(l));
+    if (yes >= 0) return yes;
+    return o.findIndex((l) => /^(trust|allow|approve|continue|proceed|accept|run|izin ver|İzin ver|devam)\b/i.test(l));
   }
   if (choice === 'always') return o.findIndex((l) => /^yes,? and\b/i.test(l) && !/auto mode|bypass/i.test(l));
-  const no = o.findIndex((l) => /^(no|hayır)\b/i.test(l));
+  const no = o.findIndex((l) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(l));
   return no >= 0 ? no : o.length - 1;
 }
 
@@ -130,6 +133,13 @@ export function answerKeys(p: Prompt, choice: Choice, appCursor: boolean): strin
   if (p.kind === 'yn') return [choice === 'no' ? 'n' : 'y', '\r'];
   const target = pickOption(p, choice);
   if (target < 0) return null;
+  const from = Math.max(0, p.options.findIndex((o) => o.selected));
+  const arrow = (appCursor ? '\x1bO' : '\x1b[') + (target > from ? 'B' : 'A');
+  return [...Array(Math.abs(target - from)).fill(arrow), '\r'];
+}
+
+export function answerIndexKeys(p: Prompt, target: number, appCursor: boolean): string[] | null {
+  if (p.kind !== 'menu' || !Number.isInteger(target) || target < 0 || target >= p.options.length) return null;
   const from = Math.max(0, p.options.findIndex((o) => o.selected));
   const arrow = (appCursor ? '\x1bO' : '\x1b[') + (target > from ? 'B' : 'A');
   return [...Array(Math.abs(target - from)).fill(arrow), '\r'];
