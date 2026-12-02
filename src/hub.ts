@@ -12,6 +12,7 @@ import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
+import { Gates } from './gate.ts';
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const CLEAN_EXIT = [0, 130, 143];
@@ -30,8 +31,9 @@ const SETTLED: Status[] = ['idle', 'blocked', 'limited', 'error', 'exited'];
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
 // RPC methods that act on other agents or widen permissions: only the user or the orchestrator may call them.
 const PRIVILEGED = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
-// RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan.
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject']);
+// RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
+// The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide']);
 // Agent-authored message text, made safe to paste into another agent: NFKC + no invisible format characters (so
 // "[\u200bcoban" can't slip past), "[coban" defused, and every line after the first quoted with "  » " so nothing in
 // it starts a line of its own (coban's framing "[coban mesajı · from → to]" always starts a line).
@@ -54,7 +56,7 @@ export function describeRequest(method: string, p: any): string[] {
     spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'task'],
     approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
     rule_add: ['match', 'cwd', 'profile'], rule_rm: ['n'], agent_token: ['id'],
-    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'],
+    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'],
   };
   for (const k of fields[method] ?? Object.keys(p ?? {})) if (p?.[k] !== undefined) out.push(`${k}: ${v(p[k])}`);
   if (method === 'agent_token') out.push('(bu agent adına komut çalıştırma yetkisi verir)');
@@ -131,6 +133,7 @@ Kurallar:
 - Aynı dosyalara yazacak iki işçi açma; gerekiyorsa ayrı git worktree kullandır.
 - Ağır kod işini Opus profillerine, okuma/inceleme/küçük işleri Sonnet profillerine ver; hesapları dengeli kullan: iş vermeden önce \`coban usage\` bak ve işi (uygun modeldeki) EN AZ HARCAMIŞ hesaba ver. "limited" olan işçiyi coban otomatik olarak en az harcamış uygun hesaba devreder (<eski>-devir); sen sadece gelen devir bildirimini doğrula, uygun hesap yoksa kullanıcıya bildir.
 - "error" = agent hiç çalışamıyor (çıkış yapılmış hesap, süresi dolmuş token, sağlayıcı isteği reddediyor). Kendiliğinden düzelmez: görevi başka profile ver, işçiyi kapat, kullanıcıya hangi hesabın sorunlu olduğunu söyle.
+- Gate'leri (\`coban gates\`, "⛔ gate") sen onaylayamazsın, kullanıcıya bırak: geri alınamaz adımlar için yalnız kullanıcı karar verir.
 - "blocked" işçinin sorusunu \`coban approvals\` ile gör; güvenli ve görev kapsamındaysa \`coban approve <id>\` ile onayla, kapsam dışıysa \`coban approve <id> no\`, emin değilsen kullanıcıya sor (kullanıcı da coban'ın izin kutusundan onaylayabilir).
 - Bitince sonucu doğrula ve kullanıcıya kısa özet ver.`;
 
@@ -194,6 +197,7 @@ export class Hub extends EventEmitter {
   focus = '';
   log: Msg[] = [];
   board: Msg[] = [];                              // shared box: `coban post all`
+  gates = new Gates();                            // `coban gate`: pending user-only approvals (src/gate.ts)
   notifier: Notifier = (t, x) => { notify(this.cfg, t, x); };
   private notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private maybeNotify(a: Agent, s: 'blocked' | 'limited') {
@@ -470,6 +474,7 @@ export class Hub extends EventEmitter {
     this.finalizeCost(a, 'kapatıldı');
     a.kill();
     for (const [t, x] of this.tokens) if (x === id) this.tokens.delete(t);
+    this.gates.dropFrom(id);   // nobody left to act on a yes
     const job = this.jobs.get(id);
     this.jobs.delete(id);
     this.worked.delete(id);
@@ -995,6 +1000,26 @@ export class Hub extends EventEmitter {
     this.emit('change');
   }
 
+  // ── gates (`coban gate`): an external tool asks the human before an irreversible step ──
+  openGate(from: string, title: unknown, detail: unknown): number {
+    const flat = (x: unknown, n: number) => String(x ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, '').slice(0, n);
+    const t = flat(title, 200).replace(/\s+/g, ' ').trim();
+    if (!t) throw new Error('gate: başlık gerekli');
+    const seq = this.gates.open(from, t, flat(detail, 20_000));
+    try { this.notifier('coban', `⛔ gate #${seq} ${from}: ${t}`); } catch {}
+    this.emit('gate', { kind: 'open', seq, from, title: t });
+    this.emit('change');
+    return seq;
+  }
+
+  decideGate(seq: number, decision: unknown): { ok: true } {
+    const g = this.gates.get(seq);
+    this.gates.decide(seq, decision as 'yes' | 'no');
+    this.emit('gate', { kind: decision, seq, from: g!.from, title: g!.title });
+    this.emit('change');
+    return { ok: true };
+  }
+
   async handle(caller: string, method: string, p: any): Promise<unknown> {
     // Outside CLI (or an agent that dropped its token): user rights only with the human's yes in the TUI.
     if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method)) && this.confirmUI) {
@@ -1004,6 +1029,10 @@ export class Hub extends EventEmitter {
       if (method === 'plan_approve' || method === 'plan_reject') {
         shown = { plan: this.plan ? planSummary(this.plan, this.plan.warnings) : null };
         p = { seq: this.plan?.seq ?? 0 };
+      }
+      if (method === 'gate_decide') {   // same for a gate: show the hub's own record of it, not the request's words
+        const g = this.gates.get(Number(p.seq));
+        shown = { gate: g ? `#${g.seq} ${g.from}: ${g.title}` : null, decision: p.decision };
       }
       if (!(await this.requestConfirm(method, shown))) throw new Error(`${method}: kullanıcı arayüzde onaylamadı`);
       caller = 'user';
@@ -1092,6 +1121,21 @@ export class Hub extends EventEmitter {
       }
       case 'plan_approve': return this.approvePlan(typeof p.seq === 'number' ? p.seq : undefined);   // user only
       case 'plan_reject': return this.rejectPlan(typeof p.seq === 'number' ? p.seq : undefined);
+      case 'gate_request': return { seq: this.openGate(caller, p.title, p.detail) };   // anyone; from = the caller's identity
+      case 'gate_wait': {
+        const t = Math.min(Math.max(Number(p.timeout ?? 300) || 0, 0), 3600);
+        return { decision: await this.gates.wait(Number(p.seq), t * 1000) };
+      }
+      case 'gates': return { gates: this.gates.list() };
+      case 'gate_cancel': {   // only the gate's own opener withdraws it (gave up waiting): nobody is left to act on a yes
+        const g = this.gates.get(Number(p.seq));
+        if (!g) return { ok: false };
+        if (g.from !== caller) throw new Error(`gate #${g.seq} ${g.from}'in; yalnız açan geri çekebilir`);
+        this.gates.decide(g.seq, 'no');
+        this.emit('change');
+        return { ok: true };
+      }
+      case 'gate_decide': return this.decideGate(Number(p.seq), p.decision);   // user only
       default: throw new Error(`bilinmeyen komut: ${method}`);
     }
   }

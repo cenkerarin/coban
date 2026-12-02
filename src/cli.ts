@@ -25,6 +25,11 @@ Agent'ların içinden (veya başka bir terminalden):
                                       ctx görevin içine eklenir (--ctx gibi); files: aynı dosyayı sırasız yazan iki düğüm için uyarı
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
+  coban gate "<başlık>" [--detail-file f] [--timeout sn]
+                                      kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; tavan gibi araçlar kullanır)
+                                      çıkış: evet 0 · hayır 1 · zaman aşımı 2 — onayı YALNIZ kullanıcı verir (orkestratör veremez)
+  coban gates                         bekleyen gate'ler
+  coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
@@ -58,7 +63,7 @@ const inAgent = () => 'COBAN_TOKEN' in process.env || 'COBAN_AGENT' in process.e
 // The hub knows callers by token only: an agent's own COBAN_TOKEN. A human's terminal has none; its privileged
 // requests (spawn/approve/key/kill/rule) wait for a "y" in the coban window.
 const token = () => process.env.COBAN_TOKEN ?? '';
-const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject']);
+const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide']);
 
 function call(method: string, params: object): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -324,6 +329,36 @@ async function main() {
       const r = await call('plan_set', plan && typeof plan === 'object' && !Array.isArray(plan) ? { ...plan, cwd } : plan);
       return print(r, () => [`plan gönderildi: ${r.title} · ${r.n} iş — kullanıcının onayı bekleniyor (coban wait)${r.replaced !== undefined ? ` · önceki plan ("${r.replaced}") yerine` : ''}`,
         ...r.warnings.map((w: string) => `⚠ ${w}`)].join('\n'));
+    }
+    case 'gate': {
+      const title = pos.join(' ').trim();
+      if (!title) { console.error('kullanım: coban gate "<başlık>" [--detail-file f] [--timeout sn]'); process.exit(64); }
+      const df = typeof flags['detail-file'] === 'string' ? flags['detail-file'] : undefined;
+      const detail = df ? fs.readFileSync(df === '-' ? 0 : df, 'utf8') : '';
+      const limit = num(flags.timeout);   // none: wait until the human decides
+      const { seq } = await call('gate_request', { title, detail });
+      if (process.stderr.isTTY) console.error(`coban: gate #${seq} açıldı, kullanıcının kararı bekleniyor (arayüzde ^b g)…`);
+      const end = limit === undefined ? Infinity : Date.now() + Math.max(0, limit) * 1000;
+      let decision = 'pending';
+      const withdraw = () => call('gate_cancel', { seq }).catch(() => {});
+      process.once('SIGINT', () => { void withdraw().then(() => process.exit(130)); });
+      do {
+        const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+        decision = (await call('gate_wait', { seq, timeout: Math.min(left, 300) })).decision;
+      } while (decision === 'pending' && Date.now() < end);
+      if (decision === 'pending') await withdraw();   // nobody waits on it any more: a later yes must not count
+      print({ seq, decision }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`);
+      process.exit(decision === 'yes' ? 0 : decision === 'no' ? 1 : 2);
+    }
+    case 'gates': {
+      const r = await call('gates', {});
+      return print(r, () => r.gates.length ? r.gates.map((g: any) => `#${g.seq}  ${g.from}  ${one(g.title)}${g.detail ? `  (detay ${g.detail.split('\n').length} satır)` : ''}`).join('\n') : '(bekleyen gate yok)');
+    }
+    case 'gate-approve': {
+      const seq = Number(pos[0]);
+      if (!Number.isInteger(seq)) { console.error('kullanım: coban gate-approve <seq> [yes|no]'); process.exit(64); }
+      const r = await call('gate_decide', { seq, decision: pos[1] ?? 'yes' });
+      return print(r, () => `gate #${seq}: ${(pos[1] ?? 'yes') === 'yes' ? 'onaylandı' : 'reddedildi'}`);
     }
     case 'map': console.log(repoMap(process.cwd(), pos[0] ?? '')); return;
     case 'help': case '-h': case '--help': console.log(HELP); return;
