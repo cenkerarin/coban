@@ -6,11 +6,13 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
-import { pollLoop, type TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { execFile } from 'node:child_process';
+import { pollLoop, TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
+import type { Config } from './config.ts';
 
 export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
 
@@ -70,7 +72,7 @@ export class Bridge extends EventEmitter {
     this.attach();
     this.kick();
     signal.addEventListener('abort', () => this.detach(), { once: true });
-    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => { if (n === 1) this.emit('down', e); });
+    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => { if (n === 1) this.emit('down', e); }, { skipBacklog: true });
   }
 
   attach() {
@@ -317,4 +319,57 @@ export class Bridge extends EventEmitter {
       await this.say(`⚠️ ${e?.message ?? e}`);
     }
   }
+}
+
+// ── wiring (cli.ts) ──────────────────────────────────────────────
+export const KEYCHAIN_SERVICE = 'coban/telegram-bot';
+export type Exec = (cmd: string, args: string[]) => Promise<string>;
+const defaultExec: Exec = (cmd, args) => new Promise((resolve, reject) => {
+  execFile(cmd, args, { timeout: 10_000 }, (e, stdout) => (e ? reject(e) : resolve(String(stdout))));
+});
+
+// The bot token, read from the login Keychain; null when it isn't there. Never logged, never written anywhere.
+export async function readToken(exec: Exec = defaultExec): Promise<string | null> {
+  try {
+    const t = (await exec('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'])).trim();
+    return t || null;
+  } catch { return null; }
+}
+
+const SETUP = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a coban -w`;
+
+type Deps = { exec?: Exec; fetchImpl?: typeof fetch; signal?: AbortSignal };
+type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown };
+
+// Starts the bridge when the config has telegram.chatId and the Keychain has the token; else null. Without a
+// `telegram` block it does nothing at all (no Keychain read, no network). Problems become one line in the feed.
+export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {}): Promise<Bridge | null> {
+  const tg = cfg.telegram;
+  if (!tg) return null;
+  const feed = (t: string) => { try { hub.post('coban', 'user', t); } catch {} };
+  if (typeof tg.chatId !== 'number' || !Number.isFinite(tg.chatId)) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
+  const token = await readToken(deps.exec);
+  if (!token) { feed(`telegram: Keychain'de bot token'ı yok (${KEYCHAIN_SERVICE}); kurulum: ${SETUP}`); return null; }
+  const b = new Bridge(hub, { chatId: tg.chatId, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
+  let warned = false;
+  b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
+  b.start(deps.signal ?? new AbortController().signal);
+  return b;
+}
+
+// `coban telegram link`: finds the chat that last wrote to the bot and, on a yes, saves its id as telegram.chatId.
+export async function linkTelegram(io: { ask: (q: string) => Promise<boolean>; out: (s: string) => void; save: (chatId: number) => void }, deps: Deps = {}): Promise<number> {
+  const token = await readToken(deps.exec);
+  if (!token) { io.out(`Keychain'de bot token'ı yok. Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${SETUP}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
+  let ups: TgUpdate[];
+  try { ups = await new TgApi(token, deps.fetchImpl ?? fetch).getUpdates(0, 0); }
+  catch (e: any) { io.out(`Telegram'a sorulamadı: ${e.message}${/409/.test(e.message) ? ' (coban açıkken bot zaten dinleniyor; önce arayüzü kapat)' : ''}`); return 1; }
+  const last = [...ups].reverse().find((u) => u.chatId && u.text !== undefined);
+  if (!last) { io.out('Bota gelen mesaj yok. Telegram\'da bota bir mesaj at (ör. /start), sonra tekrar çalıştır.'); return 1; }
+  const preview = redact(last.text ?? '').replace(/\s+/g, ' ').slice(0, 60);
+  io.out(`Son mesaj: "${preview}" · sohbet: ${last.chatId}`);
+  if (!(await io.ask('Bu sohbet coban\'a bağlansın mı? Yalnız bu sohbetten gelen komutlar işlenir. (y/n) '))) { io.out('vazgeçildi'); return 1; }
+  io.save(last.chatId);
+  io.out(`bağlandı: telegram.chatId = ${last.chatId}. coban'ı yeniden aç; Telegram hesabında iki adımlı doğrulama açık olsun.`);
+  return 0;
 }

@@ -110,3 +110,24 @@ test('token never in thrown error', async () => {
   assert.ok(!e2.message.includes('SECRET'), e2.message);
   assert.ok(!JSON.stringify(e2).includes('SECRET'));
 });
+
+test('skipBacklog: first poll drops what came while coban was off', async () => {
+  const ac = new AbortController();
+  const offsets: number[] = [];
+  const got: string[] = [];
+  let n = 0;
+  const api = {
+    async getUpdates(offset: number): Promise<TgUpdate[]> {
+      offsets.push(offset);
+      n++;
+      if (n === 1) throw new Error('down at start');
+      if (n === 2) return [{ id: 50, chatId: 5, text: '/dur w1 (dünden)' }];
+      if (n === 3) return [{ id: 51, chatId: 5, text: 'yeni' }];
+      ac.abort();
+      return [];
+    },
+  } as unknown as TgApi;
+  await pollLoop(api, (u) => { got.push(u.text!); }, ac.signal, async () => {}, undefined, { skipBacklog: true });
+  assert.deepEqual(offsets, [-1, -1, 51, 52]);
+  assert.deepEqual(got, ['yeni']);
+});

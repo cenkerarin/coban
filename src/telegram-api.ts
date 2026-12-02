@@ -86,19 +86,23 @@ const delay = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) 
 
 // Long-poll until `signal` aborts. After a successful getUpdates the offset is the last id + 1 (Telegram then forgets
 // what came before). On failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
+// skipBacklog: the first successful poll only moves the offset past what is queued (sent while coban was off: a
+// yesterday's "/dur w1" must not run now) and hands nothing to onUpdate.
 export async function pollLoop(
   api: Pick<TgApi, 'getUpdates'>,
   onUpdate: (u: TgUpdate) => unknown,
   signal: AbortSignal,
   sleep: (ms: number, signal?: AbortSignal) => Promise<void> = delay,
   onError?: (e: Error, fails: number) => void,
+  opts: { skipBacklog?: boolean } = {},
 ): Promise<void> {
   let offset = 0;
   let fails = 0;
+  let skip = !!opts.skipBacklog;
   while (!signal.aborted) {
     let ups: TgUpdate[];
     try {
-      ups = await api.getUpdates(offset, 50, signal);
+      ups = skip ? await api.getUpdates(-1, 0, signal) : await api.getUpdates(offset, 50, signal);
     } catch (e: any) {
       if (signal.aborted) break;
       fails++;
@@ -107,6 +111,11 @@ export async function pollLoop(
       continue;
     }
     fails = 0;
+    if (skip) {
+      skip = false;
+      for (const u of ups) offset = Math.max(offset, u.id + 1);
+      continue;
+    }
     for (const u of ups) {
       offset = Math.max(offset, u.id + 1);
       try { await onUpdate(u); } catch {}
