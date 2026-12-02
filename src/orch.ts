@@ -93,9 +93,15 @@ export function workFingerprint(cwd: string | undefined, maxFiles = 20000): stri
 
 // Reads a small regular file only: a worker could replace .git/HEAD etc. with a FIFO/device/symlink to hang or steer coban.
 function smallFile(p: string, max = 4096): string {
-  const st = fs.lstatSync(p);
-  if (!st.isFile() || st.size > max) throw new Error('not a small regular file');
-  return fs.readFileSync(p, 'utf8');
+  // One open, then checks on the descriptor (no lstat→read race); O_NONBLOCK so a FIFO swapped in can't block the open.
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (!fs.fstatSync(fd).isFile()) throw new Error('not a regular file');
+    const buf = Buffer.alloc(max + 1);
+    const n = fs.readSync(fd, buf, 0, max + 1, 0);
+    if (n > max) throw new Error('too large');
+    return buf.toString('utf8', 0, n);
+  } finally { fs.closeSync(fd); }
 }
 
 // HEAD commit read from files (no git process). Handles worktrees (.git file → gitdir), loose and packed refs.
