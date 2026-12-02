@@ -12,7 +12,7 @@ import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLi
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
-import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, type Job, type Queued } from './orch.ts';
+import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates } from './gate.ts';
 
@@ -632,7 +632,10 @@ export class Hub extends EventEmitter {
     if (!job?.verify || job.verifyState === 'running' || a.role !== 'worker') return;
     if (a.status === 'idle' && (!this.worked.has(a.id) || a.inbox.some((m) => !m.delivered))) return;
     if (job.verifyState === 'gaveup' || (job.verifyState === 'pass' && a.status === 'exited')) return;
-    if (job.verifyState === 'pass') job.verifyTries = 0; // worked again after passing: a fresh round
+    const fp = workFingerprint(a.cwd), wasPass = job.verifyState === 'pass';
+    // Woke up (a message, a status question) but changed nothing since the last pass: nothing to verify or report again.
+    if (wasPass && fp !== null && fp === job.passedFp) return;
+    if (wasPass) job.verifyTries = 0; // worked again after passing: a fresh round
     const seq = a.settledSeq, max = this.cfg.verifyTries ?? 3;
     job.verifyState = 'running';
     job.verifyTries++;
@@ -642,7 +645,8 @@ export class Hub extends EventEmitter {
       if (a.settledSeq !== seq && a.status !== 'exited') { job.verifyState = undefined; job.verifyTries--; this.verify(a); return; } // it moved on: check again later
       if (code === 0) {
         job.verifyState = 'pass';
-        tell(`${a.id} doğrulama geçti: ${job.verify}`);
+        job.passedFp = fp ?? undefined;
+        if (!wasPass || fp !== null) tell(`${a.id} doğrulama geçti: ${job.verify}`); // outside git: report the first pass only
       } else if (a.status === 'exited' || job.verifyTries >= max) {
         job.verifyState = 'gaveup';
         tell(`${a.id} doğrulama ${job.verifyTries}. denemede de başarısız (çıkış ${code}): ${job.verify}${a.status === 'exited' ? ' — işçi kapanmış' : ''}\n${tail(out, 15, 1200)}`);

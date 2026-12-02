@@ -2,6 +2,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { exec, execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { safeTest } from './config.ts';
 
 // Per-worker extras set at spawn time (`--worktree`, `--verify`).
@@ -11,6 +12,7 @@ export type Job = {
   verify?: string;         // shell command run in the worker's cwd whenever it settles after working
   verifyState?: 'running' | 'pass' | 'fail' | 'gaveup';
   verifyTries: number;
+  passedFp?: string;       // workFingerprint of the cwd when verify last passed
 };
 
 // A spawn waiting for other agents (`--after`).
@@ -58,6 +60,16 @@ export function tail(text: string, lines = 40, chars = 3000): string {
   let t = text.trimEnd().split('\n').slice(-lines).join('\n');
   if (t.length > chars) t = '…' + t.slice(-chars);
   return t;
+}
+
+// What a worker has changed in `cwd`: HEAD + status + uncommitted diff. null outside a git repo (then nothing to compare).
+export function workFingerprint(cwd: string | undefined): string | null {
+  if (!cwd) return null;
+  try {
+    const h = createHash('sha1');
+    for (const a of [['rev-parse', 'HEAD'], ['status', '--porcelain'], ['diff', 'HEAD']]) h.update(execFileSync('git', a, { cwd, stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 << 20 }));
+    return h.digest('hex');
+  } catch { return null; }
 }
 
 // Config `verifyAllow`: when set, a verify command must fully match one of these regexes; unset keeps the old behaviour.

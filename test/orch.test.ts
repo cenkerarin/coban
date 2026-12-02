@@ -174,3 +174,23 @@ test('error notice to the orchestrator carries a fixed category, never the worke
     hub.kill('ew');
   } finally { hub.cfg.profiles.pop(); }
 });
+
+test('verify: a worker that settles again with no new changes is not re-verified and the orchestrator is not re-told', async () => {
+  const dir = tmp();
+  const g = (...a: string[]) => execFileSync('git', a, { cwd: dir, stdio: 'pipe' });
+  g('init', '-q'); g('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'init');
+  const counter = path.join(tmp(), 'runs');
+  hub.spawn({ profile: 'fake', role: 'worker', name: 'rv', task: 'iş', cwd: dir, verify: `echo x >> ${counter}` });
+  const passes = () => hub.log.filter((m) => m.to === 'user' && m.text.includes('rv doğrulama geçti')).length;
+  const runs = () => fs.readFileSync(counter, 'utf8').trim().split('\n').length;
+  await until(() => passes() === 1, 15000);
+  hub.post('user', 'rv', 'durum ne?');           // wakes it: works, settles idle again, repo unchanged
+  await until(() => hub.get('rv').settledSeq >= 2 && hub.get('rv').status === 'idle', 15000);
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.equal(runs(), 1, 'verify not re-run without changes');
+  assert.equal(passes(), 1, 'orchestrator not told again');
+  fs.writeFileSync(path.join(dir, 'f.txt'), 'yeni');   // a real change → verified and reported again
+  hub.post('user', 'rv', 'devam');
+  await until(() => passes() === 2, 15000);
+  assert.equal(runs(), 2);
+});
