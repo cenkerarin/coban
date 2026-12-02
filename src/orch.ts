@@ -75,13 +75,15 @@ export function workFingerprint(cwd: string | undefined, maxFiles = 20000): stri
     let n = 0;
     const walk = (dir: string): boolean => {
       for (const e of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : 1))) {
-        if (FP_SKIP.has(e.name) || e.isSymbolicLink()) continue;
-        const p = path.join(dir, e.name);
-        if (e.isDirectory()) { if (!walk(p)) return false; continue; }
-        if (!e.isFile()) continue;
+        if (dir === cwd && FP_SKIP.has(e.name)) continue; // only top-level generated dirs are skipped
+        if (e.name === '.git') continue;
+        const p = path.join(dir, e.name), rel = path.relative(cwd, p);
         if (++n > maxFiles) return false;
-        const st = fs.statSync(p);
-        h.update(`${path.relative(cwd, p)}\0${st.size}\0${st.mtimeMs}\n`);
+        if (e.isSymbolicLink()) { h.update(`${rel}\0->${fs.readlinkSync(p)}\n`); continue; } // never followed
+        if (e.isDirectory()) { if (!walk(p)) return false; continue; }
+        if (!e.isFile()) { h.update(`${rel}\0special\n`); continue; }
+        const st = fs.lstatSync(p, { bigint: true }); // ctime + inode: cannot be set back from userland like mtime
+        h.update(`${rel}\0${st.size}\0${st.mtimeNs}\0${st.ctimeNs}\0${st.ino}\n`);
       }
       return true;
     };
@@ -89,17 +91,25 @@ export function workFingerprint(cwd: string | undefined, maxFiles = 20000): stri
   } catch { return null; }
 }
 
+// Reads a small regular file only: a worker could replace .git/HEAD etc. with a FIFO/device/symlink to hang or steer coban.
+function smallFile(p: string, max = 4096): string {
+  const st = fs.lstatSync(p);
+  if (!st.isFile() || st.size > max) throw new Error('not a small regular file');
+  return fs.readFileSync(p, 'utf8');
+}
+
 // HEAD commit read from files (no git process). Handles worktrees (.git file → gitdir), loose and packed refs.
 function gitHead(cwd: string): string | null {
   try {
     let gd = path.join(cwd, '.git');
-    if (fs.statSync(gd).isFile()) gd = path.resolve(cwd, fs.readFileSync(gd, 'utf8').replace(/^gitdir:\s*/, '').trim());
-    const head = fs.readFileSync(path.join(gd, 'HEAD'), 'utf8').trim();
+    if (fs.lstatSync(gd).isFile()) gd = path.resolve(cwd, smallFile(gd).replace(/^gitdir:\s*/, '').trim());
+    const head = smallFile(path.join(gd, 'HEAD')).trim();
     if (!head.startsWith('ref: ')) return head;
     const ref = head.slice(5);
-    const common = fs.existsSync(path.join(gd, 'commondir')) ? path.resolve(gd, fs.readFileSync(path.join(gd, 'commondir'), 'utf8').trim()) : gd;
-    for (const d of [gd, common]) { try { return fs.readFileSync(path.join(d, ref), 'utf8').trim(); } catch {} }
-    const packed = fs.readFileSync(path.join(common, 'packed-refs'), 'utf8').split('\n').find((l) => l.endsWith(' ' + ref));
+    if (!/^refs\/[A-Za-z0-9._\/-]+$/.test(ref) || ref.includes('..')) return null;
+    const common = fs.existsSync(path.join(gd, 'commondir')) ? path.resolve(gd, smallFile(path.join(gd, 'commondir')).trim()) : gd;
+    for (const d of [gd, common]) { try { return smallFile(path.join(d, ref)).trim(); } catch {} }
+    const packed = smallFile(path.join(common, 'packed-refs'), 1 << 20).split('\n').find((l) => l.endsWith(' ' + ref));
     return packed ? packed.split(' ')[0] : ref;
   } catch { return null; }
 }

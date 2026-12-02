@@ -210,4 +210,15 @@ test('workFingerprint runs nothing in the worker dir: a hostile git config / att
   fs.writeFileSync(path.join(dir, 'a.txt'), '22');
   assert.notEqual(workFingerprint(dir), a, 'a file change changes it');
   assert.equal(workFingerprint(dir, 1), null, 'too many files → null');
+  fs.mkdirSync(path.join(dir, 'src', 'build'), { recursive: true });
+  const b = workFingerprint(dir);
+  fs.writeFileSync(path.join(dir, 'src', 'build', 'x.ts'), 'x');
+  assert.notEqual(workFingerprint(dir), b, 'nested dirs named like generated ones are not skipped');
+});
+
+test('workFingerprint does not hang on a FIFO planted as .git/HEAD', () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, '.git'));
+  execFileSync('mkfifo', [path.join(dir, '.git', 'HEAD')]);
+  assert.ok(workFingerprint(dir), 'returns (HEAD unreadable → treated as none)');
 });
