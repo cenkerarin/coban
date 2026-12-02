@@ -1,0 +1,112 @@
+// Telegram Bot API client (src/telegram-api.ts): request shapes, update mapping, long-poll backoff, token hygiene.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { TgApi, pollLoop, type TgUpdate } from '../src/telegram-api.ts';
+
+const TOKEN = '123456:SECRET-token-ABCdef';
+type Call = { url: string; body: any };
+function fakeFetch(reply: (c: Call) => { status?: number; json: any }) {
+  const calls: Call[] = [];
+  const f = (async (url: string, init: any) => {
+    const c = { url: String(url), body: JSON.parse(init.body) };
+    calls.push(c);
+    const r = reply(c);
+    return new Response(JSON.stringify(r.json), { status: r.status ?? 200, headers: { 'content-type': 'application/json' } });
+  }) as unknown as typeof fetch;
+  return { f, calls };
+}
+
+test('send builds inline keyboard', async () => {
+  const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: { message_id: 42 } } }));
+  const api = new TgApi(TOKEN, f);
+  const id = await api.send(5, 'merhaba', [[{ text: '✅ Onayla', data: 'g:7:yes' }, { text: '❌ Reddet', data: 'g:7:no' }]]);
+  assert.equal(id, 42);
+  assert.match(calls[0].url, /\/sendMessage$/);
+  assert.equal(calls[0].body.chat_id, 5);
+  assert.equal(calls[0].body.text, 'merhaba');
+  assert.equal(calls[0].body.reply_markup.inline_keyboard[0][0].callback_data, 'g:7:yes');
+  assert.equal(calls[0].body.reply_markup.inline_keyboard[0][1].text, '❌ Reddet');
+});
+
+test('callback_data over 64 bytes throws', async () => {
+  const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: { message_id: 1 } } }));
+  const api = new TgApi(TOKEN, f);
+  await assert.rejects(api.send(5, 'x', [[{ text: 'b', data: 'ş'.repeat(33) }]]), /64/);
+  assert.equal(calls.length, 0, 'nothing sent');
+});
+
+test('getUpdates maps message and callback_query', async () => {
+  const { f, calls } = fakeFetch(() => ({
+    json: {
+      ok: true, result: [
+        { update_id: 10, message: { message_id: 3, chat: { id: 5 }, text: '/durum' } },
+        { update_id: 11, callback_query: { id: 'cb1', data: 'g:7:yes', message: { message_id: 9, chat: { id: 5 } } } },
+        { update_id: 12, edited_message: { message_id: 3, chat: { id: 5 }, text: 'x' } },
+      ],
+    },
+  }));
+  const api = new TgApi(TOKEN, f);
+  const ups = await api.getUpdates(10, 0);
+  assert.equal(calls[0].body.offset, 10);
+  assert.equal(calls[0].body.timeout, 0);
+  assert.deepEqual(ups[0], { id: 10, chatId: 5, text: '/durum' });
+  assert.deepEqual(ups[1], { id: 11, chatId: 5, callback: { id: 'cb1', data: 'g:7:yes', messageId: 9 } });
+  assert.equal(ups[2].id, 12, 'unknown kinds still advance the offset');
+  assert.equal(ups[2].text, undefined);
+  assert.equal(ups[2].callback, undefined);
+});
+
+test('backoff on network error then recovers', async () => {
+  const ac = new AbortController();
+  const offsets: number[] = [];
+  let n = 0;
+  const api = {
+    async getUpdates(offset: number): Promise<TgUpdate[]> {
+      offsets.push(offset);
+      n++;
+      if (n <= 3) throw new Error('fetch failed');
+      if (n === 4) return [{ id: 20, chatId: 5, text: 'a' }, { id: 21, chatId: 5, text: 'b' }];
+      if (n === 5) throw new Error('fetch failed');
+      ac.abort();
+      return [];
+    },
+  } as unknown as TgApi;
+  const waits: number[] = [];
+  const got: string[] = [];
+  await pollLoop(api, (u) => { got.push(u.text!); }, ac.signal, async (ms) => { waits.push(ms / 1000); });
+  assert.deepEqual(waits, [1, 2, 4, 1], 'doubles per failure, resets after a success');
+  assert.deepEqual(got, ['a', 'b']);
+  assert.deepEqual(offsets.slice(4), [22, 22], 'offset = last id + 1');
+});
+
+test('backoff is capped at 60 s and a throwing handler does not stop the loop', async () => {
+  const ac = new AbortController();
+  let n = 0;
+  const api = {
+    async getUpdates(): Promise<TgUpdate[]> {
+      if (++n <= 8) throw new Error('down');
+      if (n === 9) return [{ id: 1, chatId: 5, text: 'x' }];
+      ac.abort();
+      return [];
+    },
+  } as unknown as TgApi;
+  const waits: number[] = [];
+  await pollLoop(api, () => { throw new Error('handler bug'); }, ac.signal, async (ms) => { waits.push(ms / 1000); });
+  assert.deepEqual(waits, [1, 2, 4, 8, 16, 32, 60, 60]);
+  assert.equal(n, 10);
+});
+
+test('token never in thrown error', async () => {
+  const { f } = fakeFetch((c) => ({ status: 401, json: { ok: false, error_code: 401, description: `Unauthorized ${c.url}` } }));
+  const api = new TgApi(TOKEN, f);
+  const e: any = await api.send(5, 'x').catch((x) => x);
+  assert.ok(e instanceof Error);
+  assert.match(e.message, /401/);
+  assert.ok(!e.message.includes(TOKEN) && !e.message.includes('SECRET'), e.message);
+  assert.ok(!String(e.stack).includes('SECRET'));
+  // a network failure whose message carries the URL is scrubbed too
+  const boom = (async (url: string) => { throw new TypeError(`fetch failed for ${url}`); }) as unknown as typeof fetch;
+  const e2: any = await new TgApi(TOKEN, boom).getUpdates(0, 0).catch((x) => x);
+  assert.ok(!e2.message.includes('SECRET'), e2.message);
+  assert.ok(!JSON.stringify(e2).includes('SECRET'));
+});

@@ -1,0 +1,115 @@
+// Minimal Telegram Bot API client for the phone bridge (src/telegram.ts): long-polling only (no webhook, no open port),
+// plain-text messages with inline buttons. The token lives in the request URL and nowhere else: every error coban
+// raises from here is scrubbed of it, and a network error's original object (whose cause may carry the URL) is dropped.
+
+export type TgButton = { text: string; data: string };
+export type TgUpdate = { id: number; chatId: number; text?: string; callback?: { id: string; data: string; messageId: number } };
+
+const MAX_DATA = 64;          // Telegram's callback_data limit, in bytes
+const MAX_TEXT = 4096;        // Telegram's message limit, in characters
+
+export class TgApi {
+  private token: string;
+  private fetchImpl: typeof fetch;
+
+  constructor(token: string, fetchImpl: typeof fetch = fetch) {
+    this.token = token;
+    this.fetchImpl = fetchImpl;
+  }
+
+  private scrub(s: string): string {
+    let out = s.split(this.token).join('‹token›');
+    const secret = this.token.split(':')[1];
+    if (secret && secret.length >= 8) out = out.split(secret).join('‹token›');
+    return out;
+  }
+
+  private async call<T>(method: string, body: object, timeoutMs = 30_000, signal?: AbortSignal): Promise<T> {
+    const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
+    let res: Response;
+    let data: any;
+    try {
+      res = await this.fetchImpl(`https://api.telegram.org/bot${this.token}/${method}`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: sig,
+      });
+      data = await res.json().catch(() => null);
+    } catch (e: any) {
+      throw new Error(this.scrub(`telegram ${method}: ağ hatası (${e?.name === 'TimeoutError' ? 'zaman aşımı' : String(e?.message ?? e)})`));
+    }
+    if (!res.ok || !data?.ok) {
+      throw new Error(this.scrub(`telegram ${method}: ${data?.error_code ?? res.status} ${String(data?.description ?? res.statusText ?? '')}`.trim()));
+    }
+    return data.result as T;
+  }
+
+  async getUpdates(offset: number, timeoutSec = 50, signal?: AbortSignal): Promise<TgUpdate[]> {
+    const raw = await this.call<any[]>('getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message', 'callback_query'] }, (timeoutSec + 15) * 1000, signal);
+    return (Array.isArray(raw) ? raw : []).map((u): TgUpdate => {
+      if (u.callback_query) {
+        const cq = u.callback_query;
+        return { id: u.update_id, chatId: Number(cq.message?.chat?.id ?? 0), callback: { id: String(cq.id), data: String(cq.data ?? ''), messageId: Number(cq.message?.message_id ?? 0) } };
+      }
+      if (u.message) {
+        const m = u.message;
+        return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
+      }
+      return { id: u.update_id, chatId: 0 };   // a kind we don't handle: still returned so the offset moves past it
+    });
+  }
+
+  async send(chatId: number, text: string, buttons?: TgButton[][]): Promise<number> {
+    for (const row of buttons ?? []) for (const b of row) {
+      if (Buffer.byteLength(b.data, 'utf8') > MAX_DATA) throw new Error(`telegram: buton verisi ${MAX_DATA} baytı aşıyor`);
+    }
+    const body: any = { chat_id: chatId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true } };
+    if (buttons?.length) body.reply_markup = { inline_keyboard: buttons.map((r) => r.map((b) => ({ text: b.text, callback_data: b.data }))) };
+    const m = await this.call<{ message_id: number }>('sendMessage', body);
+    return m.message_id;
+  }
+
+  // Replaces the text and, since no reply_markup is given, removes the buttons.
+  async edit(chatId: number, messageId: number, text: string): Promise<void> {
+    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true } });
+  }
+
+  async answer(callbackId: string, text?: string): Promise<void> {
+    await this.call('answerCallbackQuery', { callback_query_id: callbackId, ...(text ? { text: text.slice(0, 200) } : {}) });
+  }
+}
+
+const delay = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
+  if (signal?.aborted) return resolve();
+  const t = setTimeout(done, ms);
+  function done() { clearTimeout(t); signal?.removeEventListener('abort', done); resolve(); }
+  signal?.addEventListener('abort', done, { once: true });
+});
+
+// Long-poll until `signal` aborts. After a successful getUpdates the offset is the last id + 1 (Telegram then forgets
+// what came before). On failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
+export async function pollLoop(
+  api: Pick<TgApi, 'getUpdates'>,
+  onUpdate: (u: TgUpdate) => unknown,
+  signal: AbortSignal,
+  sleep: (ms: number, signal?: AbortSignal) => Promise<void> = delay,
+  onError?: (e: Error, fails: number) => void,
+): Promise<void> {
+  let offset = 0;
+  let fails = 0;
+  while (!signal.aborted) {
+    let ups: TgUpdate[];
+    try {
+      ups = await api.getUpdates(offset, 50, signal);
+    } catch (e: any) {
+      if (signal.aborted) break;
+      fails++;
+      try { onError?.(e, fails); } catch {}
+      await sleep(Math.min(60, 2 ** (fails - 1)) * 1000, signal);
+      continue;
+    }
+    fails = 0;
+    for (const u of ups) {
+      offset = Math.max(offset, u.id + 1);
+      try { await onUpdate(u); } catch {}
+    }
+  }
+}
