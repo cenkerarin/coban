@@ -18,7 +18,7 @@ import { redact } from './redact.ts';
 import { accountKey, isClaude, parseServerUsage, setFetched, type ServerUsage } from './usage.ts';
 
 export const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
-const INTERVAL_MS = 3 * 60_000;
+const INTERVAL_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const TIMEOUT_MS = 10_000;
 const EXPIRY_SLACK_MS = 60_000;   // a token this close to expiry counts as expired

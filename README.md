@@ -213,7 +213,7 @@ bridge retries with backoff (up to 60 s) and the macOS notifications keep workin
 When Claude Code has cached the server's own numbers (`cachedUsageUtilization` in `$CLAUDE_CONFIG_DIR/.claude.json`,
 the figures behind `/usage`), those are shown instead: the real 5-hour **and weekly** percentages and reset times
 (`5s 98%  reset 19:00  hafta 54% (reset Pzt 06:00)`); the highest scoped weekly limit (e.g. Opus-only) counts.
-While a hub runs, Coban also fetches those numbers itself every ~3 minutes per account: the same read-only endpoint
+While a hub runs, Coban also fetches those numbers itself every ~5 minutes per account: the same read-only endpoint
 Claude Code's `/usage` uses (`GET api.anthropic.com/api/oauth/usage`), with the account's OAuth token read from the
 macOS Keychain for that one call (never logged; an expired token is not refreshed, the account just reads `?`). Errors
 back off (up to 30 min, honouring 429 `retry-after`) and the last numbers stay, with their age. `COBAN_NO_USAGE_FETCH=1`
