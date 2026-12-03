@@ -114,6 +114,7 @@ export class Agent extends EventEmitter {
   errorNotified = '';   // last error line already reported to the orchestrator/user
   briefed = false;      // has received the coban worker brief
   limitHint: { kind: string; resetAt: number | null; why: string } | null = null; // set by Hub.checkLimits
+  owner?: string;       // whose job this is (`spawn --for <ad>`, a Telegram user); absent = the Mac's
   handedOff = false;    // hit a limit and its task was already handed to another account (hub.handoff)
 
   constructor(o: { id: string; profile: Profile; role: Role; task: string; cwd: string; cmd: string; env: Record<string, string>; cols: number; rows: number }) {

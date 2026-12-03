@@ -1,7 +1,7 @@
 // Plan mode: the orchestrator proposes a task graph (`coban plan`), the user approves it in the TUI, then the hub
 // starts it with the usual spawn / queue. This file is the pure part: validation, conflict warnings, ordering.
 import path from 'node:path';
-import { NAME_RE } from './config.ts';
+import { NAME_RE, type TelegramUser } from './config.ts';
 
 export type PlanNode = {
   id: string;
@@ -13,13 +13,15 @@ export type PlanNode = {
   verify?: string;
   cwd?: string;                   // where this worker runs (absolute, ~/…, or relative to the plan's cwd); default: the plan's
   ctx?: string[];                 // applied by the CLI (snippets into task) before the plan reaches the hub
+  for?: string;                   // owner: the Telegram user whose request this is (its accounts are limited, spec §5.9)
 };
 export type Plan = { title: string; nodes: PlanNode[]; cwd?: string };
 // The one plan waiting for the user's decision (hub.plan); `from` is who sent it, `seq` binds a decision to it.
 export type PendingPlan = Plan & { warnings: string[]; order: string[]; from: string; at: number; seq: number };
 export type PlanCheck = { errors: string[]; warnings: string[]; order: string[]; plan?: Plan };
 // killed: agents killed before finishing; a node may depend on one (it waits for a respawn under that name) or be it.
-export type PlanEnv = { profiles: string[]; agents?: string[]; reserved?: string[]; killed?: string[] };
+// users: the Telegram users a node's `for` may name; a user's profiller/sonCare limit that node's profile.
+export type PlanEnv = { profiles: string[]; agents?: string[]; reserved?: string[]; killed?: string[]; users?: TelegramUser[] };
 
 export const MAX_PLAN_NODES = 40;
 const CTRL = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
@@ -92,6 +94,11 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
     if (x.verify !== undefined && (typeof x.verify !== 'string' || !x.verify.trim())) errors.push(`${tag}: verify komut metni olmalı`);
     if (x.cwd !== undefined && (typeof x.cwd !== 'string' || !x.cwd.trim() || CTRL.test(x.cwd))) errors.push(`${tag}: cwd dizin yolu olmalı`);
     if (x.ctx !== undefined && !isStrs(x.ctx)) errors.push(`${tag}: ctx metin dizisi olmalı`);
+    if (x.for !== undefined) {
+      const u = (env.users ?? []).find((y) => y.ad === x.for);
+      if (!u) errors.push(`${tag}: bilinmeyen kullanıcı ${JSON.stringify(x.for)} (for)`);
+      else if (u.profiller && typeof x.profile === 'string' && ![...u.profiller, ...(u.sonCare ?? [])].includes(x.profile)) errors.push(`${tag}: profil ${x.profile}, ${u.ad} için kapalı`);
+    }
     nodes.push({
       id, profile: x.profile, task: x.task,
       ...(isStrs(x.after) && x.after.length ? { after: [...new Set(x.after as string[])] } : {}),
@@ -99,6 +106,7 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
       ...(x.worktree ? { worktree: x.worktree } : {}),
       ...(typeof x.verify === 'string' && x.verify.trim() ? { verify: x.verify } : {}),
       ...(typeof x.cwd === 'string' && x.cwd.trim() ? { cwd: x.cwd.trim() } : {}),
+      ...(typeof x.for === 'string' ? { for: x.for } : {}),
     });
   });
   if (errors.length) return fail();
@@ -143,6 +151,6 @@ export function validatePlan(raw: unknown, env: PlanEnv): PlanCheck {
 
 // One line for `coban plan --show`: "başlık · 3 iş: a(h1) b(h2)←a c(h1)←a,b · 1 uyarı"
 export function planSummary(p: Plan, warnings: string[] = []): string {
-  const nodes = p.nodes.map((n) => `${n.id}(${n.profile}${n.worktree ? ',wt' : ''})${n.after?.length ? '←' + n.after.join(',') : ''}`);
+  const nodes = p.nodes.map((n) => `${n.id}(${n.profile}${n.for ? '@' + n.for : ''}${n.worktree ? ',wt' : ''})${n.after?.length ? '←' + n.after.join(',') : ''}`);
   return `${p.title} · ${p.nodes.length} iş: ${nodes.join(' ')}${warnings.length ? ` · ${warnings.length} uyarı` : ''}`;
 }

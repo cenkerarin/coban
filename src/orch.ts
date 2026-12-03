@@ -16,7 +16,8 @@ export type Job = {
 };
 
 // A spawn waiting for other agents (`--after`).
-export type Queued = { id: string; after: string[]; spawn: { profile: string; task?: string; cwd?: string; worktree?: string | true; verify?: string } };
+// profile absent: an owner's job whose account the hub picks when it starts (profilSec); for: the job's owner.
+export type Queued = { id: string; after: string[]; spawn: { profile?: string; task?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string } };
 
 function git(cwd: string, ...args: string[]): string {
   try {
