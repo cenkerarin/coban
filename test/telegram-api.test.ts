@@ -47,6 +47,8 @@ test('getUpdates maps message and callback_query', async () => {
       ok: true, result: [
         { update_id: 10, message: { message_id: 3, chat: { id: 5 }, text: '/durum' } },
         { update_id: 11, callback_query: { id: 'cb1', data: 'g:7:yes', message: { message_id: 9, chat: { id: 5 } } } },
+        { update_id: 13, message: { message_id: 4, chat: { id: -9, type: 'group' }, from: { id: 5 }, text: 'g' } },
+        { update_id: 14, callback_query: { id: 'cb2', from: { id: 5 }, data: 'p:1:ok', message: { message_id: 8, chat: { id: 5, type: 'private' } } } },
         { update_id: 12, edited_message: { message_id: 3, chat: { id: 5 }, text: 'x' } },
       ],
     },
@@ -57,9 +59,11 @@ test('getUpdates maps message and callback_query', async () => {
   assert.equal(calls[0].body.timeout, 0);
   assert.deepEqual(ups[0], { id: 10, chatId: 5, text: '/durum' });
   assert.deepEqual(ups[1], { id: 11, chatId: 5, callback: { id: 'cb1', data: 'g:7:yes', messageId: 9 } });
-  assert.equal(ups[2].id, 12, 'unknown kinds still advance the offset');
-  assert.equal(ups[2].text, undefined);
-  assert.equal(ups[2].callback, undefined);
+  assert.deepEqual(ups[2], { id: 13, chatId: -9, chatType: 'group', fromId: 5, text: 'g' });
+  assert.deepEqual(ups[3], { id: 14, chatId: 5, chatType: 'private', fromId: 5, callback: { id: 'cb2', data: 'p:1:ok', messageId: 8 } });
+  assert.equal(ups[4].id, 12, 'unknown kinds still advance the offset');
+  assert.equal(ups[4].text, undefined);
+  assert.equal(ups[4].callback, undefined);
 });
 
 test('backoff on network error then recovers', async () => {

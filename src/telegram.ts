@@ -1,8 +1,11 @@
-// Phone bridge: coban's approvals and events go to one Telegram chat; buttons and commands from that chat come back.
+// Phone bridge: coban's approvals and events go to the people in config `telegram.users`, each in their own private
+// Telegram chat, all with equal rights; buttons and commands from those chats come back.
 // Runs in the hub's process (cli.ts starts it after hub.listen()). Outbound: the hub's events trigger a sync that sends
-// each open gate, pending plan and waiting permission prompt once. Inbound: everything goes through hub.handle('user', …)
-// but only for the methods in PHONE_ALLOWED (never rule_add/rule_rm/agent_token, never "always": those widen
-// permissions and stay at the Mac). Only cfg.chatId is listened to. Every text sent is redacted and cut at 1500 chars.
+// each open gate, pending plan and waiting permission prompt once to every user; when one decides, the others' copies
+// are edited to say who did. Inbound: everything goes through hub.handle('user', …) but only for the methods in
+// PHONE_ALLOWED (never rule_add/rule_rm/agent_token, never "always": those widen permissions and stay at the Mac).
+// Only a private chat whose id is the sender's own and is in the list is listened to. Answers to a command go to who
+// asked; what concerns everyone goes to all. Every text sent is redacted and cut at 1500 chars.
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
@@ -10,9 +13,9 @@ import { execFile } from 'node:child_process';
 import { pollLoop, TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
+import { TG_AD_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
-import type { Config } from './config.ts';
 
 export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
 
@@ -31,15 +34,32 @@ export type BridgeHub = EventEmitter & {
   orchestratorId: string;
   list?(): { id: string; role: string; status: string; task?: string }[];
   record?(e: HistoryEntry): void;
+  cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
 };
-export type BridgeCfg = { chatId: number; notifyDelay: number };
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number };
 type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
+type Group = Map<number, number>;                 // chat id → telegram message id: one notice, one copy per user
+type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
 
 const MAX_OUT = 1500;
 const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
 const clip = (s: string) => (s.length > MAX_OUT ? s.slice(0, MAX_OUT - 1) + '…' : s);
 const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id>\n/ ile başlamayan mesaj orkestratöre gider.';
+const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
+// Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
+const PERMANENT = /\b403\b|chat not found|user is deactivated/i;
+
+// Turkish case suffix after an apostrophe, by vowel harmony: ek('w1', 'i') → "w1'i", ek('selin', 'e') → "selin'e".
+// A final digit is read as its word (1 = bir, 2 = iki …). Good enough for agent ids and user names.
+const DIGITS = ['sıfır', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz'];
+const HARMONY_I: Record<string, string> = { a: 'ı', ı: 'ı', e: 'i', i: 'i', o: 'u', u: 'u', ö: 'ü', ü: 'ü' };
+export function ek(word: string, kind: 'i' | 'e'): string {
+  const spoken = word.toLocaleLowerCase('tr').replace(/\d$/, (d) => DIGITS[Number(d)]);
+  const v = (spoken.match(/[aeıioöuü]/g) ?? ['e']).at(-1)!;
+  const buf = /[aeıioöuü]$/.test(spoken) ? 'y' : '';
+  return `${word}'${buf}${kind === 'e' ? ('aıou'.includes(v) ? 'a' : 'e') : HARMONY_I[v]}`;
+}
 
 export class Bridge extends EventEmitter {
   private hub: BridgeHub;
@@ -49,13 +69,15 @@ export class Bridge extends EventEmitter {
   private sent = new Set<string>();                 // g:<seq>, p:<seq>, m:<msg id>, l:<agent>, d:<agent>
   private sentPrompts = new Map<string, number>();  // a:<agent>:<key> → last time it was on screen
   private firstSeen = new Map<string, number>();    // a:<agent>:<key> → first time it was seen (notifyDelay)
-  private texts = new Map<number, string>();        // telegram message id → the text sent (to append the decision)
-  private gateMsg = new Map<number, number>();      // gate seq → telegram message id
-  private planMsg = new Map<number, number>();
-  private approvalMsg = new Map<string, number>();
-  private decidedHere = new Set<number>();          // gate seqs decided from the phone
-  private planDecidedHere = new Set<number>();
-  private approvalDecidedHere = new Set<string>();
+  private texts = new Map<string, string>();        // "<chat>:<message id>" → the text sent (to append the decision)
+  private gateMsg = new Map<number, Group>();       // gate seq → its copies
+  private planMsg = new Map<number, Group>();
+  private approvalMsg = new Map<string, Group>();   // a:<agent>:<hash of prompt key> → its copies
+  // Decided from the phone (g:<seq>, p:<seq>, a:<agent>:<hash>) → by whom. Set before the hub is called, so a second
+  // press of the same thing — the other user at the same moment — is answered "no longer valid — <who> approved".
+  private decided = new Map<string, { ad: string; ok: boolean }>();
+  private unknownChats = new Set<number>();         // strangers already reported to the users
+  private unreachable = new Set<number>();          // users whose chat refused a message for good (warned once)
   private status = new Map<string, string>();
   private idleSince = new Map<string, number>();
   private running?: Promise<void>;
@@ -67,9 +89,22 @@ export class Bridge extends EventEmitter {
   constructor(hub: BridgeHub, cfg: BridgeCfg, api: Api, now: () => number = Date.now) {
     super();
     this.hub = hub;
-    this.cfg = cfg;
+    this.cfg = { ...cfg, users: [...cfg.users] };
     this.api = api;
     this.now = now;
+  }
+
+  get users(): readonly TelegramUser[] { return this.cfg.users; }
+
+  // A new users list (config reloaded). Someone new is told they're in; a removed user hears nothing more.
+  setUsers(users: TelegramUser[]) {
+    const old = new Set(this.cfg.users.map((u) => u.chatId));
+    this.cfg.users = [...users];
+    for (const u of users) {
+      if (old.has(u.chatId)) continue;
+      const others = users.filter((x) => x.chatId !== u.chatId).map((x) => x.ad);
+      void this.sendTo(u, `Çoban'a bağlandın (${u.ad}).${others.length ? ` ${others.join(', ')} ile aynı yetkilerin var.` : ''}\n${HELP}`);
+    }
   }
 
   // Listen to the hub and poll Telegram until `signal` aborts. Never throws: Telegram being away only delays messages.
@@ -83,26 +118,33 @@ export class Bridge extends EventEmitter {
   attach() {
     const on = (ev: string, fn: (...a: any[]) => void) => { this.hub.on(ev, fn); this.unsubs.push(() => this.hub.off(ev, fn)); };
     on('change', () => this.kick());
+    on('config', () => { if (this.hub.cfg) this.setUsers(telegramUsers(this.hub.cfg)); });
     on('plan', (e: any) => {
       if (e?.kind === 'approved' || e?.kind === 'rejected') {
-        for (const [seq, id] of this.planMsg) if (!this.planDecidedHere.has(seq)) { void this.mark(id, e.kind === 'approved', ' (Mac)'); this.planMsg.delete(seq); }
+        for (const seq of [...this.planMsg.keys()]) if (!this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, e.kind === 'approved');
       }
       this.kick();
     });
     on('gate', (e: any) => {
-      if (this.gateMsg.has(e?.seq)) {
-        const id = this.gateMsg.get(e.seq)!;
-        if (e.kind === 'yes' || e.kind === 'no') { if (!this.decidedHere.has(e.seq)) void this.mark(id, e.kind === 'yes', ' (Mac)'); }
-        else if (e.kind === 'timeout') void this.mark(id, 'timeout');
-        else if (e.kind === 'withdrawn') void this.mark(id, null);
+      if (this.gateMsg.has(e?.seq) && !this.decided.has(`g:${e.seq}`)) {
+        if (e.kind === 'yes' || e.kind === 'no') void this.close(this.gateMsg, e.seq, e.kind === 'yes');
+        else if (e.kind === 'timeout') void this.close(this.gateMsg, e.seq, 'timeout');
+        else if (e.kind === 'withdrawn') void this.close(this.gateMsg, e.seq, null);
       }
       this.kick();
     });
     on('stuck', (e: any) => { void this.say(`⏳ ${e?.id} ${e?.minutes} dakikadır ilerlemiyor — takılmış olabilir`); });
     on('notify', (m: any) => {
       if (!m || m.from === 'user' || this.sent.has(`m:${m.id}`)) return;
+      // to "user" = everyone; to "user:<ad>" = that person only (a name nobody has: nobody)
+      let to: TelegramUser[] = this.cfg.users;
+      if (typeof m.to === 'string' && m.to.startsWith('user:')) {
+        const u = this.cfg.users.find((x) => x.ad === m.to.slice(5));
+        if (!u) return;
+        to = [u];
+      }
       this.sent.add(`m:${m.id}`);
-      void this.say(`💬 ${m.from}: ${m.text}`);
+      void this.say(`💬 ${m.from}: ${m.text}`, undefined, to);
     });
   }
 
@@ -140,30 +182,31 @@ export class Bridge extends EventEmitter {
       const k = `g:${g.seq}`;
       if (this.sent.has(k)) continue;
       this.sent.add(k);
-      const id = await this.sendGate(g);
-      if (id === null) this.sent.delete(k); else this.gateMsg.set(g.seq, id);
+      const ids = await this.sendGate(g);
+      if (!ids.size) this.sent.delete(k); else this.gateMsg.set(g.seq, ids);
     }
     const pl = this.hub.plan;
-    for (const [seq, id] of this.planMsg) if ((!pl || pl.seq !== seq) && !this.planDecidedHere.has(seq)) { this.planMsg.delete(seq); void this.mark(id, null); }
+    for (const seq of [...this.planMsg.keys()]) if ((!pl || pl.seq !== seq) && !this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, null);
     if (pl && !this.sent.has(`p:${pl.seq}`)) {
       this.sent.add(`p:${pl.seq}`);
-      const id = await this.sendPlan(pl); if (id === null) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, id);
+      const ids = await this.sendPlan(pl); if (!ids.size) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, ids);
     }
-    const live = new Set<string>();
+    const live = new Set<string>(), liveD = new Set<string>();
     for (const a of this.hub.approvals()) {
       if (!a.prompt) continue;
-      const k = `a:${a.id}:${a.prompt.key}`;
+      const k = `a:${a.id}:${a.prompt.key}`, dk = `a:${a.id}:${keyHash(a.prompt.key)}`;
       live.add(k);
+      liveD.add(dk);
       if (this.sentPrompts.has(k)) { this.sentPrompts.set(k, now); continue; }
       const first = this.firstSeen.get(k) ?? now;
       this.firstSeen.set(k, first);
       if (now - first < delay) { next = Math.min(next, first + delay); continue; }
       this.sentPrompts.set(k, now);
-      if ((await this.sendApproval(a)) === null) this.sentPrompts.delete(k);
-      else { const sent = this.sentPromptId; if (sent !== undefined) this.approvalMsg.set(k, sent); }
+      const ids = await this.sendApproval(a);
+      if (!ids.size) this.sentPrompts.delete(k); else this.approvalMsg.set(dk, ids);
     }
     for (const k of this.firstSeen.keys()) if (!live.has(k)) this.firstSeen.delete(k);
-    for (const [k, id] of this.approvalMsg) if (!live.has(k) && !this.approvalDecidedHere.has(k)) { this.approvalMsg.delete(k); void this.mark(id, null); }
+    for (const dk of [...this.approvalMsg.keys()]) if (!liveD.has(dk) && !this.decided.has(dk)) void this.close(this.approvalMsg, dk, null);
     // a question answered and gone for a while may come back as a new one (same command asked again later)
     for (const [k, t] of this.sentPrompts) if (!live.has(k) && now - t > 60_000) this.sentPrompts.delete(k);
     for (const a of this.hub.list?.() ?? []) {
@@ -186,19 +229,18 @@ export class Bridge extends EventEmitter {
     if (next < Infinity) this.wakeAt(next);
   }
 
-  private sendGate(g: { seq: number; from: string; title: string; detail: string }) {
+  private sendGate(g: { seq: number; from: string; title: string; detail: string }, to?: TelegramUser[]) {
     const detail = g.detail.trim() ? `\n\n${g.detail.trim().slice(0, 1000)}` : '';
-    return this.say(`⛔ gate #${g.seq} · ${g.from}\n${g.title}${detail}`, [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]]);
+    return this.say(`⛔ gate #${g.seq} · ${g.from}\n${g.title}${detail}`, [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]], to);
   }
 
-  private sendPlan(pl: NonNullable<BridgeHub['plan']>) {
+  private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
     let sum: string;
     try { sum = planSummary(pl as any, pl.warnings ?? []); } catch { sum = pl.title; }
-    return this.say(`📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}\n${sum}`, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]]);
+    return this.say(`📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}\n${sum}`, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]], to);
   }
 
-  private sentPromptId?: number;
-  private async sendApproval(a: { id: string; title: string; prompt: Prompt | null }) {
+  private sendApproval(a: { id: string; title: string; prompt: Prompt | null }, to?: TelegramUser[]) {
     const p = a.prompt!;
     const h = keyHash(p.key);
     const txt = `🔐 ${a.id} (${a.title}) izin istiyor\n${p.title}\n${p.body.join('\n')}\n${p.question}`.replace(/\n{2,}/g, '\n');
@@ -207,37 +249,67 @@ export class Bridge extends EventEmitter {
     const buttons: TgButton[][] = p.kind === 'yn' || yes >= 0 || no >= 0
       ? [[{ text: '✅ Evet', data: `a:${a.id}:${h}:yes` }, { text: '❌ Hayır', data: `a:${a.id}:${h}:no` }]]
       : [p.options.map((o, i) => ({ text: clip(o.label).slice(0, 60), data: `a:${a.id}:${h}:${i}` })).filter((_, i) => !/always|auto mode|bypass|yes,? and/i.test(p.options[i].label))];
-    const id = await this.say(txt, buttons); this.sentPromptId = id ?? undefined; return id;
+    return this.say(txt, buttons, to);
   }
 
-  // Everything that goes to the phone passes here: redacted, cut, failures swallowed (null).
-  private async say(text: string, buttons?: TgButton[][]): Promise<number | null> {
+  // To every user (or `to`), one after the other; one chat failing never stops the rest. Returns the copies sent.
+  private async say(text: string, buttons?: TgButton[][], to: readonly TelegramUser[] = this.cfg.users): Promise<Group> {
+    const ids: Group = new Map();
+    for (const u of [...to]) { const id = await this.sendTo(u, text, buttons); if (id !== null) ids.set(u.chatId, id); }
+    return ids;
+  }
+
+  // Everything that goes to a phone passes here: redacted, cut, failures swallowed (null). A chat refusing for good
+  // is reported to the others once (until it takes a message again); the report itself never triggers another.
+  private async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
     const t = clip(redact(text));
     try {
-      const id = await this.api.send(this.cfg.chatId, t, buttons);
-      this.texts.set(id, t);
-      if (this.texts.size > 300) this.texts.delete(this.texts.keys().next().value!);
+      const id = await this.api.send(u.chatId, t, buttons);
+      this.unreachable.delete(u.chatId);
+      this.texts.set(`${u.chatId}:${id}`, t);
+      if (this.texts.size > 300 * Math.max(1, this.cfg.users.length)) this.texts.delete(this.texts.keys().next().value!);
       return id;
-    } catch (e) {
+    } catch (e: any) {
       this.emit('sendError', e);
+      if (warn && PERMANENT.test(String(e?.message ?? e)) && !this.unreachable.has(u.chatId)) {
+        this.unreachable.add(u.chatId);
+        const note = `⚠️ ${ek(u.ad, 'e')} ulaşılamıyor (bot engellenmiş ya da sohbet kapanmış); bildirimler ona gitmiyor`;
+        for (const o of [...this.cfg.users]) if (o.chatId !== u.chatId) await this.sendTo(o, note, undefined, false);
+      }
       return null;
     }
   }
 
   private hhmm() { return new Date(this.now()).toTimeString().slice(0, 5); }
 
-  private async mark(messageId: number, ok: boolean | null | 'timeout', note = '') {
-    const orig = this.texts.get(messageId);
+  // Appends the outcome to one message and removes its buttons; a message already closed is left alone.
+  private async edit(chatId: number, messageId: number, tail: string) {
+    const k = `${chatId}:${messageId}`;
+    const orig = this.texts.get(k);
     if (orig === undefined) return;
-    this.texts.delete(messageId);
-    for (const [k, v] of this.gateMsg) if (v === messageId) this.gateMsg.delete(k);
-    for (const [k, v] of this.planMsg) if (v === messageId) this.planMsg.delete(k);
-    for (const [k, v] of this.approvalMsg) if (v === messageId) this.approvalMsg.delete(k);
-    for (const seq of this.decidedHere) if (!this.gateMsg.has(seq)) this.decidedHere.delete(seq);
-    for (const seq of this.planDecidedHere) if (!this.planMsg.has(seq)) this.planDecidedHere.delete(seq);
-    for (const key of this.approvalDecidedHere) if (!this.approvalMsg.has(key)) this.approvalDecidedHere.delete(key);
-    const tail = ok === 'timeout' ? '⌛ zaman aşımı' : ok === null ? `⏹ ${STALE}` : `${ok ? '✅ onaylandı' : '❌ reddedildi'}${note} ${this.hhmm()}`;
-    try { await this.api.edit(this.cfg.chatId, messageId, `${orig}\n— ${tail}`, true); } catch {}
+    this.texts.delete(k);
+    try { await this.api.edit(chatId, messageId, `${orig}\n— ${tail}`, true); } catch {}
+  }
+
+  // A notice is over: every copy says how. `by` = the user who decided from the phone (absent = the Mac).
+  private async close<K>(map: Map<K, Group>, key: K, ok: Outcome, by?: TelegramUser) {
+    const ids = map.get(key);
+    if (!ids) return;
+    map.delete(key);
+    for (const [chatId, id] of ids) await this.edit(chatId, id, this.tail(ok, by, chatId));
+  }
+
+  private tail(ok: Outcome, by: TelegramUser | undefined, chatId: number): string {
+    if (ok === 'timeout') return '⌛ zaman aşımı';
+    if (ok === null) return `⏹ ${STALE}`;
+    if (!by) return `${ok ? '✅ onaylandı' : '❌ reddedildi'} (Mac) ${this.hhmm()}`;
+    if (by.chatId === chatId) return `${ok ? '✅ onaylandı' : '❌ reddedildi'} (telefon) ${this.hhmm()}`;
+    return `${ok ? '✅' : '❌'} ${by.ad} ${verb(ok)} ${this.hhmm()}`;
+  }
+
+  private remember(dk: string, d: { ad: string; ok: boolean }) {
+    this.decided.set(dk, d);
+    if (this.decided.size > 500) this.decided.delete(this.decided.keys().next().value!);
   }
 
   private async reply(callbackId: string, text: string) {
@@ -250,48 +322,68 @@ export class Bridge extends EventEmitter {
     return this.hub.handle('user', method, p);
   }
 
-  async onUpdate(u: TgUpdate): Promise<void> {
-    if (u.text === undefined && !u.callback) return;
-    if (u.chatId !== this.cfg.chatId) {
-      this.emit('rejected', { chatId: u.chatId, kind: u.callback ? 'callback' : 'message' });
-      try { this.hub.record?.({ ts: this.now(), kind: 'event', id: 'telegram_rejected', text: `telegram_rejected: chat ${u.chatId} (${u.callback ? 'buton' : 'mesaj'})` }); } catch {}
-      return;
-    }
-    if (u.callback) return this.onButton(u.callback);
-    return this.onText(u.text!);
+  // Who wrote: a listed user in their own private chat, or nobody.
+  private who(u: TgUpdate): TelegramUser | undefined {
+    if (u.chatType !== 'private' || u.fromId !== u.chatId) return undefined;
+    return this.cfg.users.find((x) => x.chatId === u.chatId);
   }
 
-  private async onButton(cb: NonNullable<TgUpdate['callback']>) {
+  async onUpdate(u: TgUpdate): Promise<void> {
+    if (u.text === undefined && !u.callback) return;
+    const user = this.who(u);
+    if (!user) {
+      this.emit('rejected', { chatId: u.chatId, kind: u.callback ? 'callback' : 'message' });
+      try { this.hub.record?.({ ts: this.now(), kind: 'event', id: 'telegram_rejected', text: `telegram_rejected: chat ${u.chatId} (${u.chatType ?? '?'}, ${u.callback ? 'buton' : 'mesaj'})` }); } catch {}
+      if (!this.unknownChats.has(u.chatId)) {
+        this.unknownChats.add(u.chatId);
+        if (this.unknownChats.size > 1000) this.unknownChats.delete(this.unknownChats.values().next().value!);
+        await this.say(`⚠️ tanımadığım biri bota yazdı (sohbet ${u.chatId}), yok saydım`);
+      }
+      return;
+    }
+    if (u.callback) return this.onButton(user, u.callback);
+    return this.onText(user, u.text!);
+  }
+
+  private async onButton(user: TelegramUser, cb: NonNullable<TgUpdate['callback']>) {
     const parts = cb.data.split(':');
-    const stale = async () => { await this.reply(cb.id, STALE); await this.mark(cb.messageId, null); };
-    const done = async (ok: boolean) => { await this.reply(cb.id, ok ? '✅ onaylandı' : '❌ reddedildi'); await this.mark(cb.messageId, ok, ' (telefon)'); };
+    const by = `telegram:${user.ad}`;
+    const stale = async (dk: string) => {
+      const d = this.decided.get(dk);
+      if (d) return this.reply(cb.id, `${STALE} — ${d.ad} ${verb(d.ok)}`);   // that decision edits (or edited) this copy
+      await this.reply(cb.id, STALE);
+      await this.edit(user.chatId, cb.messageId, `⏹ ${STALE}`);
+    };
+    // Claim the decision before awaiting the hub, so a simultaneous press elsewhere finds it taken.
+    const decide = async <K>(dk: string, map: Map<K, Group>, key: K, ok: boolean, run: () => Promise<unknown>) => {
+      this.remember(dk, { ad: user.ad, ok });
+      try { await run(); } catch (e) { this.decided.delete(dk); throw e; }
+      await this.reply(cb.id, ok ? '✅ onaylandı' : '❌ reddedildi');
+      await this.close(map, key, ok, user);
+      await this.edit(user.chatId, cb.messageId, this.tail(ok, user, user.chatId));   // a copy outside the group (older /onaylar)
+    };
     try {
       if (parts[0] === 'g' && parts.length === 3 && (parts[2] === 'yes' || parts[2] === 'no')) {
-        const seq = Number(parts[1]);
-        if (!this.hub.gates.list().some((g) => g.seq === seq)) return stale();
-        this.decidedHere.add(seq);
-        await this.call('gate_decide', { seq, decision: parts[2] });
-        return done(parts[2] === 'yes');
+        const seq = Number(parts[1]), dk = `g:${seq}`;
+        if (this.decided.has(dk) || !this.hub.gates.list().some((g) => g.seq === seq)) return stale(dk);
+        return decide(dk, this.gateMsg, seq, parts[2] === 'yes', () => this.call('gate_decide', { seq, decision: parts[2], by }));
       }
       if (parts[0] === 'p' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) {
-        const seq = Number(parts[1]);
-        if (this.hub.plan?.seq !== seq) return stale();
-        this.planDecidedHere.add(seq);
-        await this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq });
-        return done(parts[2] === 'ok');
+        const seq = Number(parts[1]), dk = `p:${seq}`;
+        if (this.decided.has(dk) || this.hub.plan?.seq !== seq) return stale(dk);
+        return decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
       }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
+        const dk = `a:${id}:${hash}`;
         const index = Number(choice);
         const p = this.hub.approvals().find((a) => a.id === id)?.prompt;
-        if (!p || keyHash(p.key) !== hash) return stale();
-        this.approvalDecidedHere.add(`a:${id}:${p.key}`);
+        if (this.decided.has(dk) || !p || keyHash(p.key) !== hash) return stale(dk);
         if (choice !== 'yes' && choice !== 'no') {
           if (!Number.isInteger(index) || index < 0 || index >= p.options.length || /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) return this.reply(cb.id, 'Bu seçenek telefondan verilemez.');
-          await this.call('approve_option', { id, index, key: p.key }); return done(true);
+          return decide(dk, this.approvalMsg, dk, true, () => this.call('approve_option', { id, index, key: p.key, by }));
         }
-        await this.call('approve', { id, choice, key: p.key });
-        return done(choice === 'yes');
+        return decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }));
       }
       return this.reply(cb.id, 'bilinmeyen buton');
     } catch (e: any) {
@@ -299,15 +391,17 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  private async onText(raw: string) {
+  private async onText(user: TelegramUser, raw: string) {
     const text = raw.trim();
     if (!text) return;
+    const answer = (s: string) => this.sendTo(user, s);
     try {
       if (!text.startsWith('/')) {
         const orch = this.hub.orchestratorId;
-        if (!orch) { await this.say('orkestratör açık değil; mesaj iletilmedi (Mac\'te orkestratörü başlat)'); return; }
-        await this.call('post', { to: orch, text });
-        await this.say('📨 orkestratöre iletildi');
+        if (!orch) { await answer('orkestratör açık değil; mesaj iletilmedi (Mac\'te orkestratörü başlat)'); return; }
+        // The prefix is always the real sender's; a "[name]" inside the text is only text.
+        await this.call('post', { to: orch, text: `[${user.ad}] ${text}` });
+        await answer('📨 orkestratöre iletildi');
         return;
       }
       const [head, ...args] = text.split(/\s+/);
@@ -317,20 +411,20 @@ export class Bridge extends EventEmitter {
           const r = await this.call('agents');
           const lines = (r.agents ?? []).map((a: any) => `${a.role === 'orchestrator' ? '★ ' : ''}${a.id} · ${a.profile} · ${a.status}${a.stuckMin ? ` (takıldı ${a.stuckMin}dk)` : ''}${a.task ? ` — ${a.task}` : ''}`);
           for (const q of r.queued ?? []) lines.push(`⧗ ${q.id} · ${q.profile} · kuyrukta (${(q.after ?? []).join(',')})`);
-          await this.say(lines.length ? lines.join('\n') : 'açık agent yok');
+          await answer(lines.length ? lines.join('\n') : 'açık agent yok');
           return;
         }
         case '/maliyet': {
           const r = await this.call('cost');
           let s: string;
           try { s = renderCost(r); } catch { s = JSON.stringify(r); }
-          await this.say(s);
+          await answer(s);
           return;
         }
         case '/oku': {
-          if (!args[0]) { await this.say('kullanım: /oku <id>'); return; }
+          if (!args[0]) { await answer('kullanım: /oku <id>'); return; }
           const r = await this.call('read', { id: args[0], lines: 30 });
-          await this.say(`📄 ${r.id} (${r.status})\n${r.screen}`);
+          await answer(`📄 ${r.id} (${r.status})\n${r.screen}`);
           return;
         }
         case '/onaylar': {
@@ -338,26 +432,25 @@ export class Bridge extends EventEmitter {
           const items = (ap.approvals ?? []).filter((a: any) => a.prompt);
           const gates = gs.gates ?? [];
           const pl = this.hub.plan;
-          if (!items.length && !gates.length && !pl) { await this.say('bekleyen onay yok'); return; }
-          for (const g of gates) { const id = await this.sendGate(g); if (id !== null) this.gateMsg.set(g.seq, id); }
-          if (pl) { const id = await this.sendPlan(pl); if (id !== null) this.planMsg.set(pl.seq, id); }
-          for (const a of items) {
-            const id = await this.sendApproval(a);
-            if (id !== null && a.prompt) this.approvalMsg.set(`a:${a.id}:${a.prompt.key}`, id);
-          }
+          if (!items.length && !gates.length && !pl) { await answer('bekleyen onay yok'); return; }
+          // the asker's fresh copy joins that notice's copies: a decision edits it like the others
+          const join = <K>(map: Map<K, Group>, key: K, ids: Group) => { for (const [c, id] of ids) { const g = map.get(key) ?? new Map(); g.set(c, id); map.set(key, g); } };
+          for (const g of gates) join(this.gateMsg, g.seq, await this.sendGate(g, [user]));
+          if (pl) join(this.planMsg, pl.seq, await this.sendPlan(pl, [user]));
+          for (const a of items) join(this.approvalMsg, `a:${a.id}:${keyHash(a.prompt.key)}`, await this.sendApproval(a, [user]));
           return;
         }
         case '/dur': {
-          if (!args[0]) { await this.say('kullanım: /dur <id>'); return; }
-          await this.call('kill', { id: args[0] });
-          await this.say(`🛑 ${args[0]} durduruldu`);
+          if (!args[0]) { await answer('kullanım: /dur <id>'); return; }
+          await this.call('kill', { id: args[0], by: `telegram:${user.ad}` });
+          await this.say(`🛑 ${user.ad} ${ek(args[0], 'i')} durdurdu`);
           return;
         }
-        case '/start': case '/yardim': case '/yardım': case '/help': await this.say(HELP); return;
-        default: await this.say(`bilinmeyen komut: ${cmd}\n${HELP}`);
+        case '/start': case '/yardim': case '/yardım': case '/help': await answer(HELP); return;
+        default: await answer(`bilinmeyen komut: ${cmd}\n${HELP}`);
       }
     } catch (e: any) {
-      await this.say(`⚠️ ${e?.message ?? e}`);
+      await answer(`⚠️ ${e?.message ?? e}`);
     }
   }
 }
@@ -382,24 +475,29 @@ const SETUP = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a coban -w`
 type Deps = { exec?: Exec; fetchImpl?: typeof fetch; signal?: AbortSignal };
 type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown };
 
-// Starts the bridge when the config has telegram.chatId and the Keychain has the token; else null. Without a
+// Starts the bridge when the config has at least one user and the Keychain has the token; else null. Without a
 // `telegram` block it does nothing at all (no Keychain read, no network). Problems become one line in the feed.
 export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {}): Promise<Bridge | null> {
-  const tg = cfg.telegram;
-  if (!tg) return null;
+  if (!cfg.telegram) return null;
   const feed = (t: string) => { try { hub.post('coban', 'user', t); } catch {} };
-  if (typeof tg.chatId !== 'number' || !Number.isFinite(tg.chatId)) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
+  const users = telegramUsers(cfg);
+  if (!users.length) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
   const token = await readToken(deps.exec);
   if (!token) { feed(`telegram: Keychain'de bot token'ı yok (${KEYCHAIN_SERVICE}); kurulum: ${SETUP}`); return null; }
-  const b = new Bridge(hub, { chatId: tg.chatId, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
+  const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
   b.start(deps.signal ?? new AbortController().signal);
   return b;
 }
 
-// `coban telegram link`: finds the chat that last wrote to the bot and, on a yes, saves its id as telegram.chatId.
-export async function linkTelegram(io: { ask: (q: string) => Promise<boolean>; out: (s: string) => void; save: (chatId: number) => void }, deps: Deps = {}): Promise<number> {
+// `coban telegram link/unlink`: the config's users are read and written through io (tests pass a fake one).
+export type UsersIo = { ask: (q: string) => Promise<boolean>; out: (s: string) => void; users: () => TelegramUser[]; save: (users: TelegramUser[]) => void };
+
+// `coban telegram link [--ad <ad>]`: finds the private chat that last wrote to the bot and, on a yes, adds it to the
+// users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is renamed.
+export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string } = {}): Promise<number> {
+  if (o.ad !== undefined && !TG_AD_RE.test(o.ad)) { io.out(`geçersiz ad: ${JSON.stringify(o.ad)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
   const token = await readToken(deps.exec);
   if (!token) { io.out(`Keychain'de bot token'ı yok. Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${SETUP}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
   let ups: TgUpdate[];
@@ -407,10 +505,36 @@ export async function linkTelegram(io: { ask: (q: string) => Promise<boolean>; o
   catch (e: any) { io.out(`Telegram'a sorulamadı: ${e.message}${/409/.test(e.message) ? ' (coban açıkken bot zaten dinleniyor; önce arayüzü kapat)' : ''}`); return 1; }
   const last = [...ups].reverse().find((u) => u.chatId && u.text !== undefined);
   if (!last) { io.out('Bota gelen mesaj yok. Telegram\'da bota bir mesaj at (ör. /start), sonra tekrar çalıştır.'); return 1; }
+  if (last.chatType !== 'private' || last.fromId !== last.chatId) { io.out(`Son mesaj bir grup ya da kanaldan (sohbet ${last.chatId}); yalnız kişinin bota kendi yazdığı özel sohbet bağlanır.`); return 1; }
+  const users = io.users().map((u) => ({ ...u }));
+  const mine = users.find((u) => u.chatId === last.chatId);
   const preview = redact(last.text ?? '').replace(/\s+/g, ' ').slice(0, 60);
   io.out(`Son mesaj: "${preview}" · sohbet: ${last.chatId}`);
-  if (!(await io.ask('Bu sohbet coban\'a bağlansın mı? Yalnız bu sohbetten gelen komutlar işlenir. (y/n) '))) { io.out('vazgeçildi'); return 1; }
-  io.save(last.chatId);
-  io.out(`bağlandı: telegram.chatId = ${last.chatId}. coban'ı yeniden aç; Telegram hesabında iki adımlı doğrulama açık olsun.`);
+  const ad = o.ad ?? (mine ? mine.ad : users.length ? undefined : 'sahip');
+  if (!ad) { io.out('Bağlı kullanıcı var; yenisi için ad ver: coban telegram link --ad <ad>'); return 1; }
+  if (mine && mine.ad === ad) { io.out(`zaten bağlı: ${ad}`); return 0; }
+  if (users.some((u) => u.ad === ad)) { io.out(`"${ad}" adı başka bir sohbette; önce: coban telegram unlink ${ad}`); return 1; }
+  const q = mine
+    ? `Bu sohbet (${mine.ad}) "${ad}" olarak yeniden adlandırılsın mı? (y/n) `
+    : `Bu sohbet "${ad}" olarak coban'a bağlansın mı? Diğer kullanıcılarla aynı yetkiyle onay verebilir. (y/n) `;
+  if (!(await io.ask(q))) { io.out('vazgeçildi'); return 1; }
+  if (mine) mine.ad = ad; else users.push({ ad, chatId: last.chatId });
+  io.save(users);
+  io.out(`${mine ? 'yeniden adlandırıldı' : 'bağlandı'}: ${ad} (sohbet …${String(last.chatId).slice(-4)}). Açık bir coban config'i yeniden okuyunca geçerli olur; Telegram hesabında iki adımlı doğrulama açık olsun.`);
   return 0;
+}
+
+// `coban telegram unlink <ad>`: removes a user, on a yes.
+export async function unlinkTelegram(io: UsersIo, ad: string): Promise<number> {
+  const users = io.users();
+  if (!users.some((u) => u.ad === ad)) { io.out(`bağlı değil: ${ad}${users.length ? ` (bağlılar: ${users.map((u) => u.ad).join(', ')})` : ''}`); return 1; }
+  if (!(await io.ask(`"${ad}" telefon köprüsünden çıkarılsın mı? (y/n) `))) { io.out('vazgeçildi'); return 1; }
+  io.save(users.filter((u) => u.ad !== ad));
+  io.out(`çıkarıldı: ${ad}`);
+  return 0;
+}
+
+// `coban telegram list`: names and the last 4 digits of each chat id.
+export function telegramList(users: TelegramUser[]): string {
+  return users.length ? users.map((u) => `${u.ad} · …${String(u.chatId).slice(-4)}`).join('\n') : 'bağlı kullanıcı yok (coban telegram link)';
 }

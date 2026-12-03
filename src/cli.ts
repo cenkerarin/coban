@@ -52,7 +52,9 @@ Agent'ların içinden (veya başka bir terminalden):
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
   coban export [--out dosya.md]         geçmişi Markdown rapora çevirir (zaman çizelgesi, işçi tablosu, kararlar)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
-  coban telegram link                   (yalnız kullanıcı) bota son yazan sohbeti telefon köprüsüne bağlar (README: Telefon)
+  coban telegram link [--ad ad]         (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır (README: Telefon)
+  coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
+  coban telegram list                   bağlı kişiler (ad · sohbetin son 4 hanesi)
   coban doctor [--json]                 ortam kontrolü: Node, config, profil komutları, Claude girişi, soket, git (hata varsa çıkış 1)
 
 spawn/approve/key/kill/rule agent dışından (bu terminalden) çalıştırılınca coban penceresinde onay ister: y onayla, n reddet.
@@ -124,18 +126,26 @@ async function main() {
   }
 
   if (cmd === 'telegram') {
-    if (pos[0] !== 'link') { console.error('kullanım: coban telegram link'); process.exit(2); }
-    // Linking decides which chat may approve gates and permissions from a phone: never from inside an agent.
-    if (inAgent()) { console.error('coban: telegram link yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
-    const { linkTelegram } = await import('./telegram.ts');
-    const { saveTelegram } = await import('./config.ts');
+    const sub = pos[0];
+    if (sub !== 'link' && sub !== 'unlink' && sub !== 'list') { console.error('kullanım: coban telegram link [--ad <ad>] | unlink <ad> | list'); process.exit(2); }
+    // Linking decides who may approve gates and permissions from a phone: never from inside an agent.
+    if (sub !== 'list' && inAgent()) { console.error(`coban: telegram ${sub} yalnız kullanıcıdan (agent içinden değil)`); process.exit(1); }
+    const { linkTelegram, unlinkTelegram, telegramList } = await import('./telegram.ts');
+    const { saveTelegramUsers, telegramUsers } = await import('./config.ts');
+    loadConfig();   // creates the config file on a first run, so saveTelegramUsers has something to update
+    if (sub === 'list') { console.log(telegramList(telegramUsers(loadConfig()))); return; }
     const { createInterface } = await import('node:readline/promises');
-    loadConfig();   // creates the config file on a first run, so saveTelegram has something to update
     const ask = async (q: string) => {
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       try { return /^(y|e|evet|yes)$/i.test((await rl.question(q)).trim()); } finally { rl.close(); }
     };
-    process.exit(await linkTelegram({ ask, out: (s) => console.log(s), save: saveTelegram }));
+    const io = { ask, out: (s: string) => console.log(s), users: () => telegramUsers(loadConfig()), save: saveTelegramUsers };
+    if (sub === 'unlink') {
+      if (!pos[1]) { console.error('kullanım: coban telegram unlink <ad>'); process.exit(2); }
+      process.exit(await unlinkTelegram(io, pos[1]));
+    }
+    if (flags.ad === true) { console.error('kullanım: coban telegram link [--ad <ad>]'); process.exit(2); }
+    process.exit(await linkTelegram(io, {}, { ad: flags.ad as string | undefined }));
   }
 
   if (cmd === 'doctor') {

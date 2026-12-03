@@ -51,13 +51,14 @@ function setup(notifyDelay = 0) {
   const api = new FakeApi();
   let t = 1_000_000;
   const clock = { now: () => t, advance: (ms: number) => { t += ms; } };
-  const b = new Bridge(hub, { chatId: CHAT, notifyDelay }, api as unknown as TgApi, clock.now);
+  const b = new Bridge(hub, { users: [{ ad: 'sahip', chatId: CHAT }], notifyDelay }, api as unknown as TgApi, clock.now);
   b.attach();
   return { hub, api, b, clock };
 }
 
 const prompt = (key: string, body = 'rm -rf build') => ({ title: 'Bash command', body: [body], question: 'Do you want to proceed?', options: [], kind: 'yn', key, text: '', complete: true });
-const cb = (data: string, messageId: number, chatId = CHAT): TgUpdate => ({ id: 1, chatId, callback: { id: 'cb' + messageId, data, messageId } });
+const cb = (data: string, messageId: number, chatId = CHAT): TgUpdate => ({ id: 1, chatId, chatType: 'private', fromId: chatId, callback: { id: 'cb' + messageId, data, messageId } });
+const txt = (id: number, text: string, chatId = CHAT): TgUpdate => ({ id, chatId, chatType: 'private', fromId: chatId, text });
 
 test('redact masks JWT, PEM, provider prefixes and long base64; keeps ordinary text', () => {
   const pem = '-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQg\n-----END PRIVATE KEY-----';
@@ -152,7 +153,7 @@ test('current approval button answers with the prompt key', async () => {
   hub.emit('change'); await b.flush();
   await b.onUpdate(cb(`a:w1:${h8('K1')}:no`, api.sent[0].id));
   const c = hub.calls.find((x) => x[1] === 'approve')!;
-  assert.deepEqual(c, ['user', 'approve', { id: 'w1', choice: 'no', key: 'K1' }]);
+  assert.deepEqual(c, ['user', 'approve', { id: 'w1', choice: 'no', key: 'K1', by: 'telegram:sahip' }]);
 });
 
 test('approve always never sent from phone', async () => {
@@ -173,11 +174,13 @@ test('foreign chat ignored', async () => {
   hub.gateList = [{ seq: 7, from: 'w1', title: 'gönder', detail: '', at: 0 }];
   const rejected: any[] = [];
   b.on('rejected', (x) => rejected.push(x));
-  await b.onUpdate({ id: 1, chatId: 666, text: '/dur w1' });
+  await b.onUpdate(txt(1, '/dur w1', 666));
   await b.onUpdate(cb('g:7:yes', 5, 666));
-  await b.onUpdate({ id: 2, chatId: 666, text: 'merhaba orkestra' });
+  await b.onUpdate(txt(2, 'merhaba orkestra', 666));
   assert.equal(hub.calls.length, 0);
-  assert.equal(api.sent.length + api.edits.length + api.answers.length, 0, 'nothing said to the stranger');
+  assert.equal(api.sent.filter((s) => s.chatId !== CHAT).length + api.edits.length + api.answers.length, 0, 'nothing said to the stranger');
+  assert.equal(api.sent.length, 1, 'the user is told once');
+  assert.match(api.sent[0].text, /tanımadığım biri bota yazdı \(sohbet 666\)/);
   assert.equal(rejected.length, 3);
   assert.ok(hub.recorded.length >= 1 && hub.recorded.every((e) => /telegram_rejected/.test(e.text + e.id)));
 });
@@ -196,7 +199,7 @@ test('screen text redacted before send', async () => {
   const { hub, api, b } = setup();
   hub.appr = [{ id: 'w1', profile: 'h2', title: 'Claude 2', prompt: prompt('K1', `curl -H "Authorization: Bearer ${JWT}" -d token=${GHP}`) }];
   hub.emit('change'); await b.flush();
-  await b.onUpdate({ id: 3, chatId: CHAT, text: '/oku w1' });
+  await b.onUpdate(txt(3, '/oku w1'));
   hub.emit('notify', { id: 9, from: 'orch', to: 'user', text: `anahtar: ${GHP}`, ts: 0 });
   await b.flush();
   assert.equal(api.sent.length, 3);
@@ -213,20 +216,20 @@ test('screen text redacted before send', async () => {
 
 test('free text goes to orchestrator', async () => {
   const { hub, api, b } = setup();
-  await b.onUpdate({ id: 4, chatId: CHAT, text: 'login sayfasına şifremi unuttum ekle' });
-  assert.deepEqual(hub.calls[0], ['user', 'post', { to: 'orch', text: 'login sayfasına şifremi unuttum ekle' }]);
+  await b.onUpdate(txt(4, 'login sayfasına şifremi unuttum ekle'));
+  assert.deepEqual(hub.calls[0], ['user', 'post', { to: 'orch', text: '[sahip] login sayfasına şifremi unuttum ekle' }]);
   assert.match(api.sent[0].text, /orkestratöre iletildi/);
   // commands
-  await b.onUpdate({ id: 5, chatId: CHAT, text: '/durum' });
+  await b.onUpdate(txt(5, '/durum'));
   assert.equal(hub.calls[1][1], 'agents');
   assert.match(api.sent[1].text, /w1/);
-  await b.onUpdate({ id: 6, chatId: CHAT, text: '/dur w1' });
-  assert.deepEqual(hub.calls[2], ['user', 'kill', { id: 'w1' }]);
-  await b.onUpdate({ id: 7, chatId: CHAT, text: '/maliyet' });
+  await b.onUpdate(txt(6, '/dur w1'));
+  assert.deepEqual(hub.calls[2], ['user', 'kill', { id: 'w1', by: 'telegram:sahip' }]);
+  await b.onUpdate(txt(7, '/maliyet'));
   assert.equal(hub.calls[3][1], 'cost');
   // no orchestrator → told so, nothing posted
   hub.orchestratorId = '';
-  await b.onUpdate({ id: 8, chatId: CHAT, text: 'merhaba' });
+  await b.onUpdate(txt(8, 'merhaba'));
   assert.equal(hub.calls.length, 4);
   assert.match(api.sent.at(-1)!.text, /orkestratör/);
 });
@@ -237,7 +240,7 @@ test('decision edits message', async () => {
   hub.emit('change'); await b.flush();
   const msg = api.sent[0];
   await b.onUpdate(cb('g:7:yes', msg.id));
-  assert.deepEqual(hub.calls[0], ['user', 'gate_decide', { seq: 7, decision: 'yes' }]);
+  assert.deepEqual(hub.calls[0], ['user', 'gate_decide', { seq: 7, decision: 'yes', by: 'telegram:sahip' }]);
   const hhmm = new Date(clock.now()).toTimeString().slice(0, 5);
   assert.equal(api.edits[0].messageId, msg.id);
   assert.equal(api.edits[0].text, `${msg.text}\n— ✅ onaylandı (telefon) ${hhmm}`);
@@ -248,7 +251,7 @@ test('decision edits message', async () => {
   const pm = api.sent.at(-1)!;
   assert.deepEqual(pm.buttons![0].map((x) => x.data), ['p:3:ok', 'p:3:no']);
   await b.onUpdate(cb('p:3:no', pm.id));
-  assert.deepEqual(hub.calls.at(-1), ['user', 'plan_reject', { seq: 3 }]);
+  assert.deepEqual(hub.calls.at(-1), ['user', 'plan_reject', { seq: 3, by: 'telegram:sahip' }]);
   assert.equal(api.edits.at(-1)!.text, `${pm.text}\n— ❌ reddedildi (telefon) ${hhmm}`);
 });
 
@@ -290,7 +293,7 @@ test('non yes/no prompt sends its own options as buttons', async () => {
   const { hub, api, b } = setup(); hub.appr = [{ id: 'w1', profile: 'Codex', title: 'Codex', prompt: { ...prompt('K2'), kind: 'menu', options: [{ label: 'Inspect details', selected: true }, { label: 'Open settings', selected: false }] } }];
   hub.emit('change'); await b.flush(); assert.deepEqual(api.sent[0].buttons![0].map((x) => x.data), [`a:w1:${h8('K2')}:0`, `a:w1:${h8('K2')}:1`]);
   await b.onUpdate(cb(`a:w1:${h8('K2')}:1`, api.sent[0].id));
-  assert.deepEqual(hub.calls.at(-1), ['user', 'approve_option', { id: 'w1', index: 1, key: 'K2' }]);
+  assert.deepEqual(hub.calls.at(-1), ['user', 'approve_option', { id: 'w1', index: 1, key: 'K2', by: 'telegram:sahip' }]);
 });
 
 test('always option never offered on phone', async () => {

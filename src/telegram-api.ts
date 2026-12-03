@@ -3,10 +3,17 @@
 // raises from here is scrubbed of it, and a network error's original object (whose cause may carry the URL) is dropped.
 
 export type TgButton = { text: string; data: string };
-export type TgUpdate = { id: number; chatId: number; text?: string; callback?: { id: string; data: string; messageId: number } };
+// chatType/fromId: the chat's kind ('private', 'group', …) and the sender's user id; the bridge only takes a private
+// chat whose id is the sender's own.
+export type TgUpdate = { id: number; chatId: number; chatType?: string; fromId?: number; text?: string; callback?: { id: string; data: string; messageId: number } };
 
 const MAX_DATA = 64;          // Telegram's callback_data limit, in bytes
 const MAX_TEXT = 4096;        // Telegram's message limit, in characters
+
+const who = (chat: any, from: any) => ({
+  ...(typeof chat?.type === 'string' ? { chatType: chat.type } : {}),
+  ...(Number.isSafeInteger(from?.id) ? { fromId: Number(from.id) } : {}),
+});
 
 export class TgApi {
   private token: string;
@@ -47,11 +54,11 @@ export class TgApi {
     return (Array.isArray(raw) ? raw : []).map((u): TgUpdate => {
       if (u.callback_query) {
         const cq = u.callback_query;
-        return { id: u.update_id, chatId: Number(cq.message?.chat?.id ?? 0), callback: { id: String(cq.id), data: String(cq.data ?? ''), messageId: Number(cq.message?.message_id ?? 0) } };
+        return { id: u.update_id, chatId: Number(cq.message?.chat?.id ?? 0), ...who(cq.message?.chat, cq.from), callback: { id: String(cq.id), data: String(cq.data ?? ''), messageId: Number(cq.message?.message_id ?? 0) } };
       }
       if (u.message) {
         const m = u.message;
-        return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
+        return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...who(m.chat, m.from), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
       }
       return { id: u.update_id, chatId: 0 };   // a kind we don't handle: still returned so the offset moves past it
     });

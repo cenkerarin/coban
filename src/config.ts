@@ -27,10 +27,24 @@ export type Config = {
   rules?: ApprovalRule[];        // standing approvals, see `coban rule`; none by default
   verifyAllow?: string[];        // spawn --verify: when set, only commands fully matching one of these regexes may run
   verifyTries?: number;          // spawn --verify: how many failed runs are sent back to the worker before giving up (default 3)
-  telegram?: { chatId?: number };   // phone bridge (src/telegram.ts): the one chat it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link` sets it
+  telegram?: { chatId?: number; users?: TelegramUser[] };   // phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };
+
+// One person on the phone bridge, in their own private chat. All have equal rights. profiller/sonCare: accounts
+// their work may run on (hub, see the multi-user spec §5.9); absent = no limit.
+export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[] };
+export const TG_AD_RE = /^[a-z0-9-]{1,20}$/;
+
+// The bridge's users: the `users` list, or an old config's single `chatId` as the user "sahip".
+export function telegramUsers(cfg: Config): TelegramUser[] {
+  const tg = cfg?.telegram;
+  if (!tg) return [];
+  if (Array.isArray(tg.users)) return tg.users.filter((u) => u && typeof u.ad === 'string' && Number.isSafeInteger(u.chatId));
+  if (typeof tg.chatId === 'number' && Number.isSafeInteger(tg.chatId)) return [{ ad: 'sahip', chatId: tg.chatId }];
+  return [];
+}
 
 // Standing approval: a permission prompt is answered "yes" automatically when `match` (a regex, anchored: it must
 // match the WHOLE prompt text as `coban approvals` shows it: title and every content line of the dialog, joined by
@@ -84,9 +98,18 @@ export function saveLayout(patch: Partial<Pick<Config, 'chatWidth' | 'feedHidden
   if (raw.feedWidth == null) delete raw.feedWidth;   // null/undefined = back to automatic
   writeConfigAtomic(raw);
 }
-export function saveTelegram(chatId: number) {
+// Writes the users list; an old `chatId` goes away (it is in the list now, or was removed on purpose).
+export function saveTelegramUsers(users: TelegramUser[]) {
+  const ads = new Set<string>(), chats = new Set<number>();
+  for (const u of users) {
+    if (!TG_AD_RE.test(u.ad)) throw new Error(`geçersiz ad: ${JSON.stringify(u.ad)} (küçük harf, rakam, -; en fazla 20)`);
+    if (!Number.isSafeInteger(u.chatId)) throw new Error(`geçersiz sohbet: ${u.ad}`);
+    if (ads.has(u.ad) || chats.has(u.chatId)) throw new Error(`aynı ad ya da sohbet iki kez: ${u.ad}`);
+    ads.add(u.ad); chats.add(u.chatId);
+  }
   const raw = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8')) as Config;
-  raw.telegram = { ...(raw.telegram ?? {}), chatId };
+  const { chatId: _old, ...rest } = raw.telegram ?? {};
+  raw.telegram = { ...rest, users };
   writeConfigAtomic(raw, 0o600);
 }
 export const saveChatWidth = (share: number) => saveLayout({ chatWidth: share });
