@@ -48,6 +48,19 @@ test('validatePlan: errors', () => {
   assert.equal(errs({ title: 't', nodes: [node('a', { after: ['w0'], worktree: 'feat/x', verify: 'npm test', files: ['a.ts'] })] }), '');
 });
 
+test('validatePlan: owner (for) — known user, only that user\'s accounts', () => {
+  const users = [{ ad: 'cenker', chatId: 1 }, { ad: 'selin', chatId: 2, profiller: ['h1'], sonCare: ['h2'] }];
+  const env3 = { ...env, profiles: ['h1', 'h2', 'h3'], users };
+  const e = (nodes: object[]) => validatePlan({ title: 't', nodes }, env3).errors.join('\n');
+  assert.match(e([node('a', { for: 'yok' })]), /\(a\): bilinmeyen kullanıcı "yok" \(for\)/, 'unknown name: an error, not a warning');
+  assert.match(e([node('a', { for: 'selin', profile: 'h3' })]), /\(a\): profil h3, selin için kapalı/);
+  assert.equal(e([node('a', { for: 'selin' }), node('b', { for: 'selin', profile: 'h2' }), node('c', { for: 'cenker', profile: 'h3' })]), '');
+  const r = validatePlan({ title: 'T', nodes: [node('a', { for: 'selin' })] }, env3);
+  assert.equal(r.plan!.nodes[0].for, 'selin');
+  assert.equal(planSummary(r.plan!), 'T · 1 iş: a(h1@selin)');
+  assert.match(errs({ title: 't', nodes: [node('a', { for: 'selin' })] }), /bilinmeyen kullanıcı/, 'no users configured: any for is unknown');
+});
+
 test('validatePlan: conflict warning only for unordered nodes writing the same path in one checkout', () => {
   const w = warns([node('a', { files: ['src/x.ts'] }), node('b', { files: ['./src/x.ts', 'y.ts'] })]);
   assert.equal(w.length, 1);
@@ -141,6 +154,18 @@ test('hub: a decision is bound to the plan the user saw — a plan swapped in me
 const run = (args: string[], input: string, e: Record<string, string>, cwd: string) => new Promise<string>((resolve) => {
   const p = execFile(path.join(ROOT, 'bin', 'coban'), args, { cwd, encoding: 'utf8', env: e }, (err, so, se) => resolve(err ? `ERR ${se}` : so.trimEnd()));
   p.stdin!.end(input);
+});
+
+test('hub: an owner\'s plan node is refused before it is shown, and keeps its owner once approved', async () => {
+  const h = new Hub({ orchestrator: 'fake', telegram: { users: [{ ad: 'selin', chatId: 2, profiller: ['fake'] }] }, profiles: [fakeProfile(), fakeProfile('h3')] });
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-plan-'));
+  try {
+    await assert.rejects(h.handle('user', 'plan_set', { title: 'P', cwd, nodes: [{ id: 'a', profile: 'h3', task: 't', for: 'selin' }] }), /plan geçersiz: .*profil h3, selin için kapalı/);
+    assert.equal(h.plan, undefined, 'nothing to approve');
+    await h.handle('user', 'plan_set', { title: 'P', cwd, nodes: [{ id: 'a', profile: 'fake', task: 't', for: 'selin' }] });
+    await h.handle('user', 'plan_approve', { by: 'telegram:selin' });
+    assert.equal(h.get('a').owner, 'selin');
+  } finally { for (const id of [...h.order]) h.kill(id); }
 });
 
 test('e2e: coban plan → PLAN line, dashed nodes and warning → ^b p starts them; stdin plan → ^b P rejects', async () => {

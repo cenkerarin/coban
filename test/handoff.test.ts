@@ -114,6 +114,45 @@ assert.ok(hub.agents.has('e'), 'old worker kept when the new one fails');
 assert.ok(!hub.agents.has('e-devir'), 'dead new worker removed');
 assert.ok(orchSaid('açılamadı'));
 
+// 6. An owner's job (spec §5.9): handed off only within that user's accounts, never to h3/codex even when they are
+// the least spent of the same kind; no fitting account → no handoff, the orchestrator and the owner are told.
+const cfg2: Config = {
+  orchestrator: 'o',
+  telegram: { users: [{ ad: 'cenker', chatId: 1 }, { ad: 'selin', chatId: 2, profiller: ['h1', 'h4'], sonCare: ['h2'] }] },
+  profiles: [
+    { id: 'o', title: 'orch', cmd: sh('sleep 30'), promptArg: '' },
+    { id: 'h3', title: 'shared', cmd: sh('sleep 30'), promptArg: '' },
+    { id: 'codex', title: 'codex', cmd: sh('sleep 30'), promptArg: '' },
+    { id: 'h2', title: 'H2', cmd: sh('sleep 30'), promptArg: '' },
+    { id: 'h1', title: 'H1', cmd: sh(`${BANNER}; sleep 30`), promptArg: '' },
+    { id: 'h4', title: 'H4', cmd: sh('sleep 30'), promptArg: '' },
+  ],
+};
+const hub2 = new Hub(cfg2);
+hub2.handoffVerifyMs = 300;
+const ev2: any[] = [];
+hub2.on('handoff', (h) => ev2.push(h));
+const notes2: any[] = [];
+hub2.on('notify', (m) => notes2.push(m));
+hub2.spawn({ profile: 'o', role: 'orchestrator' });
+hub2.spawn({ profile: 'h1', role: 'worker', name: 's', task: 'selin işi', cwd, for: 'selin' });
+await until(() => ev2.length > 0);
+assert.deepEqual(ev2[0], { from: 's', to: 's-devir', fromProfile: 'h1', toProfile: 'h4' }, 'h1 limited → h4, not h3/codex');
+assert.equal(hub2.get('s-devir').owner, 'selin', 'the owner follows the task');
+// h4 and h2 full too: nothing allowed is left
+hub2.limitedAt.set('h4', Date.now()); hub2.limitedAt.set('h2', Date.now());
+hub2.spawn({ profile: 'h1', role: 'worker', name: 's2', task: 'selin işi 2', cwd, for: 'selin' });
+await until(() => ev2.length > 1);
+assert.deepEqual(ev2[1], { from: 's2', to: null, fromProfile: 'h1', toProfile: null });
+assert.ok(hub2.agents.has('s2') && !hub2.agents.has('s2-devir'), 'no handoff to h3/codex');
+assert.ok(hub2.log.some((m) => m.to === 'orkestra' && /selin için uygun hesap yok, devir yapılmadı/.test(m.text)), 'orchestrator told');
+assert.ok(notes2.some((m) => m.to === 'user:selin' && /uygun hesap yok/.test(m.text)), 'owner told');
+// the same limit for a job without an owner still goes to the least spent account (h3)
+hub2.spawn({ profile: 'h1', role: 'worker', name: 'c', task: 'cenker işi', cwd });
+await until(() => ev2.length > 2);
+assert.equal(ev2[2].toProfile, 'h3');
+for (const id of [...hub2.order]) hub2.kill(id);
+
 console.log('handoff test OK');
 for (const id of [...hub.order]) hub.kill(id);
 process.exit(0);

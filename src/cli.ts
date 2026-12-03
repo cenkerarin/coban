@@ -20,8 +20,10 @@ Agent'ların içinden (veya başka bir terminalden):
         [--after id1,id2]             kuyruğa al: bu agent'lar bitince (idle/exited, doğrulaması geçmiş) başlar
         [--worktree[=dal]]            ayrı git worktree'si (<repo>-<id>, dal coban/<id>) açıp işçiyi orada başlatır
         [--verify "<komut>"]          işçi durunca komutu cwd'sinde koşar; başarısızsa çıktının sonunu ona geri gönderir
+        [--for <ad>]                  iş o Telegram kullanıcısının: yalnız izinli hesaplarında açılır; profil verilmezse
+                                      (coban spawn --for <ad> "<görev>" ya da profil yerine auto) en az harcamış izinli hesap
   coban plan <plan.json | ->          görev grafiğini kullanıcı onayına sunar (- = stdin; tek bekleyen plan, yenisi eskisinin yerine)
-                                      {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","cwd":"dizin","ctx":[yer]}]}
+                                      {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","cwd":"dizin","ctx":[yer],"for":"ad"}]}
                                       ctx görevin içine eklenir (--ctx gibi); files: aynı dosyayı sırasız yazan iki düğüm için uyarı
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
@@ -33,6 +35,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
+  coban post user:<ad> "<mesaj>"      yalnız o kişiye (arayüz + onun Telegram'ı); user = herkes
   coban wait [id...] [--timeout sn]   biri durunca / mesaj gelince döner
   coban read <id> [--lines n] [--scrollback] [--raw]
   coban approvals                     izin bekleyen agent'lar ve soruları
@@ -184,7 +187,7 @@ async function main() {
   const usageTag = (u: any) => `tok=${fmtTokens(u.tokens)}` + (u.remainPct === undefined ? '' : ` kalan=${u.exact ? '' : '~'}%${Math.round(u.remainPct * 100)}${u.exact ? '' : '?'}${u.etaMs === null ? '' : ' ' + fmtEta(u.etaMs)}`);
   const agentLine = (a: any) =>
     [a.id, `${a.profile}${a.model ? '/' + short(a.model) : ''}`, a.role === 'orchestrator' ? '★' : a.role === 'manual' ? 'manuel' : '', a.status + (a.stuckMin ? ` (takıldı ${a.stuckMin}dk)` : ''),
-      a.unreadMessages ? `✉${a.unreadMessages}` : '', a.usage ? usageTag(a.usage) : '', a.verify ? `doğrulama:${a.verify}` : '', a.boardUnread ? `▤${a.boardUnread}` : '', a.cwd ? `cwd=${a.cwd}` : '', a.task ? `"${a.task}"` : '']
+      a.for ? `@${a.for}` : '', a.unreadMessages ? `✉${a.unreadMessages}` : '', a.usage ? usageTag(a.usage) : '', a.verify ? `doğrulama:${a.verify}` : '', a.boardUnread ? `▤${a.boardUnread}` : '', a.cwd ? `cwd=${a.cwd}` : '', a.task ? `"${a.task}"` : '']
       .filter(Boolean).join('  ');
 
   switch (cmd) {
@@ -197,9 +200,12 @@ async function main() {
       const cwd = typeof flags.cwd === 'string' ? flags.cwd : process.cwd();
       const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
       const after = str(flags.after)?.split(',').map((x) => x.trim()).filter(Boolean);
+      // --for without a profile (one positional, or "auto"): the hub picks that user's least spent allowed account
+      const owner = str(flags.for);
+      const auto = !!owner && (pos.length === 1 || pos[0] === 'auto');
       const r = await call('spawn', {
-        profile: pos[0], task: pos.slice(1).join(' ') + snippets(ctx, cwd), name: flags.name, cwd: typeof flags.cwd === 'string' ? flags.cwd : process.cwd(),
-        after, worktree: flags.worktree, verify: str(flags.verify),
+        profile: auto ? undefined : pos[0], task: pos.slice(auto && pos[0] !== 'auto' ? 0 : 1).join(' ') + snippets(ctx, cwd), name: flags.name, cwd: typeof flags.cwd === 'string' ? flags.cwd : process.cwd(),
+        after, worktree: flags.worktree, verify: str(flags.verify), ...(owner ? { for: owner } : {}),
       });
       return print(r, () => r.queued ? `kuyrukta: ${r.id} (bekliyor: ${after!.join(', ')})` : `açıldı: ${r.id}${r.worktree ? `  worktree=${r.worktree} dal=${r.branch}` : ''}`);
     }

@@ -8,6 +8,7 @@ import { Hub, profilSec } from '../src/hub.ts';
 import { readHistory } from '../src/history.ts';
 import type { Config, TelegramUser } from '../src/config.ts';
 import type { AccountUsage } from '../src/usage.ts';
+import { fakeProfile, startCoban, type Coban } from './helpers.ts';
 
 const USERS: TelegramUser[] = [
   { ad: 'cenker', chatId: 111 },
@@ -129,4 +130,16 @@ test('hub handle: `by` is recorded with a decision', async () => {
   // a worker can't claim to be someone: by from a non-user caller is ignored (and the call is refused anyway)
   await assert.rejects(hub.handle('s1', 'gate_decide', { seq: seq2, decision: 'yes', by: 'telegram:cenker' }));
   assert.ok(fs.existsSync(process.env.COBAN_HISTORY ?? ''), 'history written to the test file');
+});
+
+test('e2e: coban spawn --for <ad> (no profile), the owner in `coban agents`, post user:<ad>', async () => {
+  let c: Coban | undefined;
+  try {
+    c = await startCoban(160, 40, [fakeProfile(), fakeProfile('h3'), fakeProfile('h1')], { telegram: { users: USERS } });
+    assert.match(await c.cli('', 'spawn', '--for', 'selin', 'selin', 'görevi', '--name', 'sx'), /^ERR .*profil selin, selin için kapalı/, "two positionals: the first is the profile");
+    assert.equal(await c.cli('', 'spawn', '--for', 'selin', 'selin görevi', '--name', 'sx'), 'açıldı: sx');
+    assert.match(await c.cli('', 'agents'), /sx\s+h1\S*\s+.*@selin/);
+    assert.match(await c.cli('', 'spawn', 'h3', 'x', '--for', 'selin'), /^ERR .*profil h3, selin için kapalı/);
+    assert.equal(await c.cli('', 'post', 'user:selin', 'merhaba'), 'gönderildi → user:selin');
+  } finally { await c?.stop(); }
 });
