@@ -1,0 +1,18 @@
+{
+  "title": "Çoban: codex işçileri sokete bağlanabilsin ve worktree'de commit atabilsin",
+  "nodes": [
+    {
+      "id": "cxfix",
+      "profile": "h4",
+      "cwd": "~/coban",
+      "worktree": "fix-codex-sandbox",
+      "task": "SORUN: codex işçileri Çoban'da `--sandbox workspace-write` ile başlıyor (src/hub.ts launchFor). Gözlem (tavan t8, 2026-12-02): içeriden `coban ...` → 'connect EPERM ~/.coban/coban.sock'. Ayrıca --worktree ile açılan işçide git'in ortak dizini (ör. ~/tavan/.git; `git rev-parse --git-common-dir`) writable_roots dışında → commit atamaz.\n\nHEDEF: (1) codex işçisi coban soketine bağlanabilsin (board/post/wait çalışsın), (2) worktree'de `git add`/`git commit` atabilsin, (3) genel ağ erişimi yine Profile.network ile opt-in kalsın (soket için tüm ağı açma; zorunluysa nedenini board'a yaz ve DUR, kullanıcı karar verir).\n\nADIMLAR: (a) Önce keşif: `codex exec --sandbox workspace-write -c 'sandbox_workspace_write.writable_roots=[...]' 'coban agents'` benzeri denemelerle codex'in macOS sandbox'ında unix soket bağlantısına hangi ayarın izin verdiğini bul (codex --help / codex config belgeleri; tahminle değil denemeyle). Bulguyu board'a tek satır yaz. (b) TDD: test/unit veya yeni test/codex-launch.test.ts'e launchFor testleri: worktree cwd verilince writable_roots'ta git common dir mutlak yolu var; soket dizini hâlâ var; network:false iken network_access=true eklenmiyor (soket izni ayrı bir ayarla sağlanıyorsa onu doğrula); kullanıcı cmd'de kendi sandbox ayarını verdiyse dokunulmuyor (mevcut davranış). launchFor'un imzası gerekirse launchFor(p, cwd) olur; tüm çağrı yerlerini güncelle. (c) Uygula. (d) Gerçek duman (işçiler spawn edemez, o yüzden doğrudan): geçici bir git repo + `git worktree add` ile worktree oluştur; o worktree'de launchFor'un ürettiği argümanlarla `codex exec` çalıştırıp ondan 'coban post all codex-duman-testi' ve bir dosya commit'lemesini iste; ikisi de olmalı (board'da mesaj + git log'da commit). Sonra geçici repo/worktree'yi sil. (e) README'de codex bölümüne bir satır. Commit: 'fix: codex workers can reach the coban socket and commit in worktrees'. NOT: düzeltme yalnız yeni başlatılan codex işçilerine ve Çoban yeniden başlatıldıktan sonra etki eder; bunu board'a yaz.",
+      "verify": "COBAN_FROM_SRC=1 npm test && npm run typecheck",
+      "files": [
+        "src/hub.ts",
+        "test/codex-launch.test.ts",
+        "README.md"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "title": "Çoban: ekranda eski durum çubuğu satırı kalmasın",
+  "nodes": [
+    {
+      "id": "stfix",
+      "profile": "h2",
+      "cwd": "~/coban",
+      "worktree": "fix-stale-status",
+      "task": "HATA (2026-12-02, kullanıcı ekran görüntüsü): telefondan gate onaylandıktan sonra hub'da bekleyen gate yok (`coban gates` → yok) ve en alt satırdaki durum çubuğu doğru ('^b komut · orkestra …'), AMA bir üst satırda eski turuncu '⛔ 1 gate onay bekliyor · …' durum çubuğu (kullanım barlarıyla birlikte) silinmeden kalıyor. Terminal: cmux; altında bir 'Prompt or command' kutusu var, satır sayısı oturum sırasında değişmiş olabilir. Ekran src/tui.ts'te this.prev ile fark-tabanlı çiziliyor; resize'da \\x1b[2J + prev=[] yapılıyor.\n\nÖNCE KÖK NEDEN (superpowers:systematic-debugging): hangi durumda durum çubuğu son satır dışındaki bir satıra yazılıp sonra o satır yeniden çizilmiyor? Adaylar: (a) out.rows değişip 'resize' olayı gelmeden/geç gelirken render'ın farklı yükseklikle çizmesi; (b) layout'ta sol ağaç/boş alan satırlarının prev'de 'değişmedi' sayılıp boşluk yazılmaması; (c) gate/telegram olayının render'ı tam çerçeve dışında tetiklemesi. Tahmin değil, testle kanıtla.\n\nHEDEF: Bu sınıf hata hiç yaşanmasın: (1) render her karede out.rows/out.columns'u önceki çizimle karşılaştırsın; farklıysa resize olmuş gibi tam temizle (prev=[], \\x1b[2J). (2) Durum çubuğu yalnız kendi satırına yazılsın; çizilen her satır tam genişlikte doldurulsun ya da \\x1b[K ile temizlensin, böylece eski içerik kalamaz. (3) Kök neden başka bir şeyse onu da düzelt.\n\nTDD: test/ altında sahte out (rows/columns değiştirilebilir, yazılanları ekran ızgarasına uygulayan küçük bir VT taklidi ya da mevcut test yardımcıları) ile: 'status bar row never left stale after rows shrink without resize event' ve 'gate banner gone after gate decided' testleri; önce FAIL, sonra PASS. Mevcut testleri bozma.\n\nBitince commit: 'fix: no stale status bar rows after height change or gate decision', board'a tek satır kök neden + düzeltme yaz. Main'e merge ETME; orkestratör/kullanıcı karar verir.",
+      "verify": "COBAN_FROM_SRC=1 npm test && npm run typecheck",
+      "files": ["src/tui.ts", "test/tui-stale.test.ts"]
+    }
+  ]
+}

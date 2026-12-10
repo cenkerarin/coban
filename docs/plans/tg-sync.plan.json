@@ -1,0 +1,14 @@
+{
+  "title": "Çoban Telegram: Mac'te cevaplanan istekler telefonda da kapansın",
+  "nodes": [
+    {
+      "id": "tgsync",
+      "profile": "codex",
+      "cwd": "~/coban",
+      "worktree": "fix-tg-sync",
+      "task": "HATA (kullanıcı, 2026-12-02): Telegram'a butonlu giden bir istek (izin sorusu a:, gate g:, plan p:) telefondan değil Mac'te (TUI ya da `coban gate-approve`, ^b y/n, ^b p) cevaplanınca Telegram'daki mesaj açık kalıyor: butonlar duruyor, sonuç yazmıyor.\n\nKOD: src/telegram.ts Bridge. Şu an yalnız telefondan karar verilince edit() ile '— ✅ onaylandı HH:MM' ekleniyor (satır ~208); gateMsg (gate seq → mesaj id) var, plan ve izin soruları için mesaj id'si tutulmuyor olabilir.\n\nHEDEF: Her butonlu Telegram mesajı, istek NEREDEN çözülürse çözülsün (telefon, TUI, CLI, zaman aşımı, işçi öldürüldü, soru ekrandan kayboldu/değişti) kapansın: mesaj düzenlensin, butonlar kaldırılsın (edit'te reply_markup boş inline_keyboard) ve sonuna kaynakla birlikte durum eklensin: '— ✅ onaylandı (Mac) HH:MM', '— ❌ reddedildi (Mac) HH:MM', '— ⌛ zaman aşımı', '— ⏹ artık geçerli değil'. Telefondan verilende '(telefon)'. Hub olayları: gate için hub.on('gate') kind yes/no (ve geri çekilme/timeout nasıl yayılıyorsa onu bul), plan için hub.on('plan') approved/rejected, izin soruları için 'change' olayında agent'ın prompt.key'i artık o soru değilse. Her tür için mesaj id'sini sakla (gate/plan/izin), çözülünce bir kez düzenle ve haritadan sil (bellek sızmasın). Aynı karar iki kez düzenlenmesin (telefondan basıldıysa Mac olayı ikinci edit yapmasın).\n\nTDD test/telegram.test.ts'e ekle (sahte hub + sahte api, mevcut kalıpla): 'gate decided on Mac edits phone message and removes buttons', 'plan approved on Mac closes phone message', 'permission answered on Mac closes phone message', 'gate timeout marks message expired', 'phone decision edits once, not again on hub event'. TgApi.edit'e opsiyonel buttons/clear parametresi gerekiyorsa test/telegram-api.test.ts'e de test ekle. Önce FAIL, sonra PASS; mevcut testler bozulmasın. Token'a dokunma.\n\nBitince commit: 'fix: Telegram messages close when the request is answered on the Mac', board'a tek satır. Main'e merge ETME.",
+      "verify": "COBAN_FROM_SRC=1 npm test && npm run typecheck",
+      "files": ["src/telegram.ts", "src/telegram-api.ts", "test/telegram.test.ts", "test/telegram-api.test.ts"]
+    }
+  ]
+}

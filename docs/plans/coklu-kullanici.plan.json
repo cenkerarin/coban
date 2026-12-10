@@ -1,0 +1,51 @@
+{
+  "title": "Çoban + Tavan: ikinci kullanıcı (Selin)",
+  "nodes": [
+    {
+      "id": "coklu-kopru",
+      "profile": "h2",
+      "cwd": "~/coban",
+      "worktree": "coklu-kopru",
+      "task": "Önce spec'i (~/coban/docs/specs/2026-12-03-coklu-kullanici-design.md) ve planın 'Global Constraints' + 'Review Focus' bölümlerini oku; bağlayıcıdır. Plan: ~/coban/docs/plans/2026-12-03-coklu-kullanici.md. Yalnız 'Task 1' bölümünü yap; Interfaces bloğundaki ad/tiplere birebir uy, komşu Task'ların dosyalarına dokunma. TDD, sık commit (sonuna Co-Authored-By satırı).\nKESİN: gerçek Telegram/AWS isteği, sır değeri okuma, push yok.\nBitince board'a 3 satır özet, ayrıntı .coban/reports/<id>.md. Çoban canlı çalışıyor: yalnız kendi worktree'nde çalış, ~/coban main'e dokunma. Başta `npm ci`.",
+      "files": [
+        "src/telegram.ts",
+        "src/config.ts",
+        "src/cli.ts",
+        "test/telegram-users.test.ts",
+        "test/telegram.test.ts"
+      ],
+      "verify": "npm test"
+    },
+    {
+      "id": "coklu-hub",
+      "profile": "h4",
+      "cwd": "~/coban",
+      "worktree": "coklu-hub",
+      "after": [
+        "coklu-kopru"
+      ],
+      "task": "Önce spec'i (~/coban/docs/specs/2026-12-03-coklu-kullanici-design.md) ve planın 'Global Constraints' + 'Review Focus' bölümlerini oku; bağlayıcıdır. Plan: ~/coban/docs/plans/2026-12-03-coklu-kullanici.md. Yalnız 'Task 2' bölümünü yap; Interfaces bloğundaki ad/tiplere birebir uy, komşu Task'ların dosyalarına dokunma. TDD, sık commit (sonuna Co-Authored-By satırı).\nKESİN: gerçek Telegram/AWS isteği, sır değeri okuma, push yok.\nBitince board'a 3 satır özet, ayrıntı .coban/reports/<id>.md. Çoban canlı çalışıyor: yalnız kendi worktree'nde çalış, ~/coban main'e dokunma. Başta `git merge coklu-kopru` (Task 1'in dalı) sonra `npm ci`.",
+      "files": [
+        "src/hub.ts",
+        "src/plan.ts",
+        "test/owner.test.ts",
+        "test/handoff.test.ts",
+        "test/plan.test.ts"
+      ],
+      "verify": "npm test"
+    },
+    {
+      "id": "tavan-yay",
+      "profile": "h3",
+      "cwd": "~/tavan",
+      "task": "Önce spec'i (~/coban/docs/specs/2026-12-03-coklu-kullanici-design.md) ve planın 'Global Constraints' + 'Review Focus' bölümlerini oku; bağlayıcıdır. Plan: ~/coban/docs/plans/2026-12-03-coklu-kullanici.md. Yalnız 'Task 3' bölümünü yap; Interfaces bloğundaki ad/tiplere birebir uy, komşu Task'ların dosyalarına dokunma. TDD, sık commit (sonuna Co-Authored-By satırı).\nKESİN: gerçek Telegram/AWS isteği, sır değeri okuma, push yok.\nBitince board'a 3 satır özet, ayrıntı .coban/reports/<id>.md. ~/tavan main'de doğrudan çalış; önce `git status` temiz mi bak (docs/plans altındaki izlenmeyen .json'lara dokunma).",
+      "files": [
+        "src/analitik/telegram.ts",
+        "infra/analitik/lambda/ortak.ts",
+        "src/goz/komut/bildir.ts",
+        "test/telegram-yay.test.ts"
+      ],
+      "verify": "npm test && npm run typecheck"
+    }
+  ]
+}

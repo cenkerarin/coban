@@ -1,0 +1,23 @@
+{
+  "title": "Çoban telefon köprüsü (Telegram)",
+  "nodes": [
+    {
+      "id": "mg",
+      "profile": "h4",
+      "cwd": "~/coban",
+      "after": ["gate"],
+      "task": "~/coban'da 'gate' işçisinin feat-gate worktree dalını main'e birleştir (gate doğrulaması geçtiyse). Çakışma varsa çöz, sonra COBAN_FROM_SRC=1 npm test && npm run typecheck koş. Main'e commit'le; push etme. Board'a tek satır yaz: 'gate main'de (<commit>)'.",
+      "verify": "COBAN_FROM_SRC=1 npm test && npm run typecheck"
+    },
+    {
+      "id": "tg",
+      "profile": "h4",
+      "cwd": "~/coban",
+      "after": ["mg"],
+      "worktree": "feat-telegram",
+      "task": "~/coban/docs/plans/2026-12-02-telefon-koprusu.md planını Task B1 → B2 → B3 sırasıyla, her adımda TDD ile uygula. Spec: ~/coban/docs/specs/2026-12-02-telefon-koprusu-design.md. Genel Kısıtlar ve İnceleme Odağı bölümleri her task için geçerli. B3 Adım 6 (kullanıcıyla duman testi) için board'a 'telegram hazır, duman testi bekliyor' yaz ve dur. Telegram token'ını asla okuma/yazdırma; Keychain'e yalnız kullanıcı koyar.",
+      "verify": "COBAN_FROM_SRC=1 npm test && npm run typecheck",
+      "files": ["src/telegram-api.ts", "src/telegram.ts", "src/redact.ts", "src/config.ts", "src/cli.ts", "README.md", "test/telegram-api.test.ts", "test/telegram.test.ts", "test/telegram-wire.test.ts"]
+    }
+  ]
+}
