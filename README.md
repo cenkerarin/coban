@@ -245,7 +245,17 @@ priority · waiting for capacity", which keeps a spinner going), on a limit erro
 account is full on the server and its log has been silent for 90 s while it looks busy.
 When a worker hits a usage limit, coban **hands its task off** to the least-spent account of the same kind: the new
 worker gets the original task plus the old worker's last screen, undelivered mail follows it, and the board and the
-orchestrator are told.
+orchestrator are told. A worker that crashes is handed off once the same way; another eligible account is tried
+first, its own account only when nothing else fits. The new task also carries a **handoff note**: the branch, the
+commits since the old worker started, `git status --short`, `git diff --stat`, the old worker's last messages and its
+report path, quoted as untrusted data (secrets masked, size-capped). Coban's git calls for it are read-only and
+time-limited and never use the worker repo's own config, hooks or filters (git runs on a private copy of HEAD and
+the index); whatever can't be read is left out and the handoff goes ahead.
+If the takeover worker hits a limit too, the task moves on to an account not yet tried in that chain (`-devir-2`,
+`-devir-3` …; a crashed takeover worker is not handed off again). When no eligible account is left, the job waits:
+at the earliest known reset of an account it may use it is resumed once there and the orchestrator is told; with no
+known reset time it is only reported. `coban kill <id>` cancels the wait. A user's account rule (`for`) applies at
+every step.
 
 ## Approvals and the input line
 
@@ -283,7 +293,11 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
 - **`--after id1,id2`** queues the spawn. It starts once every listed agent is done: idle or exited after having
   worked, with its verify gate passed (or given up). A worker **killed before it was done is not done**: its
   dependents keep waiting (the orchestrator is told) until an agent spawned again under the same `--name` finishes;
-  one killed after finishing still counts. A limit handoff moves the dependency to the `-devir` worker.
+  one killed after finishing still counts. A worker that **crashes** (exits non-zero, not 0/130/143) before it was
+  done is not done either; one that had finished and exits later still counts. A worker cut off by a usage limit is
+  not done (no dependents, no verify) until it really works again, even if it later looks idle. A limit or crash handoff moves the
+  dependency to the `-devir` worker; when no handoff can be made the dependents keep waiting and the orchestrator is
+  told their names and the `coban kill <id> --done|--force` way out.
   `coban kill <id>` from the CLI or the orchestrator **refuses** an unfinished agent (or queued spawn) that has
   dependents, closing nothing, and names them: `--done` counts it as done so they start (a verify gate not passed is
   noted as `verify geçmeden bitti sayıldı`), `--force` kills it unfinished so they keep waiting. `--done` also works on

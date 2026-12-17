@@ -1,7 +1,8 @@
 // Orchestration helpers used by the hub: git worktrees for isolated workers and the verify gate's command runner.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { exec, execFileSync } from 'node:child_process';
+import { exec, execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { safeTest } from './config.ts';
 
@@ -107,18 +108,123 @@ function smallFile(p: string, max = 4096): string {
 
 // HEAD commit read from files (no git process). Handles worktrees (.git file → gitdir), loose and packed refs.
 function gitHead(cwd: string): string | null {
+  try { return readHead(gitDirOf(cwd)).head; } catch { return null; }
+}
+
+function gitDirOf(top: string): string {
+  const gd = path.join(top, '.git');
+  return fs.lstatSync(gd).isFile() ? path.resolve(top, smallFile(gd).replace(/^gitdir:\s*/, '').trim()) : gd;
+}
+
+// head: the commit (or, for a ref that resolves nowhere, the ref name as before); ref: the symbolic ref, if any.
+function readHead(gd: string): { head: string | null; ref: string | null; common: string } {
+  const common = fs.existsSync(path.join(gd, 'commondir')) ? path.resolve(gd, smallFile(path.join(gd, 'commondir')).trim()) : gd;
+  const head = smallFile(path.join(gd, 'HEAD')).trim();
+  if (!head.startsWith('ref: ')) return { head, ref: null, common };
+  const ref = head.slice(5);
+  if (!/^refs\/[A-Za-z0-9._\/-]+$/.test(ref) || ref.includes('..')) return { head: null, ref: null, common };
+  for (const d of [gd, common]) { try { return { head: smallFile(path.join(d, ref)).trim(), ref, common }; } catch {} }
+  const packed = smallFile(path.join(common, 'packed-refs'), 1 << 20).split('\n').find((l) => l.endsWith(' ' + ref));
+  return { head: packed ? packed.split(' ')[0] : ref, ref, common };
+}
+
+// ── handoff note (hub.handoff): what the old worker left in its repo. Its directory is untrusted (the worker controls
+// .git/config, hooks, attributes, the index): git must not run anything from there and must not change anything. ──
+
+const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
+// The repo around `cwd` (nearest .git upwards), read from files only. null when there is none or it can't be read.
+function repoAt(cwd: string): { top: string; gitDir: string; common: string; head: string | null; ref: string | null } | null {
+  let dir = path.resolve(cwd);
+  for (let i = 0; i < 64; i++) {
+    if (fs.lstatSync(path.join(dir, '.git'), { throwIfNoEntry: false })) {
+      try { const gitDir = gitDirOf(dir); const h = readHead(gitDir); return { top: dir, gitDir, ...h, head: h.head && SHA.test(h.head) ? h.head : null }; }
+      catch { return null; }
+    }
+    const up = path.dirname(dir);
+    if (up === dir) return null;
+    dir = up;
+  }
+  return null;
+}
+
+// The commit a worker starts from (recorded at spawn, for "commits since it started"). Files only, no git process.
+export function gitStart(cwd: string): string | null {
+  try { return repoAt(cwd)?.head ?? null; } catch { return null; }
+}
+
+// Reads a regular file of at most `max` bytes (same guards as smallFile), as a Buffer.
+function boundedFile(p: string, max: number): Buffer {
+  const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    let gd = path.join(cwd, '.git');
-    if (fs.lstatSync(gd).isFile()) gd = path.resolve(cwd, smallFile(gd).replace(/^gitdir:\s*/, '').trim());
-    const head = smallFile(path.join(gd, 'HEAD')).trim();
-    if (!head.startsWith('ref: ')) return head;
-    const ref = head.slice(5);
-    if (!/^refs\/[A-Za-z0-9._\/-]+$/.test(ref) || ref.includes('..')) return null;
-    const common = fs.existsSync(path.join(gd, 'commondir')) ? path.resolve(gd, smallFile(path.join(gd, 'commondir')).trim()) : gd;
-    for (const d of [gd, common]) { try { return smallFile(path.join(d, ref)).trim(); } catch {} }
-    const packed = smallFile(path.join(common, 'packed-refs'), 1 << 20).split('\n').find((l) => l.endsWith(' ' + ref));
-    return packed ? packed.split(' ')[0] : ref;
-  } catch { return null; }
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > max) throw new Error('not a small regular file');
+    const buf = Buffer.alloc(st.size);
+    let n = 0;
+    while (n < st.size) { const k = fs.readSync(fd, buf, n, st.size - n, n); if (!k) break; n += k; }
+    return buf.subarray(0, n);
+  } finally { fs.closeSync(fd); }
+}
+
+export type HandoffGit = { branch?: string; detached?: string; commits?: string[]; status?: string[]; diffstat?: string[] };
+const MAX_INDEX = 64 << 20;
+const MAX_COMMITS = 20;
+
+// Branch, commits since `since`, `git status --short` and `diff --stat` of the repo around `cwd`, for a handoff note.
+// git never sees the repo's own git dir: it runs on a private copy holding only HEAD (the commit), a copy of the index
+// and a fixed config, with the repo's objects read through GIT_OBJECT_DIRECTORY and its files as the work tree. So
+// nothing configured there can run (fsmonitor, hooks/hooksPath, external diff, textconv, filter clean/process, gpg via
+// log.showSignature, pager, aliases, lazy fetch of a promisor remote): none of it is configured in the copy, and
+// attributes naming a driver find no driver. No system/global config either; submodules are never entered; no writes
+// to the repo (the index copy is private, optional locks off). Each call is time-limited. Whatever fails or can't be
+// established is left out (never guessed); not a repo → {}.
+export async function handoffGit(cwd: string, since: string | null | undefined, o: { timeoutMs?: number; git?: string } = {}): Promise<HandoffGit> {
+  let r: ReturnType<typeof repoAt>;
+  try { r = repoAt(cwd); } catch { return {}; }
+  if (!r) return {};
+  const out: HandoffGit = {};
+  if (r.ref?.startsWith('refs/heads/')) out.branch = r.ref.slice(11);
+  else if (r.head && !r.ref) out.detached = r.head.slice(0, 12);
+  if (!r.head) return out;
+  let tmp = '';
+  try {
+    const objects = path.join(r.common, 'objects');
+    if (!fs.statSync(objects).isDirectory()) return out;
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-git-'));
+    fs.writeFileSync(path.join(tmp, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n');
+    fs.writeFileSync(path.join(tmp, 'HEAD'), r.head + '\n');
+    fs.mkdirSync(path.join(tmp, 'refs'));
+    fs.mkdirSync(path.join(tmp, 'info'));
+    try { fs.writeFileSync(path.join(tmp, 'info', 'exclude'), boundedFile(path.join(r.common, 'info', 'exclude'), 64 << 10)); } catch {}
+    let index = false;
+    try {
+      const b = boundedFile(path.join(r.gitDir, 'index'), MAX_INDEX);
+      if (b.subarray(0, 4).toString('latin1') === 'DIRC') { fs.writeFileSync(path.join(tmp, 'index'), b); index = true; }
+    } catch {}
+    const env: Record<string, string> = {
+      PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: tmp, XDG_CONFIG_HOME: tmp, LANG: 'C', LC_ALL: 'C',
+      GIT_DIR: tmp, GIT_WORK_TREE: r.top, GIT_OBJECT_DIRECTORY: objects, GIT_INDEX_FILE: path.join(tmp, 'index'),
+      GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+      GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_NO_REPLACE_OBJECTS: '1', GIT_PAGER: 'cat', PAGER: 'cat',
+    };
+    const base = ['--no-pager', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'core.untrackedCache=false',
+      '-c', 'log.showSignature=false', '-c', 'protocol.allow=never', '-c', 'status.submoduleSummary=false',
+      '-c', 'diff.ignoreSubmodules=all', '-c', 'submodule.recurse=false', '-c', 'core.quotePath=true', '-c', 'color.ui=false'];
+    const run = (args: string[]) => new Promise<string[] | undefined>((resolve) => {
+      execFile(o.git ?? 'git', [...base, ...args], { cwd: r!.top, env, timeout: o.timeoutMs ?? 3000, killSignal: 'SIGKILL', maxBuffer: 1 << 20, encoding: 'utf8' },
+        (err, so) => resolve(err ? undefined : so.split('\n').map((l) => l.replace(/\s+$/, '')).filter(Boolean)));
+    });
+    const sinceOk = !!since && SHA.test(since);
+    const [commits, status, diffstat] = await Promise.all([
+      !sinceOk ? undefined : since === r.head ? [] : run(['log', '--no-show-signature', '--no-decorate', '--no-color', `--format=%h %s`, `-n`, String(MAX_COMMITS + 1), `${since}..${r.head}`, '--']),
+      index ? run(['status', '--short', '--ignore-submodules=all', '--untracked-files=normal']) : undefined,
+      index ? run(['diff', '--stat=120', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-color', r.head, '--']) : undefined,
+    ]);
+    if (commits) out.commits = commits;
+    if (status) out.status = status;
+    if (diffstat) out.diffstat = diffstat;
+  } catch {}
+  finally { if (tmp) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} } }
+  return out;
 }
 
 // Config `verifyAllow`: when set, a verify command must fully match one of these regexes; unset keeps the old behaviour.

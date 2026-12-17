@@ -84,18 +84,17 @@ assert.ok(!hub.limitedAt.has('inj'), 'limitedAt untouched by fake text');
 assert.ok(!events.some((e) => e.from === 'inj'), 'no handoff for fake text');
 assert.equal(events.length, 1, 'handoff fires once');
 
-// 3. Chain: a -devir worker that hits a limit is not handed off again; only the orchestrator hears about it.
+// 3. Chain: a -devir worker that hits a limit moves on to an account not yet tried in its chain (more in
+// handoff-chain.test.ts); the new one is named <base>-devir-N, never -devir-devir.
 hub.spawn({ profile: 'a1', role: 'worker', name: 'z-devir', task: 'T', cwd });
 await until(() => events.length > 1);
-assert.deepEqual(events[1], { from: 'z-devir', to: null, fromProfile: 'a1', toProfile: null });
-assert.ok(hub.agents.has('z-devir'), 'chain worker left in place');
-assert.ok(!hub.agents.has('z-devir-devir'), 'no second-level handoff');
-assert.ok(orchSaid('tekrar devredilmedi'));
+assert.deepEqual(events[1], { from: 'z-devir', to: 'z-devir-2', fromProfile: 'a1', toProfile: 'a2' });
+assert.ok(!hub.agents.has('z-devir'), 'chain worker handed on');
+assert.ok(!hub.agents.has('z-devir-devir'), 'no -devir-devir name');
 // …also when the id was renamed but the task is itself a handoff task.
 hub.spawn({ profile: 'a1', role: 'worker', name: 'q', task: 'DEVİR: önceki görev', cwd });
 await until(() => events.length > 2);
-assert.equal(events[2].to, null);
-assert.ok(hub.agents.has('q'));
+assert.equal(events[2].toProfile, 'a2');
 
 // 4. No eligible account (a2 and o limited) → only the orchestrator is told.
 hub.limitedAt.set('a2', Date.now()); hub.limitedAt.set('o', Date.now()); // orchestrator's account is the last-resort target
