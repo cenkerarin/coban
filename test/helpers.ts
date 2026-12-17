@@ -7,6 +7,12 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 
+// A test file run on its own (not through `npm test`) must not write to the real ~/.coban either.
+const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-env-'));
+process.env.COBAN_HISTORY ||= path.join(isolated, 'history.jsonl');
+process.env.COBAN_USAGE_CALIB ||= path.join(isolated, 'usage-calib.json');
+process.env.COBAN_SESSION ||= path.join(isolated, 'session.json');
+
 const require = createRequire(import.meta.url);
 const pty = require('node-pty');
 const { Terminal } = require('@xterm/headless');

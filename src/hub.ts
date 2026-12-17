@@ -1439,8 +1439,8 @@ export class Hub extends EventEmitter {
     this.usagePoller?.stop();
     for (const a of this.agents.values()) this.finalizeCost(a, 'oturum kapandı');
     for (const a of this.agents.values()) a.kill();
-    this.server?.close();
-    try { fs.unlinkSync(SOCK); } catch {}
+    // Only the hub that listened may remove the socket: one that never did (in-process tests) would delete a live coban's.
+    if (this.server) { this.server.close(); try { fs.unlinkSync(SOCK); } catch {} }
     for (const c of [...this.confirms]) this.resolveConfirm(c.id, false);
   }
 }
