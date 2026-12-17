@@ -295,6 +295,11 @@ export class Hub extends EventEmitter {
   killed = new Set<string>();                      // ids killed before they were done: `--after` on them keeps waiting
                                                    // until an agent of the same name is spawned again and finishes
   startHead = new Map<string, string | null>();   // worker → commit its repo was at when it started (handoff note)
+  // Handoff note, per agent instance (ids are reused): the last message seq before it started (its own messages come
+  // after; a seq, not a time, so the same millisecond can't mix two instances) and when its task started (the first
+  // worker of a takeover chain), for "the report is this task's, not a leftover of an earlier worker of that name".
+  private msgFloor = new WeakMap<Agent, number>();
+  private taskStart = new WeakMap<Agent, number>();
   limitCut = new Map<string, number>();            // worker → when a usage limit cut it off; until it really works again
                                                    // after that (BUSY on screen, Agent.lastBusy) it is not done
   doneSeen = new Set<string>();                    // workers seen done while alive (idle after working, verify passed):
@@ -494,6 +499,7 @@ export class Hub extends EventEmitter {
     const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd: parts.join(' '), env, ...this.size });
     a.model = model ?? '';
     if (o.for) a.owner = o.for;
+    this.msgFloor.set(a, this.msgSeq);
     a.briefed = !!task; // workers spawned with a task already got the brief
     a.on('render', () => this.emit('render', a));
     a.on('status', (s: Status) => {
@@ -1022,9 +1028,18 @@ export class Hub extends EventEmitter {
   // quoted with "» "; each list and the whole note are capped. Parts that can't be established are left out. '' = nothing.
   handoffNoteMax = 4000;
   private async handoffNote(a: Agent): Promise<string> {
+    // A commit subject or a message can be 1 MiB: cut before any regex runs. A cut line also loses its last
+    // whitespace-free token, which may be a secret split at the cut that no pattern recognises any more.
+    const CUT = 4096;
     const clean = (l: string, max = 160) => {
-      const t = maskLimitText(agentText(redact(l).replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ')).trimEnd());
-      return t.length > max ? t.slice(0, max - 1) + '…' : t;
+      let s = l, cut = s.length > CUT;
+      if (cut) {
+        let i = CUT;
+        while (i > 0 && !/\s/.test(s[i - 1])) i--;
+        s = s.slice(0, i);
+      }
+      const t = maskLimitText(agentText(redact(s).replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ')).trimEnd());
+      return cut || t.length > max ? t.slice(0, max - 1) + '…' : t;
     };
     const L: string[] = [];
     const list = (title: string, lines: string[], max: number, keepLast = false) => {
@@ -1041,11 +1056,19 @@ export class Hub extends EventEmitter {
     if (g.branch) L.push(`dal: ${clean(g.branch)}`);
     else if (g.detached) L.push(`dal yok (ayrık HEAD ${clean(g.detached)})`);
     const base = a.id.replace(DEVIR_ID, '');
+    // Only a report written since this task started: one left by an earlier worker of the same name (ids are reused,
+    // maybe another user's job) in the same directory is not this task's.
+    const since = this.taskStart.get(a) ?? a.startedAt;
     for (const id of new Set([a.id, base])) {
       const rel = `.coban/reports/${id}.md`;   // relative: the takeover worker runs in the same cwd
-      try { if (fs.lstatSync(path.join(a.cwd, rel), { throwIfNoEntry: false })?.isFile()) L.push(`rapor: ${rel} (çalışma dizininde)`); } catch {}   // EACCES etc.: no line
+      try {
+        const st = fs.lstatSync(path.join(a.cwd, rel), { throwIfNoEntry: false });
+        if (st?.isFile() && st.mtimeMs >= since) L.push(`rapor: ${rel} (çalışma dizininde)`);
+      } catch {}   // EACCES etc.: no line
     }
-    const msgs = this.log.filter((m) => m.from === a.id).slice(-5);
+    // This instance's messages only (not an earlier agent's of the same id), and none addressed to another user.
+    const floor = this.msgFloor.get(a) ?? Infinity;
+    const msgs = this.log.filter((m) => m.from === a.id && m.id > floor && (!m.to.startsWith('user:') || m.to.slice(5) === a.owner)).slice(-5);
     if (msgs.length) {
       L.push('son mesajları:');
       for (const m of msgs) L.push(`  → ${clean(m.to, 40)}: ${clean(m.text, 300)}`);
@@ -1213,6 +1236,7 @@ export class Hub extends EventEmitter {
     if (job) this.jobs.set(b.id, { ...job, verifyState: undefined }); // worktree and verify gate follow the task
     for (const j of this.queue) j.after = j.after.map((d) => (d === a.id ? b.id : d)); // so do `--after` dependents
     if (this.startHead.has(a.id)) this.startHead.set(b.id, this.startHead.get(a.id)!); // "commits since" counts from the task's start
+    this.taskStart.set(b, this.taskStart.get(a) ?? a.startedAt);
     this.chains.set(b.id, { tried: [...new Set([...chain.tried, target.profileId])], resumed: chain.resumed });
     try { this.kill(a.id); } catch {}
     for (const m of pending) { m.to = b.id; b.inbox.push(m); } // undelivered mail follows the task
