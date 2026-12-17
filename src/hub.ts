@@ -15,6 +15,8 @@ import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type
 import { addWorktree, checkVerify, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates } from './gate.ts';
+import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
+import { redact } from './redact.ts';
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const CLEAN_EXIT = [0, 130, 143];
@@ -43,6 +45,12 @@ const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve',
 export function agentText(text: string): string {
   const t = text.normalize('NFKC').replace(/[\p{Cf}\u034f\u115f\u1160\u3164\uffa0]/gu, '').replace(/\[(\s*coban)/gi, '($1');
   return t.split(/\r\n|\r|\n|\u2028|\u2029|\u0085/).map((l, i) => (i === 0 ? l : '  » ' + l)).join('\n');
+}
+
+// One field of untrusted text (a task, a path) as a single safe line of at most `max` characters, for coban's own notices.
+export function oneLine(s: string, max: number): string {
+  const t = agentText(redact(String(s ?? '')).replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ')).replace(/\s+/g, ' ').trim();
+  return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
 // shownAt: when the TUI first drew it; keys before shownAt + guard don't count (a box that was slow to appear must not
@@ -301,6 +309,66 @@ export class Hub extends EventEmitter {
       for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog();
     }, 400).unref();
     this.on('change', () => this.drainQueue());
+    this.on('change', () => this.saveSession());
+  }
+
+  // ── session record (src/session.ts): unfinished workers and queued jobs on disk, rewritten on every change (spawn,
+  // queue, kill, a worker finishing), so a crash or kill -9 leaves it behind too. Only taken over once this hub really
+  // owns the socket (listen); a hub that never listens (tests, a second coban refused at the door) never touches it.
+  private sessionFile?: string;
+  private sessionCarried: Pending[] = [];   // left by an earlier session, not yet reported
+  private sessionLast = '';
+  private sessionFrozen = false;            // shutdown: workers closing must not empty the record
+  private resumeSent = false;
+  private resumeTimer?: ReturnType<typeof setTimeout>;
+  resumeWaitMs = 15_000;                    // no orchestrator by then: the notice goes to the user
+
+  claimSession(file = sessionPath()) {
+    if (this.sessionFile) return;
+    this.sessionCarried = readSession(file);
+    this.sessionFile = file;
+    this.saveSession();
+    if (!this.sessionCarried.length) { this.resumeSent = true; return; }
+    if (this.orchestratorId) this.sendResume();
+    else { this.resumeTimer = setTimeout(() => this.sendResume(), this.resumeWaitMs); this.resumeTimer.unref?.(); }
+  }
+
+  // Once per session, to the orchestrator (or the user): nothing is restarted, a human decides.
+  private sendResume() {
+    if (this.resumeSent || !this.sessionCarried.length) return;
+    clearTimeout(this.resumeTimer);
+    this.resumeSent = true;
+    try { this.post('coban', this.orchestratorId || 'user', resumeNotice(this.sessionCarried, oneLine)); }
+    catch { this.resumeSent = false; return; }
+    this.sessionCarried = [];
+    this.saveSession();
+  }
+
+  // Unfinished work of this session: workers not done (depDone) and every queued job. Finished workers, manual agents
+  // and the orchestrator are not listed.
+  unfinished(): Pending[] {
+    const out: Pending[] = [];
+    for (const id of this.order) {
+      const a = this.agents.get(id);
+      if (!a || a.role !== 'worker' || this.depDone(id)) continue;
+      const job = this.jobs.get(id);
+      out.push({ id, profile: a.profile.id, task: a.task, cwd: a.cwd, ...(job?.worktree ? { worktree: job.worktree } : {}),
+        ...(job?.branch ? { branch: job.branch } : {}), ...(a.owner ? { for: a.owner } : {}) });
+    }
+    for (const j of this.queue) {
+      const s = j.spawn, branch = typeof s.worktree === 'string' ? s.worktree : s.worktree ? `coban/${j.id}` : undefined;
+      out.push({ id: j.id, ...(s.profile ? { profile: s.profile } : {}), task: s.task ?? '', cwd: s.cwd || process.cwd(),
+        ...(branch ? { branch } : {}), ...(s.for ? { for: s.for } : {}), after: [...j.after] });
+    }
+    return out;
+  }
+
+  private saveSession() {
+    if (!this.sessionFile || this.sessionFrozen) return;
+    const live = this.unfinished();
+    const key = JSON.stringify([live, this.sessionCarried]);
+    if (key === this.sessionLast) return;
+    try { writeSession(live, this.sessionCarried, this.sessionFile); this.sessionLast = key; } catch {}   // never break the hub
   }
 
   // ── config reload: the file (~/.config/coban/config.json) is re-read whenever it changed, before anything that picks a
@@ -471,6 +539,7 @@ export class Hub extends EventEmitter {
     this.agents.set(id, a);
     this.order.push(id);
     if (!this.focus) this.focus = id;
+    if (o.role === 'orchestrator' && !this.resumeSent && this.sessionCarried.length) queueMicrotask(() => this.sendResume());
     this.emit('change');
     return a;
   }
@@ -1359,15 +1428,19 @@ export class Hub extends EventEmitter {
       sock.on('error', () => {});
     });
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
-    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} }); } finally { process.umask(old); }
+    // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
+    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} }); } finally { process.umask(old); }
   }
 
   shutdown() {
+    this.saveSession();
+    this.sessionFrozen = true;   // workers closing below are not "finished": the record keeps them for the next session
+    clearTimeout(this.resumeTimer);
     this.usagePoller?.stop();
     for (const a of this.agents.values()) this.finalizeCost(a, 'oturum kapandı');
     for (const a of this.agents.values()) a.kill();
-    this.server?.close();
-    try { fs.unlinkSync(SOCK); } catch {}
+    // Only the hub that listened may remove the socket: one that never did (in-process tests) would delete a live coban's.
+    if (this.server) { this.server.close(); try { fs.unlinkSync(SOCK); } catch {} }
     for (const c of [...this.confirms]) this.resolveConfirm(c.id, false);
   }
 }
