@@ -57,7 +57,7 @@ export function describeRequest(method: string, p: any): string[] {
   const out = [`istek: ${method}`];
   const fields: Record<string, string[]> = {
     spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'task'],
-    approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
+    approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'done', 'force', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
     rule_add: ['match', 'cwd', 'profile'], rule_rm: ['n'], agent_token: ['id'],
     plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'],
   };
@@ -164,7 +164,8 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban board [--limit 20]             ortak kutunun son notları (yeni katılan biri için)
   coban usage                          hesap başına kullanım: 5 saatlik % ve HAFTALIK % (sunucu verisi), reset; en az harcayan başta. Haftalık %90+ hesaba iş verme. '?' = bilinmiyor, '~%NN?' = tahmin: bunları kesin sanma
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
-  coban kill <id> [--rm-worktree]  ·  coban post user "<mesaj>"  ·  coban post user:<ad> "<mesaj>" (yalnız o kişiye)
+  coban kill <id> [--done|--force] [--rm-worktree]  (bitmemiş işe kuyrukta bağlı iş varsa biri şart: --done = bitti say, bağımlılar başlar; --force = bağımlılar bekler; --done önceden kapatılmış id'yi de kurtarır)
+  coban post user "<mesaj>"  ·  coban post user:<ad> "<mesaj>" (yalnız o kişiye)
 
 Profiller: ${profiles.map((p) => `${p.id} (${p.title}${p.model ? ', ' + p.model : ''})`).join(', ')}.
 
@@ -546,19 +547,44 @@ export class Hub extends EventEmitter {
   // removeWorktree: also delete the worker's git worktree (kept when it has uncommitted changes; the branch always stays).
   autoRemoveMs = 1000;
 
-  kill(id: string, opts: { removeWorktree?: boolean } = {}): string | undefined {
-    if (!this.agents.has(id) && this.queue.some((j) => j.id === id)) {
-      this.queue = this.queue.filter((j) => j.id !== id);
-      this.killed.add(id);   // dropped before it ever ran: not done either
+  // done: count it as done whatever its state (dependents start; also rescues an id killed earlier). force: killed
+  // unfinished, dependents keep waiting. strict (the CLI / orchestrator kill request): with neither, refuse an unfinished
+  // one that has `--after` dependents instead of silently stranding them. The human's own paths (TUI, Telegram) and the
+  // hub's own kills (handoff, auto-removal) are not strict: they behave as force.
+  kill(id: string, opts: { removeWorktree?: boolean; done?: boolean; force?: boolean; strict?: boolean } = {}): string | undefined {
+    if (opts.done && opts.force) throw new Error('--done ile --force birlikte verilemez: biri seçilmeli');
+    const dependents = () => this.queue.filter((j) => j.after.includes(id)).map((j) => j.id);
+    const refuse = (what: string, deps: string[]) => {
+      throw new Error(`${id} ${what}; ona bağlı kuyruk işleri: ${deps.join(', ')}. Hiçbir şey kapatılmadı. ` +
+        `İş bittiyse \`coban kill ${id} --done\` (bitti sayılır, bağımlılar başlar); bitmediyse \`coban kill ${id} --force\` (bağımlılar bekler).`);
+    };
+    if (!this.agents.has(id) && !this.queue.some((j) => j.id === id) && this.killed.has(id) && opts.done) {
+      this.killed.delete(id);   // killed earlier unfinished: now counted done, its dependents start
+      const deps = dependents();
+      const note = `${id} bitti sayıldı${deps.length ? `; bağımlılar başlıyor: ${deps.join(', ')}` : ''}`;
       this.emit('change');
-      return;
+      return note;
+    }
+    if (!this.agents.has(id) && this.queue.some((j) => j.id === id)) {
+      const deps = dependents();
+      if (opts.strict && !opts.done && !opts.force && deps.length) refuse('kuyrukta, hiç başlamadı', deps);
+      this.queue = this.queue.filter((j) => j.id !== id);
+      if (opts.done) this.killed.delete(id);   // dropped but counted done: dependents go on
+      else this.killed.add(id);   // dropped before it ever ran: not done either
+      this.emit('change');
+      return opts.done && deps.length ? `${id} kuyruktan çıkarıldı, bitti sayıldı; bağımlılar başlıyor: ${deps.join(', ')}` : undefined;
     }
     const a = this.get(id);
     // Killed unfinished ≠ done: whatever waits on it keeps waiting (see depDone). A worker that had already finished
     // (or exited by itself, e.g. the auto-removal after a clean exit) still counts as done.
-    const finished = this.depDone(id);
+    const wasDone = this.depDone(id);
+    if (!wasDone && opts.strict && !opts.done && !opts.force && dependents().length) refuse('bitmedi', dependents());
+    const finished = wasDone || !!opts.done;
+    const job0 = this.jobs.get(id);
+    const notes: string[] = [];
+    if (opts.done && job0?.verify && job0.verifyState !== 'pass' && job0.verifyState !== 'gaveup') notes.push('verify geçmeden bitti sayıldı');
     if (finished) this.killed.delete(id); else this.killed.add(id);
-    const waiting = finished ? [] : this.queue.filter((j) => j.after.includes(id)).map((j) => j.id);
+    const waiting = finished ? [] : dependents();
     this.finalizeCost(a, 'kapatıldı');
     a.kill();
     for (const [t, x] of this.tokens) if (x === id) this.tokens.delete(t);
@@ -567,10 +593,9 @@ export class Hub extends EventEmitter {
     const job = this.jobs.get(id);
     this.jobs.delete(id);
     this.worked.delete(id);
-    let note: string | undefined;
     if (opts.removeWorktree && job?.worktree) {
-      try { removeWorktree(job.worktree); note = `worktree silindi: ${job.worktree} (dal ${job.branch} duruyor)`; }
-      catch (e: any) { note = `worktree silinemedi (${job.worktree}): ${e.message}`; }
+      try { removeWorktree(job.worktree); notes.push(`worktree silindi: ${job.worktree} (dal ${job.branch} duruyor)`); }
+      catch (e: any) { notes.push(`worktree silinemedi (${job.worktree}): ${e.message}`); }
     }
     this.agents.delete(id);
     this.order = this.order.filter((x) => x !== id);
@@ -578,11 +603,16 @@ export class Hub extends EventEmitter {
     if (waiting.length) {
       try {
         this.post('coban', this.orchestratorId || 'user', `${id} bitmeden kapatıldı; ona bağlı ${waiting.join(', ')} kuyrukta bekliyor. ` +
-          `Aynı adla yeniden başlat (\`coban spawn … --name ${id}\`) ya da bekleyenleri \`coban kill <id>\` ile kuyruktan çıkar.`);
+          `İş aslında bittiyse \`coban kill ${id} --done\` ile bitti say (bekleyenler başlar); ya da aynı adla yeniden başlat ` +
+          `(\`coban spawn … --name ${id}\`) ya da bekleyenleri \`coban kill <id>\` ile kuyruktan çıkar.`);
       } catch {}
     }
+    if (opts.done && !wasDone) {
+      const v = notes.includes('verify geçmeden bitti sayıldı') ? ' (verify geçmeden)' : '';
+      try { this.post('coban', this.orchestratorId || 'user', `${id} bitmeden kapatıldı ama bitti sayıldı${v}.`); } catch {}
+    }
     this.emit('change');
-    return note;
+    return notes.length ? notes.join(' · ') : undefined;
   }
 
   // ── task queue: `spawn --after a,b` starts once every dependency is done ──
@@ -1254,7 +1284,8 @@ export class Hub extends EventEmitter {
         for (const [t, x] of this.tokens) if (x === p.id) return { token: t };
         throw new Error(`agent yok: ${p.id}`);
       }
-      case 'kill': { const note = this.kill(p.id, { removeWorktree: !!p.removeWorktree }); decided(p.id, 'durduruldu'); return { ok: true, ...(note ? { note } : {}) }; }
+      case 'kill': {   // strict unless it is the human on the phone (their own word, like the TUI's x)
+        const note = this.kill(p.id, { removeWorktree: !!p.removeWorktree, done: !!p.done, force: !!p.force, strict: !by.startsWith('telegram:') }); decided(p.id, p.done ? 'durduruldu (bitti sayıldı)' : 'durduruldu'); return { ok: true, ...(note ? { note } : {}) }; }
       case 'merge': {   // runs git and `npm test` as coban in p.cwd: privileged (user confirm / orchestrator only)
         const job = this.jobs.get(p.id);
         if (!job?.worktree) throw new Error(`${p.id}: worktree'li işçi değil`);

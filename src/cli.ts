@@ -46,7 +46,10 @@ Agent'ların içinden (veya başka bir terminalden):
   coban rule list | coban rule rm <no>
   coban key <id> <tuş...>             enter esc up down tab 1 2 y ...
   coban merge <id> [--no-test] [--rm]  işçinin worktree dalını bulunduğun dala birleştir (çakışma/test hatasında geri alır; --rm: worktree'yi sil)
-  coban kill <id> [--rm-worktree]     --rm-worktree: işçinin worktree'sini de sil (değişiklik varsa silmez; dal kalır)
+  coban kill <id> [--done|--force] [--rm-worktree]
+                                     bitmemiş işe kuyrukta (--after) bağlı iş varsa reddedilir; --done: iş bitti say, bağımlılar
+                                     başlar (önceden kapatılmış id'yi de kurtarır); --force: bitmedi, bağımlılar bekler
+                                     --rm-worktree: işçinin worktree'sini de sil (değişiklik varsa silmez; dal kalır)
   coban inbox                         özel mesajlar + ortak kutudaki yeniler
   coban board [--limit n]             ortak kutunun son notları
   coban usage                         hesap kullanımı (5s % + haftalık %, sunucu verisinden; taze değilse '?' ya da '~%NN?' + yaşı), en az harcayan başta
@@ -90,7 +93,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -285,7 +288,8 @@ async function main() {
       console.error('kullanım: coban rule add|list|rm'); process.exit(1);
     }
     case 'kill': {
-      const r = await call('kill', { id: pos[0], removeWorktree: !!flags['rm-worktree'] });
+      if (flags.done && flags.force) { console.error('--done ile --force birlikte verilemez'); process.exit(1); }
+      const r = await call('kill', { id: pos[0], removeWorktree: !!flags['rm-worktree'], ...(flags.done ? { done: true } : {}), ...(flags.force ? { force: true } : {}) });
       return print(r, () => `kapatıldı: ${pos[0]}${r.note ? ' · ' + r.note : ''}`);
     }
     case 'merge': {
