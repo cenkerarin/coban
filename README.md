@@ -251,6 +251,11 @@ commits since the old worker started, `git status --short`, `git diff --stat`, t
 report path, quoted as untrusted data (secrets masked, size-capped). Coban's git calls for it are read-only and
 time-limited and never use the worker repo's own config, hooks or filters (git runs on a private copy of HEAD and
 the index); whatever can't be read is left out and the handoff goes ahead.
+If the takeover worker hits a limit too, the task moves on to an account not yet tried in that chain (`-devir-2`,
+`-devir-3` …; a crashed takeover worker is not handed off again). When no eligible account is left, the job waits:
+at the earliest known reset of an account it may use it is resumed once there and the orchestrator is told; with no
+known reset time it is only reported. `coban kill <id>` cancels the wait. A user's account rule (`for`) applies at
+every step.
 
 ## Approvals and the input line
 
