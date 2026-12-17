@@ -105,10 +105,14 @@ test('credential never appears in logs or errors', async () => {
   // keychain: only a read (`security find-generic-password`), an expired login counts as unknown and is never refreshed
   const cmds: string[][] = [];
   const exec = (expiresAt: number) => async (file: string, args: string[]) => { cmds.push([file, ...args]); return JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, refreshToken: 'r-' + TOKEN, expiresAt } }); };
-  assert.equal(await readToken(p, now, exec(now + 3600_000)), TOKEN);
-  assert.equal(await readToken(p, now, exec(now - 1000)), null, 'expired → unknown');
+  assert.deepEqual(await readToken(p, now, exec(now + 3600_000)), { token: TOKEN });
+  assert.deepEqual(await readToken(p, now, exec(now - 1000)), { token: null, why: 'expired' }, 'expired → unknown, but told apart');
   assert.ok(cmds.every((c) => c[0] === 'security' && c[1] === 'find-generic-password'), 'read only');
-  assert.equal(await readToken(p, now, async () => { throw new Error(`security: ${TOKEN}`); }), null);
+  const thrown = await readToken(p, now, async () => { throw new Error(`security: ${TOKEN}`); });
+  assert.deepEqual(thrown, { token: null, why: 'missing' });
+  assert.ok(!JSON.stringify(thrown).includes('SECRETTOKEN'));
+  assert.deepEqual(await readToken(p, now, async () => JSON.stringify({ claudeAiOauth: {} })), { token: null, why: 'missing' });
+  assert.deepEqual(await readToken(p, now, async () => 'not json'), { token: null, why: 'missing' });
 });
 
 test('fetch failure backs off and keeps last known with age', async () => {
@@ -172,4 +176,59 @@ test('calibrated limit used when no fresh server data', async () => {
   assert.match(pctLabel(u, later), /^~25%\? 16dk$/);
   // an explicit config limit still wins
   assert.equal(profileUsage({ ...p, limit5h: 2_000_000 }, undefined, later).limitSrc, 'config');
+});
+
+test('missing/expired token: no backoff, rechecked within 60s, fetched as soon as it is renewed', async () => {
+  const t0 = Date.now();
+  const p = profile(t0, 1000, 60_000, 'tk');
+  let tok: any = { token: null, why: 'expired' };
+  let mode: 'ok' | '500' = 'ok';
+  const calls: number[] = [];
+  const f = async () => { calls.push(1); return mode === '500' ? new Response('x', { status: 500 }) : new Response(JSON.stringify(body(t0, 40)), { status: 200 }); };
+  const reads: number[] = [];
+  const poller = new UsagePoller({ profiles: () => [p], fetch: f, readToken: async (_q, n) => { reads.push(n); return tok; }, intervalMs: 180_000 });
+  let t = t0;
+  for (let i = 0; i < 6; i++) {
+    await poller.tick(t);
+    const s = poller.state(p)!;
+    assert.ok(s.nextAt - t <= 60_000, `token recheck within 60s, not backed off (try ${i}: ${s.nextAt - t}ms)`);
+    t = s.nextAt;
+  }
+  assert.equal(calls.length, 0, 'no HTTP call without a token');
+  assert.equal(reads.length, 6);
+  assert.equal(profileUsage(p, undefined, t).srvErr, 'token süresi dolmuş; hesapta Claude Code çalışınca yenilenir');
+  tok = { token: null, why: 'missing' };
+  await poller.tick(t);
+  assert.match(profileUsage(p, undefined, t).srvErr ?? '', /giriş yok/);
+  t = poller.state(p)!.nextAt;
+  // renewed by Claude Code: fetched on the next check
+  tok = { token: TOKEN };
+  await poller.tick(t);
+  assert.equal(calls.length, 1);
+  assert.equal(poller.state(p)!.okAt, t);
+  assert.equal(poller.state(p)!.fails, 0);
+  // HTTP errors still back off and grow
+  mode = '500';
+  t = poller.state(p)!.nextAt;
+  await poller.tick(t);
+  const g1 = poller.state(p)!.nextAt - t;
+  t = poller.state(p)!.nextAt;
+  await poller.tick(t);
+  const g2 = poller.state(p)!.nextAt - t;
+  assert.ok(g1 > 60_000 && g2 > g1, `HTTP backoff unchanged (${g1} → ${g2})`);
+  // a plain string / null from an injected reader still works
+  const p2 = profile(t0, 1000, 60_000, 'tk2');
+  const q = new UsagePoller({ profiles: () => [p2], fetch: f, readToken: async () => null });
+  await q.tick(t0);
+  assert.ok(q.state(p2)!.nextAt - t0 <= 60_000);
+});
+
+test('unknown weekly % on a Claude account is not counted as 0', () => {
+  const now = Date.now();
+  const base = { ...profileUsage(profile(now, 1000), undefined, now), src: 'sunucu' as const, pct5h: 0.1, srvAt: now };
+  const noWeek = { ...base, profileId: 'nw', pct7d: null };
+  const week30 = { ...base, profileId: 'w30', pct7d: 0.3 };
+  assert.deepEqual(sortUsage([noWeek, week30]).map((x) => x.profileId), ['w30', 'nw']);
+  const week70 = { ...base, profileId: 'w70', pct7d: 0.7 };
+  assert.deepEqual(sortUsage([week70, noWeek]).map((x) => x.profileId), ['nw', 'w70']);
 });

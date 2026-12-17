@@ -22,6 +22,11 @@ const INTERVAL_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const TIMEOUT_MS = 10_000;
 const EXPIRY_SLACK_MS = 60_000;   // a token this close to expiry counts as expired
+// No token (or an expired one) is a local Keychain read, not a server error: no backoff, just look again soon. With the
+// hub's 20 s tick this means a renewed token is seen within a minute.
+const NO_TOKEN_RECHECK_MS = 40_000;
+const WHY_MISSING = 'giriş yok / Keychain okunamadı';
+const WHY_EXPIRED = 'token süresi dolmuş; hesapta Claude Code çalışınca yenilenir';
 
 export type Exec = (file: string, args: string[]) => Promise<string>;
 export type FetchFn = (url: string, init: any) => Promise<Response>;
@@ -33,17 +38,19 @@ export function credentialService(configDir: string | undefined): string {
   return 'Claude Code-credentials-' + crypto.createHash('sha256').update(configDir).digest('hex').slice(0, 8);
 }
 
-// The profile's OAuth access token, or null (no login, unreadable, expired). Never throws, never says why in a way
-// that could carry the secret.
-export async function readToken(p: Profile, now = Date.now(), exec: Exec = defaultExec): Promise<string | null> {
+// The profile's OAuth access token, or why there is none: 'missing' (no entry, unreadable, no token in it) or
+// 'expired' (a login is there but its access token ran out; Claude Code renews it when it next runs). Never throws,
+// never says why in a way that could carry the secret.
+export type TokenRead = { token: string } | { token: null; why: 'missing' | 'expired' };
+export async function readToken(p: Profile, now = Date.now(), exec: Exec = defaultExec): Promise<TokenRead> {
   try {
     const out = await exec('security', ['find-generic-password', '-a', os.userInfo().username, '-w', '-s', credentialService(p.env?.CLAUDE_CONFIG_DIR)]);
     const o = JSON.parse(out)?.claudeAiOauth;
     const tok = o?.accessToken;
-    if (typeof tok !== 'string' || !tok) return null;
-    if (typeof o.expiresAt === 'number' && o.expiresAt - EXPIRY_SLACK_MS <= now) return null;
-    return tok;
-  } catch { return null; }
+    if (typeof tok !== 'string' || !tok) return { token: null, why: 'missing' };
+    if (typeof o.expiresAt === 'number' && o.expiresAt - EXPIRY_SLACK_MS <= now) return { token: null, why: 'expired' };
+    return { token: tok };
+  } catch { return { token: null, why: 'missing' }; }
 }
 
 class FetchError extends Error {
@@ -76,10 +83,11 @@ export async function fetchUsage(token: string, fetchFn: FetchFn, now = Date.now
 }
 
 export type PollState = { nextAt: number; fails: number; okAt: number | null; err?: string };
-type Opts = { profiles: () => Profile[]; fetch?: FetchFn; readToken?: (p: Profile, now: number) => Promise<string | null>; intervalMs?: number; maxBackoffMs?: number };
+type Opts = { profiles: () => Profile[]; fetch?: FetchFn; readToken?: (p: Profile, now: number) => Promise<TokenRead | string | null>; intervalMs?: number; maxBackoffMs?: number };
 
 // Polls every Claude profile every few minutes; on an error it backs off (doubling, up to 30 min, at least what a
-// 429's retry-after asks) and the last good numbers stay in use, with their age.
+// 429's retry-after asks) and the last good numbers stay in use, with their age. A missing or expired token is not
+// such an error: it is looked at again within a minute, so a renewed login shows fresh numbers right away.
 export class UsagePoller {
   private st = new Map<string, PollState>();
   private busy = new Set<string>();
@@ -110,8 +118,9 @@ export class UsagePoller {
     this.busy.add(k);
     const s: PollState = this.st.get(k) ?? { nextAt: 0, fails: 0, okAt: null };
     try {
-      let token: string | null = await (this.o.readToken ?? ((q, n) => readToken(q, n)))(p, now);
-      if (!token) { this.fail(p, k, s, now, 'giriş yok / süresi dolmuş'); return; }
+      const r = await (this.o.readToken ?? ((q, n) => readToken(q, n)))(p, now);
+      let token: string | null = typeof r === 'string' ? r : r?.token ?? null;
+      if (!token) { this.noToken(p, k, s, now, r && typeof r === 'object' && 'why' in r && r.why === 'expired' ? WHY_EXPIRED : WHY_MISSING); return; }
       try {
         const v = await fetchUsage(token, this.o.fetch ?? (globalThis.fetch as FetchFn), now);
         token = null;
@@ -124,6 +133,12 @@ export class UsagePoller {
     } catch {
       this.fail(p, k, s, now, 'hata');
     } finally { this.busy.delete(k); }
+  }
+
+  // Keeps the HTTP failure count (its backoff resumes if the server still fails) but does not grow it.
+  private noToken(p: Profile, k: string, s: PollState, now: number, why: string) {
+    this.st.set(k, { nextAt: now + Math.min(NO_TOKEN_RECHECK_MS, this.interval), fails: s.fails, okAt: s.okAt, err: why });
+    setFetched(p, null, why);
   }
 
   private fail(p: Profile, k: string, s: PollState, now: number, why: string, retryAfterMs = 0) {

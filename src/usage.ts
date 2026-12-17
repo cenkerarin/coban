@@ -328,8 +328,9 @@ export function applyLimits(u: AccountUsage, srv: ServerUsage | null, hit: Limit
 // The weekly percentage, when known, is weighed in: an account at 30% of 5h but 95% of its week is not "least spent".
 export function sortUsage(list: AccountUsage[]): AccountUsage[] {
   const rank = (u: AccountUsage) => (u.limited ? 2 : 0) + (u.limit5h ? 0 : 1);
-  // an unknown 5h % counts as half full: neither "unused" (it may be at 90%) nor full
-  const load = (u: AccountUsage) => Math.max(shownPct5h(u) ?? 0.5, u.pct7d ?? 0);
+  // an unknown 5h % counts as half full: neither "unused" (it may be at 90%) nor full; so does a Claude account's
+  // unknown weekly % (other tools have no weekly number at all)
+  const load = (u: AccountUsage) => Math.max(shownPct5h(u) ?? 0.5, u.pct7d ?? (u.limit5h ? 0.5 : 0));
   return [...list].sort((a, b) => rank(a) - rank(b) || load(a) - load(b) || a.pct5h - b.pct5h || a.used7d - b.used7d);
 }
 
