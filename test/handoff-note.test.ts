@@ -198,3 +198,59 @@ test('no git repo: handoff still happens, the note has no git lines', async () =
   assert.ok(!/» dal:/.test(task) && !/git status/.test(task.slice(task.indexOf('--- DEVİR NOTU'))));
   await sleep(10);
 });
+
+// ── the note's own safety: long untrusted lines, a reused id ──
+// A worker as the hub knows it, without a takeover: handoffNote is what is being tested.
+const note = (id: string) => (hub as any).handoffNote(hub.get(id)) as Promise<string>;
+
+test('note: a long hostile message is cut before any regex (no event-loop stall); a secret split at the cut never leaks', async () => {
+  const dir = tmp('coban-long-');
+  hub.spawn({ profile: 'n2', role: 'worker', name: 'big', task: 'HEDEF: x', cwd: dir });
+  hub.post('big', 'orkestra', 'eyJ'.repeat(40_000));
+  // ~4 KiB of masked keys (each shrinks to the mask), then a key that straddles a 4096-char cut
+  const keys = Array.from({ length: 10 }, (_, i) => `sk-${String(i).repeat(400)}`).join(' ');
+  hub.post('big', 'orkestra', `${keys} ${'z'.repeat(4096 - keys.length - 8)} sk-SPLITSECRET0123456789`);
+  const t0 = performance.now();
+  const n = await note('big');
+  const ms = performance.now() - t0;
+  assert.ok(ms < 500, `note took ${ms.toFixed(0)} ms`);
+  assert.ok(!/SPLIT/.test(n), `split secret leaked:\n${n}`);
+  assert.ok(!/eyJeyJ/.test(n), 'repeated eyJ run masked');
+  hub.kill('big');
+});
+
+test('note: a reused id carries only this instance\'s messages and report; messages to another user stay out', async () => {
+  const dir = tmp('coban-reuse-');
+  hub.spawn({ profile: 'n2', role: 'worker', name: 'eski', task: 'HEDEF: x', cwd: dir });
+  hub.get('eski').owner = 'ali';
+  hub.post('eski', 'orkestra', 'ESKI-ISCI-MESAJI');
+  const rep = path.join(dir, '.coban', 'reports', 'eski.md');
+  fs.writeFileSync(rep, '# eski rapor\n');
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(rep, past, past);
+  hub.kill('eski');
+  // same name again, same cwd, another owner; in the same millisecond as the old worker's last message too
+  const realNow = Date.now;
+  const frozen = realNow();
+  Date.now = () => frozen;
+  try {
+    hub.post('orkestra', 'all', 'zaman sabit');
+    hub.spawn({ profile: 'n2', role: 'worker', name: 'eski', task: 'HEDEF: y', cwd: dir });
+  } finally { Date.now = realNow; }
+  const a = hub.get('eski');
+  a.owner = 'veli';
+  (hub as any).log.push({ id: 0, from: 'eski', to: 'orkestra', text: 'AYNI-MS-ESKI', ts: a.startedAt, delivered: true });
+  hub.post('eski', 'orkestra', 'YENI-ISCI-MESAJI');
+  hub.post('eski', 'user:ali', 'BASKA-KULLANICIYA');
+  hub.post('eski', 'user:veli', 'SAHIBINE');
+  let n = await note('eski');
+  assert.match(n, /YENI-ISCI-MESAJI/);
+  assert.match(n, /SAHIBINE/);
+  assert.ok(!/ESKI-ISCI-MESAJI|AYNI-MS-ESKI/.test(n), `old instance's messages leaked:\n${n}`);
+  assert.ok(!/BASKA-KULLANICIYA/.test(n), `message to another user leaked:\n${n}`);
+  assert.ok(!/rapor:/.test(n), `stale report from the old instance listed:\n${n}`);
+  fs.writeFileSync(rep, '# yeni rapor\n');
+  n = await note('eski');
+  assert.match(n, /» rapor: \.coban\/reports\/eski\.md /, 'report written by this instance is listed');
+  hub.kill('eski');
+});
