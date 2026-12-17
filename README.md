@@ -245,7 +245,8 @@ priority · waiting for capacity", which keeps a spinner going), on a limit erro
 account is full on the server and its log has been silent for 90 s while it looks busy.
 When a worker hits a usage limit, coban **hands its task off** to the least-spent account of the same kind: the new
 worker gets the original task plus the old worker's last screen, undelivered mail follows it, and the board and the
-orchestrator are told.
+orchestrator are told. A worker that crashes is handed off once the same way; another eligible account is tried
+first, its own account only when nothing else fits.
 
 ## Approvals and the input line
 
@@ -283,7 +284,10 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
 - **`--after id1,id2`** queues the spawn. It starts once every listed agent is done: idle or exited after having
   worked, with its verify gate passed (or given up). A worker **killed before it was done is not done**: its
   dependents keep waiting (the orchestrator is told) until an agent spawned again under the same `--name` finishes;
-  one killed after finishing still counts. A limit handoff moves the dependency to the `-devir` worker.
+  one killed after finishing still counts. A worker that **crashes** (exits non-zero, not 0/130/143) before it was
+  done is not done either; one that had finished and exits later still counts. A limit or crash handoff moves the
+  dependency to the `-devir` worker; when no handoff can be made the dependents keep waiting and the orchestrator is
+  told their names and the `coban kill <id> --done|--force` way out.
   `coban kill <id>` from the CLI or the orchestrator **refuses** an unfinished agent (or queued spawn) that has
   dependents, closing nothing, and names them: `--done` counts it as done so they start (a verify gate not passed is
   noted as `verify geçmeden bitti sayıldı`), `--force` kills it unfinished so they keep waiting. `--done` also works on

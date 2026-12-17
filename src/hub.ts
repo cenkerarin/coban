@@ -287,6 +287,8 @@ export class Hub extends EventEmitter {
   worked = new Set<string>();                      // agents that have been 'working' at least once
   killed = new Set<string>();                      // ids killed before they were done: `--after` on them keeps waiting
                                                    // until an agent of the same name is spawned again and finishes
+  doneSeen = new Set<string>();                    // workers seen done while alive (idle after working, verify passed):
+                                                   // a later non-zero exit doesn't undo that (depDone)
   private msgSeq = 0;
   private server?: net.Server;
   // Caller identity comes from a secret, never from a name the caller states: every agent gets its own random token
@@ -308,6 +310,7 @@ export class Hub extends EventEmitter {
       if (++n % 25 === 0) this.checkLimits();   // ~10 s: reads session logs, keep it off the 400 ms path
       for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog();
     }, 400).unref();
+    this.on('change', () => this.markFinished());
     this.on('change', () => this.drainQueue());
     this.on('change', () => this.saveSession());
   }
@@ -444,6 +447,7 @@ export class Hub extends EventEmitter {
     checkVerify(o.verify, this.cfg.verifyAllow);
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id));
     this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
+    this.doneSeen.delete(id);
     const token = newToken();
     let cwd = o.cwd || process.cwd();
     const wt = o.worktree ? addWorktree(cwd, id, typeof o.worktree === 'string' ? o.worktree : undefined) : undefined;
@@ -508,7 +512,7 @@ export class Hub extends EventEmitter {
         if (DEVIR_ID.test(a.id) || a.task.startsWith(DEVIR_HEAD)) {
           a.handedOff = true; // a takeover worker is never taken over again
           const orch = this.orchestratorId;
-          queueMicrotask(() => { try { this.post('coban', orch || 'user', `${a.id} (${a.profile.id}) beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'}); devir işçisi olduğu için tekrar devredilmedi.`); } catch {} });
+          queueMicrotask(() => { try { this.post('coban', orch || 'user', `${a.id} (${a.profile.id}) beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'}); devir işçisi olduğu için tekrar devredilmedi.${this.waitingNote(a.id)}`); } catch {} });
         } else queueMicrotask(() => { this.handoff(a.id, 'crash').catch(() => {}); });
       }
       if (s === 'limited' && a.role === 'worker' && !a.handedOff) queueMicrotask(() => { this.handoff(a.id).catch(() => {}); });
@@ -662,6 +666,7 @@ export class Hub extends EventEmitter {
     const job = this.jobs.get(id);
     this.jobs.delete(id);
     this.worked.delete(id);
+    this.doneSeen.delete(id);
     if (opts.removeWorktree && job?.worktree) {
       try { removeWorktree(job.worktree); notes.push(`worktree silindi: ${job.worktree} (dal ${job.branch} duruyor)`); }
       catch (e: any) { notes.push(`worktree silinemedi (${job.worktree}): ${e.message}`); }
@@ -703,13 +708,28 @@ export class Hub extends EventEmitter {
     return id;
   }
 
+  // A worker that exited non-zero (a crash, not 0/130/143) is done only if it had finished before (`doneSeen`): until
+  // then its dependents wait for the takeover worker (handoff moves `--after` to it) or for `coban kill --done|--force`.
   depDone(id: string): boolean {
     if (this.queue.some((j) => j.id === id)) return false;
     const a = this.agents.get(id);
     if (!a) return !this.killed.has(id);
     if (!(a.status === 'exited' || (a.status === 'idle' && this.worked.has(id)))) return false;
+    if (a.status === 'exited' && a.role === 'worker' && !CLEAN_EXIT.includes(a.exitCode as number) && !this.doneSeen.has(id)) return false;
     const st = this.jobs.get(id)?.verify ? this.jobs.get(id)!.verifyState : 'pass';
     return st === 'pass' || st === 'gaveup';
+  }
+
+  private markFinished() {
+    for (const [id, a] of this.agents) if (a.role === 'worker' && a.status === 'idle' && !this.doneSeen.has(id) && this.depDone(id)) this.doneSeen.add(id);
+  }
+
+  // For a notice about an unfinished worker: who waits on it and how the orchestrator unblocks them ('' when nobody).
+  private waitingNote(id: string): string {
+    const deps = this.queue.filter((j) => j.after.includes(id)).map((j) => j.id);
+    if (!deps.length) return '';
+    return ` Ona bağlı ${deps.join(', ')} kuyrukta bekliyor: iş aslında bittiyse \`coban kill ${id} --done\` (bitti sayılır, bekleyenler başlar), ` +
+      `bitmediyse \`coban kill ${id} --force\` (bekleyenler bekler; aynı adla yeniden başlatılan iş bitince başlarlar).`;
   }
 
   private drainQueue() {
@@ -980,9 +1000,10 @@ export class Hub extends EventEmitter {
     const crash = reason === 'crash';
     const orch = this.orchestratorId;
     const tell = (text: string) => { if (orch) this.post('coban', orch, text); else this.post('coban', 'user', text); };
+    const fail = (text: string) => tell(text + this.waitingNote(a.id));   // no takeover: say who waits and how to unblock
     // Chain limit: a worker that is itself a handoff is never handed off again (no ping-pong across accounts).
     if (DEVIR_ID.test(a.id) || a.task.startsWith(DEVIR_HEAD)) {
-      tell(`${a.id} (${a.profile.id}) zaten bir devir işçisi ve o da ${crash ? 'çöktü' : 'limitte'}; tekrar devredilmedi. Görevi beklet veya elle yeniden dağıt.`);
+      fail(`${a.id} (${a.profile.id}) zaten bir devir işçisi ve o da ${crash ? 'çöktü' : 'limitte'}; tekrar devredilmedi. Görevi beklet veya elle yeniden dağıt.`);
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
       return null;
     }
@@ -996,16 +1017,18 @@ export class Hub extends EventEmitter {
       return p && (crash || u.profileId !== a.profile.id) && !u.limited && kind(p) === want;
     });
     // Usage order is kept (least spent first); for claude, the h* account profiles go first; the orchestrator's account last.
+    // A crash may stay on the same account, but only when no other one fits: it goes after every other candidate.
     const orchProfile = orch ? this.agents.get(orch)?.profile.id : undefined;
-    const rank = (u: AccountUsage) => (u.profileId === orchProfile ? 2 : 0) + (want === 'claude' && !/^h/.test(u.profileId) ? 1 : 0);
+    const rank = (u: AccountUsage) => (u.profileId === a.profile.id ? 4 : 0) + (u.profileId === orchProfile ? 2 : 0) + (want === 'claude' && !/^h/.test(u.profileId) ? 1 : 0);
     cands.sort((x, y) => rank(x) - rank(y));
     let target: AccountUsage | undefined = cands[0];
     // An owner's job moves only within that owner's accounts (never to, say, a shared account or codex): no fit → no handoff.
     if (a.owner) {
-      const r = profilSec({ owner: a.owner, kind: 'devir', users: telegramUsers(this.cfg), usage: cands, haric: crash ? [] : [a.profile.id] });
+      let r = profilSec({ owner: a.owner, kind: 'devir', users: telegramUsers(this.cfg), usage: cands, haric: [a.profile.id] });
+      if ('red' in r && crash) r = profilSec({ owner: a.owner, kind: 'devir', users: telegramUsers(this.cfg), usage: cands });
       if ('red' in r) {
         const why = `${a.id} (${a.profile.id}) ${crash ? `beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'})` : 'kullanım limitine takıldı'}; ${r.red}, devir yapılmadı.`;
-        tell(why + ' Görevi beklet veya hesap boşalınca yeniden dağıt.');
+        fail(why + ' Görevi beklet veya hesap boşalınca yeniden dağıt.');
         try { this.post('coban', `user:${a.owner}`, why); } catch {}
         this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
         return null;
@@ -1013,7 +1036,7 @@ export class Hub extends EventEmitter {
       target = cands.find((u) => u.profileId === r.profileId);
     }
     if (!target) {
-      tell(`${a.id} (${a.profile.id}) ${crash ? `beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'})` : 'kullanım limitine takıldı'}; devredilecek uygun hesap yok. Görevi beklet veya elle yeniden dağıt.`);
+      fail(`${a.id} (${a.profile.id}) ${crash ? `beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'})` : 'kullanım limitine takıldı'}; devredilecek uygun hesap yok. Görevi beklet veya elle yeniden dağıt.`);
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
       return null;
     }
@@ -1033,7 +1056,7 @@ export class Hub extends EventEmitter {
     try {
       b = this.spawn({ profile: target.profileId, role: 'worker', task, name: `${a.id}-devir`, cwd: a.cwd, ...(a.owner ? { for: a.owner } : {}) });
     } catch (e: any) {
-      tell(`${a.id} ${crash ? 'çöktü' : 'limitte'}; ${target.profileId} hesabına devir başarısız: ${e?.message ?? e}`);
+      fail(`${a.id} ${crash ? 'çöktü' : 'limitte'}; ${target.profileId} hesabına devir başarısız: ${e?.message ?? e}`);
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: target.profileId });
       return null;
     }
@@ -1041,7 +1064,7 @@ export class Hub extends EventEmitter {
     await new Promise((r) => setTimeout(r, this.handoffVerifyMs));
     if (!this.agents.has(b.id) || b.status === 'exited') {
       try { if (this.agents.has(b.id)) this.kill(b.id); } catch {}
-      tell(`${a.id} ${crash ? 'çöktü' : 'limitte'}; ${target.profileId} hesabındaki yeni işçi (${b.id}) açılamadı (çıkış kodu ${b.exitCode ?? '?'}). Eski işçi yerinde bırakıldı.`);
+      fail(`${a.id} ${crash ? 'çöktü' : 'limitte'}; ${target.profileId} hesabındaki yeni işçi (${b.id}) açılamadı (çıkış kodu ${b.exitCode ?? '?'}). Eski işçi yerinde bırakıldı.`);
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: target.profileId });
       return null;
     }
