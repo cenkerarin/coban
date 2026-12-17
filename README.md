@@ -85,7 +85,7 @@ coban export [--out file.md]                   history as a Markdown report (tim
 coban usage                                    per-account usage, least spent first
 coban doctor [--json]                          check Node, config, profile CLIs, Claude logins, socket, git (exit 1 on failure)
 coban merge <id> [--no-test] [--rm]            merge a worker's worktree branch into the current branch (undone on conflict / failing test)
-coban kill <id> · coban log                    every command takes --json
+coban kill <id> [--done|--force] · coban log   every command takes --json
 ```
 
 ## Install
@@ -283,6 +283,10 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
   worked, with its verify gate passed (or given up). A worker **killed before it was done is not done**: its
   dependents keep waiting (the orchestrator is told) until an agent spawned again under the same `--name` finishes;
   one killed after finishing still counts. A limit handoff moves the dependency to the `-devir` worker.
+  `coban kill <id>` from the CLI or the orchestrator **refuses** an unfinished agent (or queued spawn) that has
+  dependents, closing nothing, and names them: `--done` counts it as done so they start (a verify gate not passed is
+  noted as `verify geçmeden bitti sayıldı`), `--force` kills it unfinished so they keep waiting. `--done` also works on
+  an id killed earlier, which unblocks a stuck queue. Closing it in the TUI or from Telegram is not refused (as `--force`).
   `coban agents` lists queued spawns as `kuyrukta (bekliyor: …)`; `coban kill <id>` cancels one (its own dependents
   then wait too). Dependencies may themselves be queued (chains).
 - **`--worktree[=branch]`** creates a git worktree next to the repo (`<repo>-<id>`, branch `coban/<id>` unless
