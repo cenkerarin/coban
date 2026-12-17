@@ -294,7 +294,8 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
   worked, with its verify gate passed (or given up). A worker **killed before it was done is not done**: its
   dependents keep waiting (the orchestrator is told) until an agent spawned again under the same `--name` finishes;
   one killed after finishing still counts. A worker that **crashes** (exits non-zero, not 0/130/143) before it was
-  done is not done either; one that had finished and exits later still counts. A limit or crash handoff moves the
+  done is not done either; one that had finished and exits later still counts. A worker cut off by a usage limit is
+  not done (no dependents, no verify) until it really works again, even if it later looks idle. A limit or crash handoff moves the
   dependency to the `-devir` worker; when no handoff can be made the dependents keep waiting and the orchestrator is
   told their names and the `coban kill <id> --done|--force` way out.
   `coban kill <id>` from the CLI or the orchestrator **refuses** an unfinished agent (or queued spawn) that has

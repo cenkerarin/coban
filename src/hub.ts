@@ -295,6 +295,8 @@ export class Hub extends EventEmitter {
   killed = new Set<string>();                      // ids killed before they were done: `--after` on them keeps waiting
                                                    // until an agent of the same name is spawned again and finishes
   startHead = new Map<string, string | null>();   // worker → commit its repo was at when it started (handoff note)
+  limitCut = new Map<string, number>();            // worker → when a usage limit cut it off; until it really works again
+                                                   // after that (BUSY on screen, Agent.lastBusy) it is not done
   doneSeen = new Set<string>();                    // workers seen done while alive (idle after working, verify passed):
                                                    // a later non-zero exit doesn't undo that (depDone)
   private msgSeq = 0;
@@ -456,6 +458,7 @@ export class Hub extends EventEmitter {
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id));
     this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
     this.doneSeen.delete(id);
+    this.limitCut.delete(id);
     const token = newToken();
     let cwd = o.cwd || process.cwd();
     const wt = o.worktree ? addWorktree(cwd, id, typeof o.worktree === 'string' ? o.worktree : undefined) : undefined;
@@ -495,6 +498,7 @@ export class Hub extends EventEmitter {
     a.on('render', () => this.emit('render', a));
     a.on('status', (s: Status) => {
       if (s === 'limited') this.limitedAt.set(a.profile.id, Date.now());
+      if (s === 'limited' && a.role === 'worker') this.limitCut.set(a.id, Date.now());
       const pend = this.notifyTimers.get(a.id);
       if (pend) { clearTimeout(pend); this.notifyTimers.delete(a.id); } // any status change cancels a pending blocked notice
       if (s === 'limited' && a.role !== 'manual') this.maybeNotify(a, s);
@@ -521,9 +525,9 @@ export class Hub extends EventEmitter {
           a.handedOff = true; // a takeover worker is never taken over again
           const orch = this.orchestratorId;
           queueMicrotask(() => { try { this.post('coban', orch || 'user', `${a.id} (${a.profile.id}) beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'}); devir işçisi olduğu için tekrar devredilmedi.${this.waitingNote(a.id)}`); } catch {} });
-        } else queueMicrotask(() => { this.handoff(a.id, 'crash').catch(() => {}); });
+        } else queueMicrotask(() => { this.handoff(a.id, 'crash').catch((e) => this.handoffError(a, e)); });
       }
-      if (s === 'limited' && a.role === 'worker' && !a.handedOff) queueMicrotask(() => { this.handoff(a.id).catch(() => {}); });
+      if (s === 'limited' && a.role === 'worker' && !a.handedOff) queueMicrotask(() => { this.handoff(a.id).catch((e) => this.handoffError(a, e)); });
       if (s === 'error' && a.error !== a.errorNotified) {
         a.errorNotified = a.error;
         const orch = this.orchestratorId;
@@ -675,6 +679,7 @@ export class Hub extends EventEmitter {
     this.jobs.delete(id);
     this.worked.delete(id);
     this.doneSeen.delete(id);
+    this.limitCut.delete(id);
     this.startHead.delete(id);
     this.chains.delete(id);
     const rt = this.resumeTimers.get(id);
@@ -726,10 +731,17 @@ export class Hub extends EventEmitter {
     if (this.queue.some((j) => j.id === id)) return false;
     const a = this.agents.get(id);
     if (!a) return !this.killed.has(id);
+    if (a.role === 'worker' && this.cutByLimit(a)) return false;   // stopped by a limit, idle only because the hint dropped
     if (!(a.status === 'exited' || (a.status === 'idle' && this.worked.has(id)))) return false;
     if (a.status === 'exited' && a.role === 'worker' && !CLEAN_EXIT.includes(a.exitCode as number) && !this.doneSeen.has(id)) return false;
     const st = this.jobs.get(id)?.verify ? this.jobs.get(id)!.verifyState : 'pass';
     return st === 'pass' || st === 'gaveup';
+  }
+
+  // Cut off by a usage limit and not back at real work since (output alone doesn't count, a BUSY marker does).
+  private cutByLimit(a: Agent): boolean {
+    const t = this.limitCut.get(a.id);
+    return t !== undefined && !(a.lastBusy > t);
   }
 
   private markFinished() {
@@ -828,6 +840,7 @@ export class Hub extends EventEmitter {
   private verify(a: Agent) {
     const job = this.jobs.get(a.id);
     if (!job?.verify || job.verifyState === 'running' || a.role !== 'worker') return;
+    if (this.cutByLimit(a)) return;   // half-done work: nothing to verify yet
     if (a.status === 'idle' && (!this.worked.has(a.id) || a.inbox.some((m) => !m.delivered))) return;
     if (job.verifyState === 'gaveup' || (job.verifyState === 'pass' && a.status === 'exited')) return;
     const fp = workFingerprint(a.cwd), wasPass = job.verifyState === 'pass';
@@ -1030,7 +1043,7 @@ export class Hub extends EventEmitter {
     const base = a.id.replace(DEVIR_ID, '');
     for (const id of new Set([a.id, base])) {
       const rel = `.coban/reports/${id}.md`;   // relative: the takeover worker runs in the same cwd
-      if (fs.lstatSync(path.join(a.cwd, rel), { throwIfNoEntry: false })?.isFile()) L.push(`rapor: ${rel} (çalışma dizininde)`);
+      try { if (fs.lstatSync(path.join(a.cwd, rel), { throwIfNoEntry: false })?.isFile()) L.push(`rapor: ${rel} (çalışma dizininde)`); } catch {}   // EACCES etc.: no line
     }
     const msgs = this.log.filter((m) => m.from === a.id).slice(-5);
     if (msgs.length) {
@@ -1091,12 +1104,18 @@ export class Hub extends EventEmitter {
     const first = [...resets].sort((x, y) => x[1] - y[1])[0];
     if (!first) { fail(why + ' Hesapların sıfırlanma zamanı bilinmiyor: görevi beklet veya elle yeniden dağıt.'); return none(); }
     chain.resumed = true;
-    const t = setTimeout(() => { this.resumeTimers.delete(a.id); this.resume(a, chain, resets).catch(() => {}); },
+    const t = setTimeout(() => { this.resumeTimers.delete(a.id); this.resume(a, chain, resets).catch((e) => this.handoffError(a, e)); },
       Math.min(2 ** 31 - 1, first[1] - now + this.resumeSlackMs));
     t.unref?.();
     this.resumeTimers.set(a.id, t);
     fail(why + ` İş bekliyor: ${when(first[1])} (en erken sıfırlanma, ${first[0]}) bir kez sürdürülecek. İptal: \`coban kill ${a.id}\`.`);
     return none();
+  }
+
+  // An unexpected error inside handoff/resume: never swallowed silently (the agent is already marked handed off).
+  private handoffError(a: Agent, e: any) {
+    try { this.tellOrch(`${a.id} (${a.profile.id}) devri beklenmedik bir hatayla durdu: ${oneLine(e?.message ?? String(e), 200)}. Görevi beklet veya elle yeniden dağıt.${this.waitingNote(a.id)}`); } catch {}
+    this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
   }
 
   private tellOrch(text: string) { this.post('coban', this.orchestratorId || 'user', text); }
@@ -1135,7 +1154,8 @@ export class Hub extends EventEmitter {
   // then the task moves to an eligible account (tried ones included: they have reset). Cancelled by `coban kill`.
   private async resume(a: Agent, chain: { tried: string[]; resumed: boolean }, resets: Map<string, number>): Promise<string | null> {
     if (this.agents.get(a.id) !== a || a.status === 'exited') return null;
-    if (a.status !== 'limited') { this.tellOrch(`${a.id} artık limitte değil (${a.status}); sıfırlanma sonrası sürdürme gerekmedi.`); return null; }
+    // Back at real work by itself: no takeover, it finishes normally. Merely idle (the limit hint dropped) still resumes.
+    if (!this.cutByLimit(a)) { this.tellOrch(`${a.id} kendiliğinden yeniden çalışmaya başlamış; sıfırlanma sonrası sürdürme gerekmedi.`); return null; }
     const now = Date.now();
     for (const [pid, at] of resets) { const t = this.limitedAt.get(pid); if (t !== undefined && at <= now && t <= at) this.limitedAt.delete(pid); }
     const pick = this.pickTarget(a, []);
@@ -1160,7 +1180,8 @@ export class Hub extends EventEmitter {
     // The old screen is untrusted data: mask limit phrases (so it can't re-trigger a limit in the new worker) and
     // quote every line so nothing in it reads as a line of its own.
     screen = maskLimitText(screen).split('\n').map((l) => `» ${l}`).join('\n');
-    const devirNote = await this.handoffNote(a);
+    let devirNote = '';
+    try { devirNote = await this.handoffNote(a); } catch {}   // the note never stops a handoff
     if (this.agents.get(a.id) !== a) return null;   // closed while the note was being read
     const what = crash ? `işçisi beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'})` : reason === 'resume' ? 'hesabının kullanım limiti dolmuştu, hesaplar sıfırlanınca' : 'hesabının kullanım limiti doldu';
     const task = `${DEVIR_HEAD} Bu görevde çalışan ${a.id} (${a.profile.id}) ${what}; görev sana devredildi. ` +
