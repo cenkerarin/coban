@@ -246,7 +246,11 @@ account is full on the server and its log has been silent for 90 s while it look
 When a worker hits a usage limit, coban **hands its task off** to the least-spent account of the same kind: the new
 worker gets the original task plus the old worker's last screen, undelivered mail follows it, and the board and the
 orchestrator are told. A worker that crashes is handed off once the same way; another eligible account is tried
-first, its own account only when nothing else fits.
+first, its own account only when nothing else fits. The new task also carries a **handoff note**: the branch, the
+commits since the old worker started, `git status --short`, `git diff --stat`, the old worker's last messages and its
+report path, quoted as untrusted data (secrets masked, size-capped). Coban's git calls for it are read-only and
+time-limited and never use the worker repo's own config, hooks or filters (git runs on a private copy of HEAD and
+the index); whatever can't be read is left out and the handoff goes ahead.
 
 ## Approvals and the input line
 
