@@ -157,6 +157,10 @@ test('owner/rol istekten alınmaz', async () => {
   const an = await h.handle('anon', 'gate_request', { title: 'y', class: 'danger', run: ['b'], owner: 'bob' }) as any;
   assert.equal(h.gates.get(an.seq)!.owner, undefined);
   assert.equal(h.gates.get(an.seq)!.rol, 'admin');
+  // anon has defaultRole but never an automatic yes
+  const ap = await h.handle('anon', 'gate_request', { title: 'z', class: 'prod', run: ['c'] }) as any;
+  assert.equal(ap.decision, undefined);
+  assert.deepEqual(h.gates.get(ap.seq)!.approvers, ['admin']);
 });
 
 test('run redaksiyonla değişirse ret', async () => {
@@ -276,6 +280,15 @@ test("Telegram metni run'ı birebir gösterir; member'a düğme gitmez", async (
   const last = api.sent.filter((s) => s.chatId === C).at(-1)!;
   assert.match(last.text, /gate #6/);
   assert.equal(last.buttons, undefined);
+});
+
+test('a title cannot mask the command (redaction runs over the whole text)', async () => {
+  const { hub, api, b } = tg();
+  const run = ['deploy', 'web'];
+  hub.gateList = [{ seq: 12, from: 'w', title: '-----BEGIN X-----', detail: 'ayrıntı', cls: 'prod', run, owner: 'bob', approvers: ['admin'] }];
+  hub.emit('change'); await b.flush();
+  const m = api.sent.find((s) => s.chatId === A)!;
+  assert.ok(m.text.includes(`Çalışacak komut:\n${runLine(run)}`), m.text);
 });
 
 test('normal gate (no approvers) to everyone with buttons, as before', async () => {

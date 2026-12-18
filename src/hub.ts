@@ -99,7 +99,7 @@ function checkRun(run: unknown): string[] {
   if (!Array.isArray(run) || !run.length || !run.every((a) => typeof a === 'string')) throw new Error('gate: run boş olmayan bir string dizisi olmalı');
   if (Buffer.byteLength(JSON.stringify(run)) > MAX_RUN || runLine(run).length > 3500) throw new Error('gate: run 4 KB sınırını aşıyor');
   if (run.some((a) => /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(a))) throw new Error('gate: run kontrol ya da görünmez karakter içeriyor');
-  if (run.some((a) => redact(a) !== a)) throw new Error('gate: komutta sır olabilir (redaksiyon metni değiştiriyor); gate açılmadı');
+  if (run.some((a) => redact(a) !== a) || redact(runLine(run)) !== runLine(run)) throw new Error('gate: komutta sır olabilir (redaksiyon metni değiştiriyor); gate açılmadı');
   return [...run];
 }
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
@@ -1586,7 +1586,9 @@ export class Hub extends EventEmitter {
     const run = o.run === undefined || o.run === null ? undefined : checkRun(o.run);
     const owner = this.agents.get(from)?.owner;
     const rol = roleOf(this.cfg, owner);
-    const rule = gateRule(this.cfg, rol, cls);
+    let rule = gateRule(this.cfg, rol, cls);
+    // An unauthenticated socket caller (anon: no agent token) is no job of anyone's: it never gets an automatic yes.
+    if (rule.auto && from === 'anon') { const d = roleOf(this.cfg, undefined); rule = { approvers: d ? [d] : [] }; }
     const seq = this.gates.open(from, t, flat(detail, 20_000), { cls, run, owner, rol, approvers: rule.auto ? undefined : rule.approvers });
     const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
     this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} açıldı${cls !== 'normal' ? ` [${cls}]` : ''}: ${t}`, ...tag });

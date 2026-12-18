@@ -242,8 +242,9 @@ export class Bridge extends EventEmitter {
   // `to` given). The command is shown in full (a gate's run is ≤ 3500 chars); only the detail is cut to fit.
   private async sendGate(g: GateView, to?: TelegramUser[]): Promise<Group> {
     const badge = g.cls && g.cls !== 'normal' ? ` [${g.cls}]` : '';
-    const cmd = g.run?.length ? `\n\nÇalışacak komut:\n${runLine(g.run)}` : '';
-    const head = `⛔ gate #${g.seq} · ${g.from}${badge}\n${g.title}${cmd}`;
+    const cmd = g.run?.length ? `\nÇalışacak komut:\n${runLine(g.run)}` : '';
+    // the command before anything the requester wrote: a title can't reach it (say, a PEM start redaction masks to the end)
+    const head = `⛔ gate #${g.seq} · ${g.from}${badge}${cmd}${cmd ? '\n\n' : '\n'}${g.title}`;
     const room = Math.min(1000, GATE_MAX - head.length - 200);
     const detail = g.detail.trim() && room > 0 ? `\n\n${g.detail.trim().slice(0, room)}` : '';
     const buttons = [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]];
