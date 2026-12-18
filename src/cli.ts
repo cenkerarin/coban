@@ -28,7 +28,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
   coban gate "<başlık>" [--detail-file f] [--timeout sn]
-                                      kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; tavan gibi araçlar kullanır)
+                                      kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; yayın betikleri gibi araçlar kullanır)
                                       çıkış: evet 0 · hayır 1 · zaman aşımı 2 — onayı YALNIZ kullanıcı verir (orkestratör veremez)
   coban gates                         bekleyen gate'ler
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g

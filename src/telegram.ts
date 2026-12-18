@@ -50,7 +50,7 @@ const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
 // Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
 const PERMANENT = /\b403\b|chat not found|user is deactivated/i;
 
-// Turkish case suffix after an apostrophe, by vowel harmony: ek('w1', 'i') → "w1'i", ek('selin', 'e') → "selin'e".
+// Turkish case suffix after an apostrophe, by vowel harmony: ek('w1', 'i') → "w1'i", ek('bob', 'e') → "bob'a".
 // A final digit is read as its word (1 = bir, 2 = iki …). Good enough for agent ids and user names.
 const DIGITS = ['sıfır', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz'];
 const HARMONY_I: Record<string, string> = { a: 'ı', ı: 'ı', e: 'i', i: 'i', o: 'u', u: 'u', ö: 'ü', ü: 'ü' };
