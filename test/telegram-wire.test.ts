@@ -81,3 +81,27 @@ test('link refuses inside agent', async () => {
   assert.match(r.err, /agent içinden değil/);
   assert.ok(!fs.existsSync(path.join(dir, 'config.json')), 'config untouched');
 });
+
+test('file backend: no token → feed line suggests install -m 0400; wrong perms → said, value never shown', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-wire-secrets-'));
+  const env = { ...process.env, COBAN_SECRETS: 'file', COBAN_SECRETS_DIR: dir };
+  const { f, urls } = spyFetch();
+  let execs = 0;
+  const exec = async () => { execs++; return 'x:y'; };
+  const hub = new WireHub();
+  assert.equal(await startTelegram(hub as any, { ...base, telegram: { chatId: 5 } } as any, { exec, fetchImpl: f, env }), null);
+  assert.equal(execs, 0, 'Keychain not asked on the file backend');
+  assert.equal(urls.length, 0);
+  assert.equal(hub.posts.length, 1);
+  assert.match(hub.posts[0][2], /file: coban\/telegram-bot/);
+  assert.match(hub.posts[0][2], new RegExp(`install -m 0400 /dev/stdin ${dir}/coban/telegram-bot`));
+
+  fs.mkdirSync(path.join(dir, 'coban'));
+  fs.writeFileSync(path.join(dir, 'coban', 'telegram-bot'), '999:SECRETtokenVALUE\n', { mode: 0o644 });
+  fs.chmodSync(path.join(dir, 'coban', 'telegram-bot'), 0o644);
+  const hub2 = new WireHub();
+  assert.equal(await startTelegram(hub2 as any, { ...base, telegram: { chatId: 5 } } as any, { exec, fetchImpl: f, env }), null);
+  assert.equal(urls.length, 0);
+  assert.match(hub2.posts[0][2], /izin 0400\/0600 ve sahibi sen olmalı/);
+  assert.ok(!hub2.posts[0][2].includes('SECRETtokenVALUE'));
+});

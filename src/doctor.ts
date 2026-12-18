@@ -5,9 +5,11 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { CONFIG_PATH, SOCK } from './config.ts';
+import { readSecret, secretBackend, secretsDir, setupHint, type Exec } from './secrets.ts';
+import { SECRET_NAME } from './telegram.ts';
 
 export type Check = { name: string; status: 'ok' | 'warn' | 'fail'; msg: string; hint?: string };
-export type DoctorOpts = { configPath?: string; sock?: string; env?: NodeJS.ProcessEnv; nodeVersion?: string };
+export type DoctorOpts = { configPath?: string; sock?: string; env?: NodeJS.ProcessEnv; nodeVersion?: string; exec?: Exec };
 
 const expand = (v: string) => v.replace(/^~(?=\/|$)/, os.homedir());
 
@@ -82,6 +84,18 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
       if (entries.length) add(`profil ${p.id} giriş`, 'ok', `${dir} dolu (giriş izi var)`);
       else add(`profil ${p.id} giriş`, 'warn', `${dir} yok/boş: giriş yapılmamış olabilir`, `CLAUDE_CONFIG_DIR=${dir} claude ile giriş yap`);
     }
+  }
+
+  // Secret backend, and whether the bot token is readable — only its state, never its value.
+  const backend = secretBackend(env);
+  const sdir = secretsDir(env);
+  add('sır arka ucu', 'ok', `${backend} (${backend === 'keychain' ? 'login Keychain' : backend === 'env' ? 'COBAN_SECRET_*' : sdir})`);
+  if (cfg?.telegram) {
+    const r = await readSecret(SECRET_NAME, { env, exec: opts.exec });
+    const hint = setupHint(SECRET_NAME, backend, sdir);
+    if (r.value !== null) add('telegram token', 'ok', 'var');
+    else if (r.why === 'perms') add('telegram token', 'fail', `izin yanlış (${SECRET_NAME}): izin 0400/0600 ve sahibi sen olmalı`, hint);
+    else add('telegram token', 'warn', `yok (${backend}: ${SECRET_NAME})`, hint);
   }
 
   const sock = opts.sock ?? SOCK;

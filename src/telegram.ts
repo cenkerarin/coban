@@ -9,7 +9,7 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
-import { execFile } from 'node:child_process';
+import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { pollLoop, TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
@@ -456,23 +456,25 @@ export class Bridge extends EventEmitter {
 }
 
 // ── wiring (cli.ts) ──────────────────────────────────────────────
-export const KEYCHAIN_SERVICE = 'coban/telegram-bot';
-export type Exec = (cmd: string, args: string[]) => Promise<string>;
-const defaultExec: Exec = (cmd, args) => new Promise((resolve, reject) => {
-  execFile(cmd, args, { timeout: 10_000 }, (e, stdout) => (e ? reject(e) : resolve(String(stdout))));
-});
+export const SECRET_NAME = 'coban/telegram-bot';
+/** @deprecated old name, kept as an alias of SECRET_NAME */
+export const KEYCHAIN_SERVICE = SECRET_NAME;
+export type { Exec };
 
-// The bot token, read from the login Keychain; null when it isn't there. Never logged, never written anywhere.
-export async function readToken(exec: Exec = defaultExec): Promise<string | null> {
-  try {
-    const t = (await exec('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'])).trim();
-    return t || null;
-  } catch { return null; }
+// The bot token from the secret backend (Keychain on macOS, permission-checked file elsewhere, or env); null when
+// it isn't there. Never logged, never written anywhere.
+export async function readToken(exec?: Exec, env?: NodeJS.ProcessEnv): Promise<string | null> {
+  return (await readSecret(SECRET_NAME, { exec, env })).value;
 }
 
-const SETUP = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a coban -w`;
+// "<backend>: <name>[; reason]" and the command that stores the token, for the feed / CLI line (never the value).
+function tokenProblem(why: 'missing' | 'perms' | 'invalid-name', env: NodeJS.ProcessEnv = process.env) {
+  const backend = secretBackend(env);
+  const where = `${backend}: ${SECRET_NAME}${why === 'missing' ? '' : `; ${whyText(why)}`}`;
+  return { where, setup: setupHint(SECRET_NAME, backend, secretsDir(env)) };
+}
 
-type Deps = { exec?: Exec; fetchImpl?: typeof fetch; signal?: AbortSignal };
+type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal };
 type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown };
 
 // Starts the bridge when the config has at least one user and the Keychain has the token; else null. Without a
@@ -482,8 +484,9 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   const feed = (t: string) => { try { hub.post('coban', 'user', t); } catch {} };
   const users = telegramUsers(cfg);
   if (!users.length) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
-  const token = await readToken(deps.exec);
-  if (!token) { feed(`telegram: Keychain'de bot token'ı yok (${KEYCHAIN_SERVICE}); kurulum: ${SETUP}`); return null; }
+  const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
+  if (r.value === null) { const p = tokenProblem(r.why, deps.env); feed(`telegram: bot token'ı yok (${p.where}); kurulum: ${p.setup}`); return null; }
+  const token = r.value;
   const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
@@ -498,8 +501,9 @@ export type UsersIo = { ask: (q: string) => Promise<boolean>; out: (s: string) =
 // users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is renamed.
 export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string } = {}): Promise<number> {
   if (o.ad !== undefined && !TG_AD_RE.test(o.ad)) { io.out(`geçersiz ad: ${JSON.stringify(o.ad)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
-  const token = await readToken(deps.exec);
-  if (!token) { io.out(`Keychain'de bot token'ı yok. Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${SETUP}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
+  const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
+  if (r.value === null) { const p = tokenProblem(r.why, deps.env); io.out(`Bot token'ı yok (${p.where}). Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${p.setup}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
+  const token = r.value;
   let ups: TgUpdate[];
   try { ups = await new TgApi(token, deps.fetchImpl ?? fetch).getUpdates(0, 0); }
   catch (e: any) { io.out(`Telegram'a sorulamadı: ${e.message}${/409/.test(e.message) ? ' (coban açıkken bot zaten dinleniyor; önce arayüzü kapat)' : ''}`); return 1; }
