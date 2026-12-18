@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Config, Profile } from './config.ts';
+import { codexHome, latestCodexLimits } from './codex-usage.ts';
 
 // Per-account usage read from Claude Code's own session logs
 // (CLAUDE_CONFIG_DIR/projects/**/*.jsonl). "used" = input + output + cache_creation tokens;
@@ -28,6 +29,7 @@ export type AccountUsage = {
   limitSrc?: LimitSrc;
   srvAt?: number | null;  // when the last server numbers were taken (any age), null = never
   srvErr?: string;        // why Coban's own fetch failed last (no secrets: status / short reason only)
+  codex?: { usedPct: number | null; credits: number | null; plan: string | null; windowMin: number | null };
 };
 export type LimitSrc = 'config' | 'kalibre' | 'varsayılan';
 export type LimitKind = '5s' | 'haftalık' | 'diğer';
@@ -51,6 +53,7 @@ type FileCache = { mtime: number; size: number; entries: Map<string, Entry>; las
 const cache = new Map<string, FileCache>(); // keeps hub-side re-scans cheap
 
 export const isClaude = (p: Profile) => /^claude\b/.test(p.cmd.trim());
+const isCodex = (p: Profile) => /^codex\b/.test(p.cmd.trim());
 const configDir = (p: Profile) => p.env?.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 
 function jsonlFiles(dir: string, since: number, out: string[] = []): string[] {
@@ -246,6 +249,15 @@ export function agentLogAge(p: Profile, cwd: string, since: number, now = Date.n
 export function profileUsage(p: Profile, limitedAt?: number, now = Date.now()): AccountUsage {
   const banner = !!limitedAt && now - limitedAt < WINDOW_5H;
   const base = { profileId: p.id, title: p.title, limited: banner, src: 'tahmin' as const, pct7d: null, resetAt7d: null, limitKind: null, limitResetAt: null };
+  if (isCodex(p)) {
+    const limits = latestCodexLimits(codexHome(p));
+    if (!limits) return { ...base, used5h: 0, used7d: 0, used30m: 0, limit5h: 0, pct5h: 0, resetAt: null };
+    const fresh = now - limits.at < SERVER_MAX_AGE;
+    return { ...base, src: fresh ? 'sunucu' : 'tahmin', srvAt: limits.at, used5h: 0, used7d: 0, used30m: 0, limit5h: 0,
+      pct5h: limits.usedPct === null ? 0 : limits.usedPct / 100, resetAt: limits.resetsAt,
+      pct7d: limits.secondary?.usedPct === null || limits.secondary?.usedPct === undefined ? null : limits.secondary.usedPct / 100,
+      resetAt7d: limits.secondary?.resetsAt ?? null, codex: { usedPct: limits.usedPct, credits: limits.credits, plan: limits.plan, windowMin: limits.windowMin } };
+  }
   if (!isClaude(p)) return { ...base, used5h: 0, used7d: 0, used30m: 0, limit5h: 0, pct5h: 0, resetAt: null };
   const cal = p.limit5h ? null : calibratedLimit(p);
   const limit5h = p.limit5h ?? cal ?? DEFAULT_LIMIT_5H;
@@ -293,6 +305,12 @@ export const fmtAge = (ms: number) => (ms < 3600_000 ? `${Math.max(1, Math.round
 // "~35%? 2sa" (guess, with the age of the last server data), "? 2g" or "?" (unknown).
 export function pctLabel(u: AccountUsage, now = Date.now()): string {
   const age = u.srvAt ? Math.max(0, now - u.srvAt) : null;
+  if (u.codex) {
+    if (u.codex.usedPct === null) return '?';
+    const pct = `${Math.round(u.pct5h * 100)}%`;
+    if (age !== null && age >= SERVER_MAX_AGE) return `~${pct}? ${fmtAge(age)}`;
+    return pct;
+  }
   const pct = shownPct5h(u);
   if (u.src === 'sunucu' && pct !== null) return `${Math.round(pct * 100)}%` + (age !== null && age >= 10 * 60_000 ? ` ${fmtAge(age)}` : '');
   return (pct === null ? '?' : `~${Math.round(pct * 100)}%?`) + (age !== null ? ` ${fmtAge(age)}` : '');

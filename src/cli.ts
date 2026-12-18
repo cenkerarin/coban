@@ -337,7 +337,11 @@ async function main() {
         u.srvErr ? `son deneme: ${u.srvErr}` : '',
         shownPct5h(u) === null ? `${tok(u.used5h)} token, plan limiti bilinmiyor` : `tahmin ${tok(u.used5h)}/${tok(u.limit5h)} (${u.limitSrc === 'kalibre' ? 'kalibre' : 'config'})`,
       ].filter(Boolean).join('; ');
-      const line = (u: AccountUsage) => !u.limit5h
+      const line = (u: AccountUsage) => u.codex
+        ? [u.profileId, `5s ${pctLabel(u)}`, u.resetAt ? `sıfırlanma ${day(u.resetAt)}` : 'sıfırlanma -',
+          `kredi ${u.codex.credits === null ? '?' : u.codex.credits.toLocaleString('tr-TR')}`,
+          u.srvAt ? `${fmtAge(Math.max(0, Date.now() - u.srvAt))} önce` : 'yaş bilinmiyor'].join('  ')
+        : !u.limit5h
         ? [u.profileId, 'bilinmiyor', lim(u)].filter(Boolean).join('  ')
         : [u.profileId,
           u.src === 'sunucu' ? `5s ${pctLabel(u)}` : `5s ${pctLabel(u)} (${unknownWhy(u)})`,
