@@ -13,7 +13,7 @@ import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } 
 import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
-import { TG_AD_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
+import { TG_AD_RE, TG_ROL_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
@@ -512,10 +512,12 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
 // `coban telegram link/unlink`: the config's users are read and written through io (tests pass a fake one).
 export type UsersIo = { ask: (q: string) => Promise<boolean>; out: (s: string) => void; users: () => TelegramUser[]; save: (users: TelegramUser[]) => void };
 
-// `coban telegram link [--ad <ad>]`: finds the private chat that last wrote to the bot and, on a yes, adds it to the
-// users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is renamed.
-export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string } = {}): Promise<number> {
+// `coban telegram link [--ad <ad>] [--rol <rol>]`: finds the private chat that last wrote to the bot and, on a yes, adds
+// it to the users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is
+// renamed. --rol is written on the user (their jobs' COBAN_ROL); coban does not interpret it.
+export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string; rol?: string } = {}): Promise<number> {
   if (o.ad !== undefined && !TG_AD_RE.test(o.ad)) { io.out(`geçersiz ad: ${JSON.stringify(o.ad)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
+  if (o.rol !== undefined && !TG_ROL_RE.test(o.rol)) { io.out(`geçersiz rol: ${JSON.stringify(o.rol)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
   const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
   if (r.value === null) { const p = tokenProblem(r.why, deps.env); io.out(`Bot token'ı yok (${p.where}). Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${p.setup}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
   const token = r.value;
@@ -531,13 +533,21 @@ export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: strin
   io.out(`Son mesaj: "${preview}" · sohbet: ${last.chatId}`);
   const ad = o.ad ?? (mine ? mine.ad : users.length ? undefined : 'sahip');
   if (!ad) { io.out('Bağlı kullanıcı var; yenisi için ad ver: coban telegram link --ad <ad>'); return 1; }
-  if (mine && mine.ad === ad) { io.out(`zaten bağlı: ${ad}`); return 0; }
+  if (mine && mine.ad === ad) {
+    if (o.rol === undefined || mine.rol === o.rol) { io.out(`zaten bağlı: ${ad}${mine.rol ? ` (rol ${mine.rol})` : ''}`); return 0; }
+    if (!(await io.ask(`"${ad}" kullanıcısının rolü ${mine.rol ? `"${mine.rol}" → ` : ''}"${o.rol}" olsun mu? (y/n) `))) { io.out('vazgeçildi'); return 1; }
+    mine.rol = o.rol;
+    io.save(users);
+    io.out(`rol yazıldı: ${ad} → ${o.rol}. Açık bir coban config'i yeniden okuyunca geçerli olur.`);
+    return 0;
+  }
   if (users.some((u) => u.ad === ad)) { io.out(`"${ad}" adı başka bir sohbette; önce: coban telegram unlink ${ad}`); return 1; }
   const q = mine
     ? `Bu sohbet (${mine.ad}) "${ad}" olarak yeniden adlandırılsın mı? (y/n) `
     : `Bu sohbet "${ad}" olarak coban'a bağlansın mı? Diğer kullanıcılarla aynı yetkiyle onay verebilir. (y/n) `;
   if (!(await io.ask(q))) { io.out('vazgeçildi'); return 1; }
-  if (mine) mine.ad = ad; else users.push({ ad, chatId: last.chatId });
+  if (mine) { mine.ad = ad; if (o.rol !== undefined) mine.rol = o.rol; }
+  else users.push({ ad, chatId: last.chatId, ...(o.rol !== undefined ? { rol: o.rol } : {}) });
   io.save(users);
   io.out(`${mine ? 'yeniden adlandırıldı' : 'bağlandı'}: ${ad} (sohbet …${String(last.chatId).slice(-4)}). Açık bir coban config'i yeniden okuyunca geçerli olur; Telegram hesabında iki adımlı doğrulama açık olsun.`);
   return 0;

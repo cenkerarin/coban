@@ -28,14 +28,25 @@ export type Config = {
   verifyAllow?: string[];        // spawn --verify: when set, only commands fully matching one of these regexes may run
   verifyTries?: number;          // spawn --verify: how many failed runs are sent back to the worker before giving up (default 3)
   telegram?: { enabled?: boolean; chatId?: number; users?: TelegramUser[] };   // enabled:false → no bridge on this machine (default true); phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
+  defaultRole?: string;          // role (COBAN_ROL) of a job with no owner (started from the TUI / this machine); absent = no role. coban only carries role names, never interprets them
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };
 
 // One person on the phone bridge, in their own private chat. All have equal rights. profiller/sonCare: accounts
-// their work may run on (hub, see the multi-user spec §5.9); absent = no limit.
-export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[] };
+// their work may run on (hub, see the multi-user spec §5.9); absent = no limit. rol: handed to their jobs' workers as
+// COBAN_ROL (coban only carries it; what a role may do is up to whoever reads it).
+export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string };
 export const TG_AD_RE = /^[a-z0-9-]{1,20}$/;
+export const TG_ROL_RE = /^[a-z0-9-]{1,20}$/;
+const validRol = (r: unknown): string | undefined => (typeof r === 'string' && TG_ROL_RE.test(r) ? r : undefined);
+
+// A job's role: its owner's `rol` when it has an owner (never defaultRole: an owner without a rol has none), else the
+// config's defaultRole. An invalid name in the config is ignored (no role).
+export function roleOf(cfg: Config, owner?: string): string | undefined {
+  if (owner) return validRol(telegramUsers(cfg).find((u) => u.ad === owner)?.rol);
+  return validRol(cfg?.defaultRole);
+}
 
 // The bridge's users: the `users` list, or an old config's single `chatId` as the user "sahip".
 export function telegramUsers(cfg: Config): TelegramUser[] {
@@ -104,6 +115,7 @@ export function saveTelegramUsers(users: TelegramUser[]) {
   for (const u of users) {
     if (!TG_AD_RE.test(u.ad)) throw new Error(`geçersiz ad: ${JSON.stringify(u.ad)} (küçük harf, rakam, -; en fazla 20)`);
     if (!Number.isSafeInteger(u.chatId)) throw new Error(`geçersiz sohbet: ${u.ad}`);
+    if (u.rol !== undefined && !TG_ROL_RE.test(u.rol)) throw new Error(`geçersiz rol: ${JSON.stringify(u.rol)} (küçük harf, rakam, -; en fazla 20)`);
     if (ads.has(u.ad) || chats.has(u.chatId)) throw new Error(`aynı ad ya da sohbet iki kez: ${u.ad}`);
     ads.add(u.ad); chats.add(u.chatId);
   }

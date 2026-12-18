@@ -6,7 +6,8 @@ import { STATE_DIR } from './config.ts';
 export type CostEvent = { profile: string; model: string; role: string; status: string; ms: number; in: number; out: number; cacheWrite: number; cacheRead: number; usd?: number; plan?: string };
 // kind 'cost': an agent's final token spend (written once when it exits or is killed); `cost` carries the numbers.
 // by: who decided ('telegram:<ad>' from the phone bridge, 'mac' otherwise), on decision entries (gate, plan, approval, kill).
-export type HistoryEntry = { ts: number; kind: 'event' | 'msg' | 'cost'; id: string; text: string; to?: string; detail?: string; cost?: CostEvent; by?: string };
+// rol: the role (COBAN_ROL) of the agent the entry is about, when it has one (spawn and decision entries).
+export type HistoryEntry = { ts: number; kind: 'event' | 'msg' | 'cost'; id: string; text: string; to?: string; detail?: string; cost?: CostEvent; by?: string; rol?: string };
 
 export const historyPath = () => process.env.COBAN_HISTORY || path.join(STATE_DIR, 'history.jsonl');
 const MAX_BYTES = 5_000_000; // rotate to history.jsonl.1 beyond this

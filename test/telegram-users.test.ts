@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { Bridge, linkTelegram, unlinkTelegram, telegramList, type BridgeHub } from '../src/telegram.ts';
 import { telegramUsers, type TelegramUser } from '../src/config.ts';
 import type { TgApi, TgButton, TgUpdate } from '../src/telegram-api.ts';
@@ -283,4 +283,30 @@ test('saveTelegramUsers turns an old chatId config into users (cli: telegram unl
   const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   assert.deepEqual(raw.telegram, { users: [] });
   assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+});
+
+test('link --rol: writes the rol (new user or an existing one); invalid rol refused; saveTelegramUsers checks it', async () => {
+  const a = io([{ ad: 'sahip', chatId: C }]);
+  assert.equal(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(S) }, { ad: 'selin', rol: 'ortak' }), 0);
+  assert.deepEqual(a.st.users[1], { ad: 'selin', chatId: S, rol: 'ortak' });
+  // same chat, same name, a new rol → updated
+  assert.equal(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(C) }, { ad: 'sahip', rol: 'kurucu' }), 0);
+  assert.deepEqual(a.st.users[0], { ad: 'sahip', chatId: C, rol: 'kurucu' });
+  // invalid rol: refused before anything else
+  let fetched = 0;
+  const f = (async () => { fetched++; return new Response('{}'); }) as unknown as typeof fetch;
+  const saves = a.st.saves;
+  assert.notEqual(await linkTelegram(a.io, { exec, fetchImpl: f }, { ad: 'x', rol: 'Ortak!' }), 0);
+  assert.equal(fetched, 0);
+  assert.equal(a.st.saves, saves);
+  assert.match(a.st.out.at(-1)!, /geçersiz rol/);
+  // the config writer refuses one too
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-tgr-'));
+  const cfgPath = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ orchestrator: 'h1', profiles: [{ id: 'h1', title: 'H1', cmd: 'true' }] }));
+  const env: NodeJS.ProcessEnv = { ...process.env, COBAN_FROM_SRC: '1', COBAN_CONFIG: cfgPath };
+  delete env.COBAN_TOKEN; delete env.COBAN_AGENT;
+  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '-e',
+    `import('${path.join(ROOT, 'src', 'config.ts')}').then((m) => { try { m.saveTelegramUsers([{ ad: 'x', chatId: 1, rol: 'BAD ROL' }]); } catch (e) { console.log('RED', e.message); } })`], { env, encoding: 'utf8' });
+  assert.match(r.stdout, /RED geçersiz rol/);
 });

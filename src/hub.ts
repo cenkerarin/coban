@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
@@ -523,11 +523,19 @@ export class Hub extends EventEmitter {
       TERM: 'xterm-256color',
     };
     delete env.CLAUDECODE; // don't let a parent Claude session leak into children
+    // Role layer: whose job it is and its role (roleOf; coban only carries the name). Never inherited from a coban that
+    // itself runs inside a worker: absent here means absent for the worker too.
+    delete env.COBAN_SAHIP; delete env.COBAN_ROL;
+    const rol = roleOf(this.cfg, o.for);
+    if (o.for) env.COBAN_SAHIP = o.for;
+    if (rol) env.COBAN_ROL = rol;
 
     if (o.role === 'worker') { ensureReportsDir(cwd); this.startHead.set(id, gitStart(cwd)); }
     const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd: parts.join(' '), env, ...this.size });
     a.model = model ?? '';
     if (o.for) a.owner = o.for;
+    if (rol) this.roles.set(a, rol);
+    if (o.for || rol) this.record({ ts: Date.now(), kind: 'event', id, text: `${o.role} başlatıldı · ${p.id}${o.for ? ` · sahip ${o.for}` : ''}`, ...(rol ? { rol } : {}) });
     this.msgFloor.set(a, this.msgSeq);
     a.briefed = !!task; // workers spawned with a task already got the brief
     a.on('render', () => this.emit('render', a));
@@ -1345,7 +1353,12 @@ export class Hub extends EventEmitter {
   usage(): AccountUsage[] { this.refreshConfig(); return allUsage(this.cfg, this.limitedAt); }
 
   // Persistent session history (feed events + messages) → STATE_DIR/history.jsonl.
-  record(e: HistoryEntry) { appendHistory(e); }
+  // An entry about an agent with a role carries it (spawn, decisions, the TUI's feed lines).
+  record(e: HistoryEntry) {
+    const a = this.agents.get(e.id), rol = e.rol ?? (a ? this.roles.get(a) : undefined);
+    appendHistory(rol ? { ...e, rol } : e);
+  }
+  private roles = new WeakMap<Agent, string>();   // COBAN_ROL each agent started with (roleOf at spawn)
 
   // Per-agent token spend and its account's remaining 5h budget; absent for non-Claude agents.
   // `exact`: the remaining % comes from fresh server numbers (else it is a calibrated/configured guess).
@@ -1408,6 +1421,7 @@ export class Hub extends EventEmitter {
       const a = this.agents.get(id)!;
       return {
         id, profile: a.profile.id, model: a.model, role: a.role, status: a.status, ...(a.owner ? { for: a.owner } : {}),
+        ...(this.roles.has(a) ? { rol: this.roles.get(a) } : {}),
         ...(a.status === 'error' ? { error: (k => k ? ERROR_LABEL[k] : 'hata')(errorKind(a.error)) } : {}),
         ...(a.cwd !== process.cwd() ? { cwd: a.cwd } : {}),
         ...(this.jobs.get(id)?.verify ? { verify: this.jobs.get(id)!.verifyState ?? 'pending' } : {}),
