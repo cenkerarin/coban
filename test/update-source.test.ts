@@ -56,17 +56,18 @@ test('same update_id twice: handled once, both acked', async () => {
   await run;
 });
 
-test('stale message: onStale(age), acked, not handled; callback_query has no age check', async () => {
-  const cb = { update_id: 11, callback_query: { id: 'c1', data: 'g:1:yes', from: { id: 7 }, message: { message_id: 3, date: nowSec - 99_999, chat: { id: 7, type: 'private' } } } };
-  const s = scenario({ lines: [line('old', msg(10, { date: nowSec - 1200 })), line('cb', cb), line('new', msg(12, { date: nowSec - 30 }))] });
+test('stale message: onStale(age), acked, not handled; a button counts only on a message sent since the start', async () => {
+  const cb = (id: number, date?: number) => ({ update_id: id, callback_query: { id: `c${id}`, data: 'g:1:yes', from: { id: 7 }, message: { message_id: 3, ...(date === undefined ? {} : { date }), chat: { id: 7, type: 'private' } } } });
+  // a button on a message from before this process: its gate number may now be another gate's
+  const s = scenario({ lines: [line('old', msg(10, { date: nowSec - 1200 })), line('cb', cb(11, nowSec)), line('cbOld', cb(13, nowSec - 5)), line('cbGone', cb(14)), line('new', msg(12, { date: nowSec - 30 }))] });
   const ac = new AbortController();
   const ids: number[] = [];
   const stale: [number, number][] = [];
   const run = sourceLoop(s.cmd, (u) => { ids.push(u.id); }, ac.signal, { maxAgeSec: 900, now: () => NOW, onStale: (u, age) => { stale.push([u.id, age]); } });
-  await until(() => s.acks().length === 3, 5000, 20);
-  assert.deepEqual(stale, [[10, 1200]]);
+  await until(() => s.acks().length === 5, 5000, 20);
+  assert.deepEqual(stale, [[10, 1200], [13, 5], [14, 0]]);
   assert.deepEqual(ids, [11, 12]);
-  assert.deepEqual(s.acks(), ['old', 'cb', 'new']);
+  assert.deepEqual(s.acks(), ['old', 'cb', 'cbOld', 'cbGone', 'new']);
   ac.abort();
   await run;
 });
@@ -163,33 +164,39 @@ test('config: telegram.source checked when read', () => {
 
 // ── through the bridge ──
 class SrcHub extends EventEmitter {
-  gates = { list: () => [] };
+  calls: string[] = [];
+  gates = { list: () => [{ seq: 1, from: 'w1', title: 't', detail: '' }] };
   orchestratorId = '';
   approvals() { return []; }
-  async handle() { return {}; }
+  async handle(_c: string, m: string) { this.calls.push(m); return {}; }
 }
 function fakeApi() {
   const sent: { chatId: number; text: string }[] = [];
+  const answers: string[] = [];
   let polls = 0;
   let n = 0;
   const api = {
     send: async (chatId: number, text: string) => { sent.push({ chatId, text }); return ++n; },
-    edit: async () => {}, answer: async () => {},
+    edit: async () => {}, answer: async (_id: string, text?: string) => { answers.push(text ?? ''); },
     getUpdates: async (_o: number, _t: number, signal?: AbortSignal) => { polls++; await new Promise((r) => signal?.addEventListener('abort', r, { once: true })); return [] as TgUpdate[]; },
   };
-  return { api: api as unknown as TgApi, sent, polls: () => polls };
+  return { api: api as unknown as TgApi, sent, answers, polls: () => polls };
 }
 
-test('bridge with a source: no getUpdates; stale answer only to a known chat; lastUserActivityAt', async () => {
-  const s = scenario({ lines: [line('s1', msg(1, { chat: 7, date: nowSec - 600 })), line('s2', msg(2, { chat: 8, date: nowSec - 600 })), line('f', msg(3, { chat: 7, date: nowSec - 5 }))] });
-  const { api, sent, polls } = fakeApi();
-  const b = new Bridge(new SrcHub() as any, { users: [{ ad: 'a', chatId: 7 }], notifyDelay: 0, source: { cmd: s.cmd, maxAgeSec: 300 } }, api, () => NOW);
+test('bridge with a source: no getUpdates; stale answer only to a known chat; old button refused; lastUserActivityAt', async () => {
+  const oldCb = { update_id: 4, callback_query: { id: 'c4', data: 'g:1:yes', from: { id: 7 }, message: { message_id: 3, date: nowSec - 3600, chat: { id: 7, type: 'private' } } } };
+  const s = scenario({ lines: [line('s1', msg(1, { chat: 7, date: nowSec - 600 })), line('s2', msg(2, { chat: 8, date: nowSec - 600 })), line('cb', oldCb), line('f', msg(3, { chat: 7, date: nowSec - 5 }))] });
+  const { api, sent, answers, polls } = fakeApi();
+  const hub = new SrcHub();
+  const b = new Bridge(hub as any, { users: [{ ad: 'a', chatId: 7 }], notifyDelay: 0, source: { cmd: s.cmd, maxAgeSec: 300 } }, api, () => NOW);
   assert.equal(b.lastUserActivityAt, 0);
   const ac = new AbortController();
   b.start(ac.signal);
   try {
-    await until(() => s.acks().length === 3, 5000, 20);
+    await until(() => s.acks().length === 4, 5000, 20);
     await until(() => sent.some((m) => /orkestratör/.test(m.text)), 2000, 20);
+    assert.deepEqual(answers, ['artık geçerli değil']);
+    assert.ok(!hub.calls.includes('gate_decide'), 'a button from before the start never decides gate #1');
     const stale = sent.filter((m) => /önceki mesajın işlenmedi/.test(m.text));
     assert.deepEqual(stale.map((m) => m.chatId), [7]);
     assert.match(stale[0].text, /^⏳ 10 dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz\.$/);

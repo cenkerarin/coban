@@ -177,7 +177,9 @@ export class Bridge extends EventEmitter {
   }
 
   // A message too old to act on (the source held it while coban was away): its sender, if a listed user, is told.
+  // A button on a message from before this start is no longer valid (its gate/plan numbers may now mean another).
   private async onStale(u: TgUpdate, ageSec: number) {
+    if (u.callback) return this.reply(u.callback.id, STALE);
     const user = this.who(u);
     if (!user) return;
     await this.sendTo(user, `⏳ ${Math.max(1, Math.floor(ageSec / 60))} dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz.`);

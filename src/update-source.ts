@@ -7,6 +7,8 @@
 // and coban drops an update_id it has already seen. Updates are handled one at a time, in order.
 // A line that can't be used (not JSON, no update, over 1 MB) is dropped and acked if it has an ack; onError gets one
 // line saying so, never the content. A message older than maxAgeSec is acked, not handled, and onStale is told.
+// So is a button press (callback_query) on a message sent before this loop started: the numbers in button data
+// (gate #, plan #) start again with each process, so an old press could otherwise decide a new, unrelated item.
 // The command runs without a shell, with coban's environment. When it exits it is started again after
 // min(60, 2^(n-1)) s (n = exits in a row; an update handled resets it). Its stderr is redacted and passed to onError,
 // at most 10 lines a minute (the rest are counted). pause() stops it (SIGTERM) until resume(); abort ends the loop.
@@ -52,6 +54,7 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
   let child: ChildProcess | null = null;
   let gen = 0;                                   // which child a line belongs to: a stopped one's lines are not handled
   let wake: (() => void) | null = null;          // resume() while paused
+  const startSec = Math.floor(now() / 1000);
   const err = (m: string) => { try { opts.onError?.(new Error(m), fails); } catch {} };
 
   const stop = (c: ChildProcess | null) => {
@@ -86,13 +89,16 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
     fails = 0;
     if (seen.has(u.id)) return ack(a);
     remember(u.id);
-    const date = up.message?.date;
-    if (!up.callback_query && typeof date === 'number' && Number.isFinite(date)) {
-      const age = Math.floor(now() / 1000 - date);
-      if (age > opts.maxAgeSec) {
-        try { await opts.onStale?.(u, age); } catch {}
-        return ack(a);
-      }
+    const stale = async (date: unknown) => {
+      try { await opts.onStale?.(u, typeof date === 'number' && Number.isFinite(date) ? Math.max(0, Math.floor(now() / 1000 - date)) : 0); } catch {}
+      ack(a);
+    };
+    if (up.callback_query) {
+      const md = up.callback_query.message?.date;   // when the message with the button was sent (0: no longer accessible)
+      if (typeof md !== 'number' || !Number.isFinite(md) || md < startSec) return stale(md);
+    } else {
+      const date = up.message?.date;
+      if (typeof date === 'number' && Number.isFinite(date) && Math.floor(now() / 1000 - date) > opts.maxAgeSec) return stale(date);
     }
     try { await onUpdate(u); } catch {}
     ack(a);
