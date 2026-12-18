@@ -163,3 +163,17 @@ test("runAs sahibin komutu: onaylayan rolsüz sınıfta açılmaz; sahibi kendi 
   await new Promise((res) => setTimeout(res, 200));
   assert.equal(seen(seq), undefined);
 });
+
+test('gateHumanOnly sınıfında politika onayı yürütücüyü çalıştırmaz', async () => {
+  const h = newHub();
+  (h as any).cfg.gateAutoAllowed = ['prod'];
+  (h as any).cfg.gateHumanOnly = ['prod'];
+  (h as any).cfg.gatePolicy = { member: { prod: 'auto' } };
+  const w = worker(h, 'bob', 'r8');
+  const r = await h.handle(w, 'gate_request', { title: 'x', class: 'prod', run: ['pr-merge', 'a/b', '9'] }) as any;
+  assert.equal(r.by, 'policy:member');
+  const x = await h.handle(w, 'gate_wait', { seq: r.seq, timeout: 5 }) as any;
+  assert.deepEqual(x.run, { code: null, out: 'bu sınıfı yalnız bir kişi onaylar (gateHumanOnly)' });
+  await new Promise((res) => setTimeout(res, 200));
+  assert.equal(seen(r.seq), undefined);
+});

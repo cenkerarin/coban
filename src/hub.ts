@@ -1727,7 +1727,8 @@ export class Hub extends EventEmitter {
     // Defence in depth (requestGate checks the first two): a yes from approving roles or a policy, never the owner's own.
     const why = !gr ? 'yürütücü yok (config gateRun)'
       : !g.by?.startsWith('policy:') && !g.approvers?.length ? 'onaylayan rol tanımlı değil'
-      : g.by === `telegram:${g.owner}` ? 'sahibi kendi komutunu onaylayamaz' : '';
+      : g.by === `telegram:${g.owner}` ? 'sahibi kendi komutunu onaylayamaz'
+      : (!g.by || g.by.startsWith('policy:')) && Array.isArray(this.cfg.gateHumanOnly) && this.cfg.gateHumanOnly.includes(g.cls) ? 'bu sınıfı yalnız bir kişi onaylar (gateHumanOnly)' : '';
     let done: Promise<GateRunResult>;
     if (why) {
       done = Promise.resolve({ code: null, out: why });
