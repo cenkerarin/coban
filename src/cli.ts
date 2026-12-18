@@ -35,6 +35,8 @@ Agent'ların içinden (veya başka bir terminalden):
                                       --json: {seq, decision, by, run?}
   coban gates                         bekleyen gate'ler
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
+  coban gate-report <seq> --ok|--fail --summary "<özet>" [--undo "<geri alma>"] [--ms n]
+                                      claim edilmiş gate'in sonucunu bir kez bildirir (ana soketten; tek satır, redakte)
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
@@ -96,7 +98,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -420,6 +422,16 @@ async function main() {
       if (!Number.isInteger(seq)) { console.error('kullanım: coban gate-approve <seq> [yes|no]'); process.exit(64); }
       const r = await call('gate_decide', { seq, decision: pos[1] ?? 'yes' });
       return print(r, () => `gate #${seq}: ${(pos[1] ?? 'yes') === 'yes' ? 'onaylandı' : 'reddedildi'}`);
+    }
+    case 'gate-report': {
+      const seq = Number(pos[0]);
+      const use = 'kullanım: coban gate-report <seq> --ok|--fail --summary "<özet>" [--undo "<geri alma>"] [--ms n]';
+      if (!Number.isInteger(seq) || !!flags.ok === !!flags.fail || typeof flags.summary !== 'string') { console.error(use); process.exit(64); }
+      if (flags.undo !== undefined && typeof flags.undo !== 'string') { console.error(use); process.exit(64); }
+      const ms = flags.ms === undefined ? undefined : Number(flags.ms);
+      if (ms !== undefined && !(Number.isFinite(ms) && ms >= 0)) { console.error('coban gate-report: --ms negatif olmayan bir sayı olmalı'); process.exit(64); }
+      const r = await call('gate_report', { seq, ok: !!flags.ok, summary: flags.summary, ...(typeof flags.undo === 'string' ? { undo: flags.undo } : {}), ...(ms !== undefined ? { ms } : {}) });
+      return print(r, () => `gate #${seq}: sonuç bildirildi`);
     }
     case 'map': console.log(repoMap(process.cwd(), pos[0] ?? '')); return;
     case 'help': case '-h': case '--help': console.log(HELP); return;

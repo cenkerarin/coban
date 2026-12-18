@@ -14,7 +14,7 @@ import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitStart, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
-import { Gates, runLine, runSha } from './gate.ts';
+import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
 
@@ -101,6 +101,15 @@ function checkRun(run: unknown): string[] {
   if (run.some((a) => /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(a))) throw new Error('gate: run kontrol ya da görünmez karakter içeriyor');
   if (run.some((a) => redact(a) !== a) || redact(runLine(run)) !== runLine(run)) throw new Error('gate: komutta sır olabilir (redaksiyon metni değiştiriyor); gate açılmadı');
   return [...run];
+}
+const GATE_CLAIM_MAX_AGE = 15 * 60_000;   // gate_claim: default age limit of a yes (config gateClaimMaxAgeMs)
+const GATE_REPORT_MS = 2 * 3600_000;      // a claimed gate with no gate_report after this gets one line
+// 12_000 → "12 sn", 125_000 → "2 dk 5 sn"
+function fmtDuration(ms: number): string {
+  const s = Math.round(ms / 1000);
+  if (s < 60) return `${s} sn`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${m} dk${s % 60 ? ` ${s % 60} sn` : ''}` : `${Math.floor(m / 60)} sa${m % 60 ? ` ${m % 60} dk` : ''}`;
 }
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
@@ -391,7 +400,7 @@ export class Hub extends EventEmitter {
     this.cfg = cfg;
     let n = 0;
     setInterval(() => {
-      if (++n % 25 === 0) this.checkLimits();   // ~10 s: reads session logs, keep it off the 400 ms path
+      if (++n % 25 === 0) { this.checkLimits(); this.gateReportSweep(); }   // ~10 s: reads session logs, keep it off the 400 ms path
       for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog();
     }, 400).unref();
     this.on('change', () => this.markFinished());
@@ -1617,6 +1626,63 @@ export class Hub extends EventEmitter {
     }
   }
 
+  // ── gate_claim / gate_report (main socket only): a tool outside coban takes an approved gate into use, once, and
+  // says how it went. Refusals are one word (see ClaimRefusal); every claim and refusal is a feed line.
+  claimGate(caller: string, p: any): { owner?: string; rol?: string; by?: string; agent: string; decidedAt?: number } {
+    this.refreshConfig();
+    const seq = Number(p?.seq), cls = String(p?.cls ?? ''), sha = String(p?.runSha ?? '');
+    const max = Number(this.cfg.gateClaimMaxAgeMs);
+    const humanOnly = Array.isArray(this.cfg.gateHumanOnly) ? this.cfg.gateHumanOnly.filter((c) => typeof c === 'string') : [];
+    let g;
+    try { g = this.gates.claim(seq, cls, sha, { maxAgeMs: Number.isFinite(max) && max > 0 ? max : GATE_CLAIM_MAX_AGE, humanOnly }); }
+    catch (e: any) {
+      const d = Number.isSafeInteger(seq) ? this.gates.decided(seq) : undefined;
+      this.record({ ts: Date.now(), kind: 'event', id: d?.from ?? caller, text: `gate #${Number.isSafeInteger(seq) ? seq : '?'} claim reddedildi: ${e.message}`, by: caller, ...(d ? this.gateTag(d) : {}) });
+      throw e;
+    }
+    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} claim edildi (${caller})`, by: g.by, ...this.gateTag(g) });
+    return { ...(g.owner ? { owner: g.owner } : {}), ...(g.rol ? { rol: g.rol } : {}), ...(g.by ? { by: g.by } : {}), agent: g.from, decidedAt: g.decidedAt };
+  }
+
+  reportGate(caller: string, p: any): { ok: true } {
+    const seq = Number(p?.seq);
+    if (typeof p?.ok !== 'boolean') throw new Error('gate_report: ok true ya da false olmalı');
+    const g = this.gates.report(seq);
+    const summary = oneLine(String(p.summary ?? ''), 1000);
+    const undo = typeof p.undo === 'string' && p.undo.trim() ? oneLine(p.undo, 500) : '';
+    const ms = Number(p.ms);
+    const dur = p.ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ` ${fmtDuration(ms)}` : '';
+    const line = `${this.gateHead(g)} ${g.run ? runLine(g.run) : oneLine(g.title, 200)} · ${p.ok ? '✓' : '✗'}${dur}${undo ? ` · geri al: ${undo}` : ''}`;
+    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} sonucu (${caller}): ${p.ok ? '✓' : '✗'}${dur}${summary ? ` · ${summary}` : ''}${undo ? ` · geri al: ${undo}` : ''}`, by: g.by, ...this.gateTag(g) });
+    this.notifyGate(g.owner, line);
+    return { ok: true };
+  }
+
+  // A claimed gate with no report after GATE_REPORT_MS: one line to the same people, once.
+  gateReportSweep() {
+    for (const g of this.gates.unreported(GATE_REPORT_MS)) {
+      const text = `g${g.seq} sonuç bildirilmedi`;
+      this.record({ ts: Date.now(), kind: 'event', id: g.from, text, ...this.gateTag(g) });
+      this.notifyGate(g.owner, text);
+    }
+  }
+
+  private gateTag(g: Gate) { return { gate: g.seq, cls: g.cls, ...(g.rol ? { rol: g.rol } : {}), ...(g.owner ? { sahip: g.owner } : {}), ...(g.run ? { runSha: runSha(g.run) } : {}) }; }
+  private gateHead(g: Gate) {
+    const who = `${g.owner ?? '-'} · ${g.from} · g${g.seq}`;
+    return Array.isArray(this.cfg.gateHumanOnly) && this.cfg.gateHumanOnly.includes(g.cls) ? `⚠️ [${g.cls} · onaylı · ${who}]` : `🛠 [${who}]`;
+  }
+  // gateNotify roles and the gate's owner, each once.
+  private notifyGate(owner: string | undefined, text: string) {
+    const b = this.bridge;
+    if (!b) return;
+    const roles = Array.isArray(this.cfg.gateNotify) ? this.cfg.gateNotify : [];
+    for (const u of b.users) {
+      const r = roleOf(this.cfg, u.ad);
+      if (u.ad === owner || (r && roles.includes(r))) { try { b.sendTo(u, text).catch(() => {}); } catch {} }
+    }
+  }
+
   // by: 'mac' (the TUI / this machine: counts as defaultRole) or 'telegram:<ad>' (that user's role). A gate with
   // approvers is decided only by someone in those roles; a refusal is recorded and the gate stays open.
   decideGate(seq: number, decision: unknown, by = 'mac'): { ok: true } {
@@ -1781,6 +1847,8 @@ export class Hub extends EventEmitter {
         return { ok: true };
       }
       case 'gate_decide': return this.decideGate(Number(p.seq), p.decision, by);   // user only
+      case 'gate_claim': return this.claimGate(caller, p);     // main socket only (never in WORKER_SOCKET_METHODS); anon too
+      case 'gate_report': return this.reportGate(caller, p);
       default: throw new Error(`bilinmeyen komut: ${method}`);
     }
   }

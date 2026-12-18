@@ -34,6 +34,8 @@ export type Config = {
   gatePolicy?: Record<string, Record<string, GateRule>>;   // role → class → rule (see GateRule); none = ask, as before
   gateAutoAllowed?: string[];    // the only classes 'auto' may apply to (never 'normal'); 'auto' elsewhere → warning, {ask: [defaultRole]}
   gateNotify?: string[];         // roles whose users get a Telegram line for each automatic approval
+  gateHumanOnly?: string[];      // classes whose gates gate_claim takes only when a person (not a 'policy:' auto yes) approved them
+  gateClaimMaxAgeMs?: number;    // gate_claim: how old a yes may be (default 15 min)
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };

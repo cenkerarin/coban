@@ -9,8 +9,12 @@ export type Decision = 'yes' | 'no';
 export type Gate = {
   seq: number; from: string; title: string; detail: string; at: number;
   cls: string; run?: string[]; owner?: string; rol?: string; approvers?: string[];
-  by?: string; decision?: Decision; decidedAt?: number; claimedAt?: number;
+  by?: string; decision?: Decision; decidedAt?: number; claimedAt?: number; reportedAt?: number; lateNoted?: boolean;
 };
+// Why a claim was refused, one word each (gate_claim's error message): unknown, not a yes, other class, other command,
+// already used, too old, or a policy's yes on a class only a person may approve.
+export type ClaimRefusal = 'yok' | 'karar' | 'sinif' | 'komut' | 'kullanildi' | 'sure' | 'insan';
+export type ClaimOpts = { maxAgeMs: number; humanOnly: readonly string[] };
 export type GateOpts = { cls?: string; run?: string[]; owner?: string; rol?: string; approvers?: string[] };
 
 // One argv as a single shell line: a plain word as it is, anything else in single quotes ('…'\''…'). Single spaces.
@@ -30,9 +34,10 @@ export class Gates {
   private decided_ = new Map<number, Gate>();   // seq → the decided gate (with its answer), for later waits and claims
   private waiters = new Map<number, Set<(d: Decision) => void>>();
   private seq = 0;
+  now: () => number = () => Date.now();          // the clock (tests set it)
 
   open(from: string, title: string, detail = '', o: GateOpts = {}): number {
-    const g: Gate = { seq: ++this.seq, from, title, detail, at: Date.now(), cls: o.cls ?? 'normal' };
+    const g: Gate = { seq: ++this.seq, from, title, detail, at: this.now(), cls: o.cls ?? 'normal' };
     if (o.run) g.run = [...o.run];
     if (o.owner) g.owner = o.owner;
     if (o.rol) g.rol = o.rol;
@@ -67,6 +72,42 @@ export class Gates {
     });
   }
 
+  // A decided gate taken into use, once: a yes for this class and exactly this command (sha256 of its argv's JSON), not
+  // older than maxAgeMs, and on a humanOnly class given by a person (not 'policy:…'). Throws the refusal word.
+  claim(seq: number, cls: string, sha: string, o: ClaimOpts): Gate {
+    const g = this.decided_.get(seq);
+    const no = (r: ClaimRefusal): never => { throw new Error(r); };
+    if (!g) no(this.get(seq) ? 'karar' : 'yok');   // still open: not a yes (yet)
+    if (g!.decision !== 'yes') no('karar');
+    if (g!.cls !== cls) no('sinif');
+    if (!g!.run || runSha(g!.run) !== sha) no('komut');
+    if (g!.claimedAt !== undefined) no('kullanildi');
+    if (this.now() - (g!.decidedAt ?? 0) > o.maxAgeMs) no('sure');
+    if (o.humanOnly.includes(g!.cls) && (!g!.by || g!.by.startsWith('policy:'))) no('insan');
+    g!.claimedAt = this.now();
+    return { ...g! };
+  }
+
+  // The result of a claimed gate, once; returns the gate as it was claimed.
+  report(seq: number): Gate {
+    const g = this.decided_.get(seq);
+    if (!g || g.claimedAt === undefined) throw new Error(`gate #${seq} claim edilmemiş`);
+    if (g.reportedAt !== undefined) throw new Error(`gate #${seq} sonucu zaten bildirildi`);
+    g.reportedAt = this.now();
+    return { ...g };
+  }
+
+  // Claimed gates with no report for longer than ms, each returned once.
+  unreported(ms: number): Gate[] {
+    const out: Gate[] = [];
+    for (const g of this.decided_.values()) {
+      if (g.claimedAt === undefined || g.reportedAt !== undefined || g.lateNoted || this.now() - g.claimedAt <= ms) continue;
+      g.lateNoted = true;
+      out.push({ ...g });
+    }
+    return out;
+  }
+
   // The agent that opened them is gone: its gates are refused (nobody is left to act on a yes).
   dropFrom(agentId: string): number {
     const gone = this.open_.filter((g) => g.from === agentId);
@@ -77,7 +118,7 @@ export class Gates {
   private settle(seq: number, d: Decision, by?: string) {
     const g = this.get(seq)!;
     this.open_ = this.open_.filter((x) => x.seq !== seq);
-    this.decided_.set(seq, { ...g, decision: d, decidedAt: Date.now(), ...(by ? { by } : {}) });
+    this.decided_.set(seq, { ...g, decision: d, decidedAt: this.now(), ...(by ? { by } : {}) });
     if (this.decided_.size > KEEP_DECIDED) this.decided_.delete(this.decided_.keys().next().value!);
     for (const fn of this.waiters.get(seq) ?? []) fn(d);
     this.waiters.delete(seq);
