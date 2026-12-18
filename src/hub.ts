@@ -7,14 +7,14 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitStart, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
-import { Gates } from './gate.ts';
+import { Gates, runLine, runSha } from './gate.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
 
@@ -91,6 +91,17 @@ const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 // own owner in Hub.handleWorker.
 const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage']);
 export const RUNAS_RED = 'bu kullanıcının işinde Çoban kendi kimliğiyle komut çalıştırmaz (runAs)';
+// A gate's command (gate_request run): a non-empty argv of plain strings, at most 4 KB as JSON, that the human can read
+// exactly as it will run: no control or invisible/bidi characters, nothing redaction would mask (a secret in argv
+// would end up on a phone and in logs; such a gate is not opened at all).
+const MAX_RUN = 4096;
+function checkRun(run: unknown): string[] {
+  if (!Array.isArray(run) || !run.length || !run.every((a) => typeof a === 'string')) throw new Error('gate: run boş olmayan bir string dizisi olmalı');
+  if (Buffer.byteLength(JSON.stringify(run)) > MAX_RUN || runLine(run).length > 3500) throw new Error('gate: run 4 KB sınırını aşıyor');
+  if (run.some((a) => /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(a))) throw new Error('gate: run kontrol ya da görünmez karakter içeriyor');
+  if (run.some((a) => redact(a) !== a)) throw new Error('gate: komutta sır olabilir (redaksiyon metni değiştiriyor); gate açılmadı');
+  return [...run];
+}
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
 
@@ -386,6 +397,17 @@ export class Hub extends EventEmitter {
     this.on('change', () => this.markFinished());
     this.on('change', () => this.drainQueue());
     this.on('change', () => this.saveSession());
+    this.warnGatePolicy();
+  }
+
+  // Gate settings coban can't apply as written: told to the user once per distinct line (startup, config reload).
+  private gateWarned = new Set<string>();
+  private warnGatePolicy() {
+    for (const w of gatePolicyWarnings(this.cfg)) {
+      if (this.gateWarned.has(w)) continue;
+      this.gateWarned.add(w);
+      try { this.post('coban', 'user', `config uyarısı: ${w}`); } catch {}
+    }
   }
 
   // ── session record (src/session.ts): unfinished workers and queued jobs on disk, rewritten on every change (spawn,
@@ -468,6 +490,7 @@ export class Hub extends EventEmitter {
     }
     for (const k of Object.keys(this.cfg)) if (!(k in fresh)) delete (this.cfg as any)[k];
     Object.assign(this.cfg, fresh);   // in place: the TUI and closures hold this object
+    this.warnGatePolicy();
     this.emit('config');
     this.emit('change');
     return true;
@@ -1547,22 +1570,70 @@ export class Hub extends EventEmitter {
   }
 
   // ── gates (`coban gate`): an external tool asks the human before an irreversible step ──
-  openGate(from: string, title: unknown, detail: unknown): number {
+  // class: one of gateClasses (default 'normal'); run: the exact argv the decision is about (frozen, shown verbatim,
+  // never with a secret in it). The gate's owner and role are the caller's (its job's owner and that owner's role;
+  // no owner → defaultRole), never what the request says. gatePolicy decides: approved at once ('auto', by
+  // 'policy:<rol>', told to the gateNotify roles), or who may decide.
+  openGate(from: string, title: unknown, detail: unknown, o: { class?: unknown; run?: unknown } = {}): number { return this.requestGate(from, title, detail, o).seq; }
+
+  requestGate(from: string, title: unknown, detail: unknown, o: { class?: unknown; run?: unknown } = {}): { seq: number; decision?: 'yes'; by?: string } {
     const flat = (x: unknown, n: number) => String(x ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, '').slice(0, n);
     const t = flat(title, 200).replace(/\s+/g, ' ').trim();
     if (!t) throw new Error('gate: başlık gerekli');
-    const seq = this.gates.open(from, t, flat(detail, 20_000));
+    this.refreshConfig();
+    const cls = o.class === undefined || o.class === null || o.class === '' ? 'normal' : String(o.class);
+    if (!gateClasses(this.cfg).includes(cls)) throw new Error(`gate: bilinmeyen gate sınıfı ${JSON.stringify(cls).slice(0, 40)} (var olanlar: ${gateClasses(this.cfg).join(', ')})`);
+    const run = o.run === undefined || o.run === null ? undefined : checkRun(o.run);
+    const owner = this.agents.get(from)?.owner;
+    const rol = roleOf(this.cfg, owner);
+    const rule = gateRule(this.cfg, rol, cls);
+    const seq = this.gates.open(from, t, flat(detail, 20_000), { cls, run, owner, rol, approvers: rule.auto ? undefined : rule.approvers });
+    const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
+    this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} açıldı${cls !== 'normal' ? ` [${cls}]` : ''}: ${t}`, ...tag });
+    if (rule.auto) {
+      const by = `policy:${rol}`;
+      this.gates.decide(seq, 'yes', by);
+      this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} onaylandı (otomatik): ${t}`, by, ...tag });
+      this.notifyRoles(this.cfg.gateNotify, `🛠 [${owner ?? '-'} · ${from} · g${seq}] ${run ? runLine(run) : t} · otomatik onay`);
+      this.emit('gate', { kind: 'yes', seq, from, title: t, by });
+      this.emit('change');
+      return { seq, decision: 'yes', by };
+    }
     try { this.notifier('coban', `⛔ gate #${seq} ${from}: ${t}`); } catch {}
     this.emit('gate', { kind: 'open', seq, from, title: t });
     this.emit('change');
-    return seq;
+    return { seq };
   }
 
+  // One line to every bridge user whose role is in `roles` (none, no bridge: nothing).
+  private notifyRoles(roles: unknown, text: string) {
+    const b = this.bridge;
+    if (!b || !Array.isArray(roles) || !roles.length) return;
+    for (const u of b.users) {
+      const r = roleOf(this.cfg, u.ad);
+      if (r && roles.includes(r)) { try { b.sendTo(u, text).catch(() => {}); } catch {} }
+    }
+  }
+
+  // by: 'mac' (the TUI / this machine: counts as defaultRole) or 'telegram:<ad>' (that user's role). A gate with
+  // approvers is decided only by someone in those roles; a refusal is recorded and the gate stays open.
   decideGate(seq: number, decision: unknown, by = 'mac'): { ok: true } {
     const g = this.gates.get(seq);
-    this.gates.decide(seq, decision as 'yes' | 'no');
-    this.record({ ts: Date.now(), kind: 'event', id: g!.from, text: `gate #${seq} ${decision === 'yes' ? 'onaylandı' : 'reddedildi'}: ${g!.title}`, by });
-    this.emit('gate', { kind: decision, seq, from: g!.from, title: g!.title, by });
+    if (!g) throw new Error(`gate yok: #${seq}`);
+    const tag = { gate: seq, cls: g.cls, ...(g.rol ? { rol: g.rol } : {}), ...(g.owner ? { sahip: g.owner } : {}), ...(g.run ? { runSha: runSha(g.run) } : {}) };
+    if (g.approvers) {
+      const ad = by.startsWith('telegram:') ? by.slice('telegram:'.length) : undefined;
+      const r = ad ? roleOf(this.cfg, ad) : by === 'mac' ? roleOf(this.cfg, undefined) : undefined;
+      if (!r || !g.approvers.includes(r)) {
+        const who = g.approvers.length ? g.approvers.join(', ') : 'kimse (onaylayan rol yok)';
+        this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq}: ${ad ?? by} onaylayamaz (yalnız ${who}): ${g.title}`, by, ...tag });
+        this.emit('gateDenied', { seq, from: g.from, title: g.title, by });
+        throw new Error(`bu gate'i yalnız ${who} onaylar`);
+      }
+    }
+    this.gates.decide(seq, decision as 'yes' | 'no', by);
+    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} ${decision === 'yes' ? 'onaylandı' : 'reddedildi'}: ${g.title}`, by, ...tag });
+    this.emit('gate', { kind: decision, seq, from: g.from, title: g.title, by });
     this.emit('change');
     return { ok: true };
   }
@@ -1688,12 +1759,14 @@ export class Hub extends EventEmitter {
       }
       case 'plan_approve': return this.approvePlan(typeof p.seq === 'number' ? p.seq : undefined, by);   // user only
       case 'plan_reject': return this.rejectPlan(typeof p.seq === 'number' ? p.seq : undefined, by);
-      case 'gate_request': return { seq: this.openGate(caller, p.title, p.detail) };   // anyone; from = the caller's identity
+      case 'gate_request': return this.requestGate(caller, p.title, p.detail, { class: p.class, run: p.run });   // anyone; from/owner/rol = the caller's identity
       case 'gate_wait': {
         const t = Math.min(Math.max(Number(p.timeout ?? 300) || 0, 0), 3600);
         const seq = Number(p.seq), decision = await this.gates.wait(seq, t * 1000);
         if (decision === 'pending') this.emit('gate', { kind: 'timeout', seq });
-        return { decision };
+        if (!p.full || decision === 'pending') return { decision };
+        const g = this.gates.decided(seq);   // full: who decided and the command it was about (coban gate --json)
+        return { decision, ...(g?.by ? { by: g.by } : {}), ...(g?.run ? { run: g.run } : {}) };
       }
       case 'gates': return { gates: this.gates.list() };
       case 'gate_cancel': {   // only the gate's own opener withdraws it (gave up waiting): nobody is left to act on a yes

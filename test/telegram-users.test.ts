@@ -310,3 +310,21 @@ test('link --rol: writes the rol (new user or an existing one); invalid rol refu
     `import('${path.join(ROOT, 'src', 'config.ts')}').then((m) => { try { m.saveTelegramUsers([{ ad: 'x', chatId: 1, rol: 'BAD ROL' }]); } catch (e) { console.log('RED', e.message); } })`], { env, encoding: 'utf8' });
   assert.match(r.stdout, /RED geçersiz rol/);
 });
+
+test('hub refuses a gate press (approval rights) → presser gets the reason, nothing is closed, the right one can still decide', async () => {
+  const { hub, api, b } = setup();
+  hub.gateList = [{ seq: 11, from: 'w1', title: 'canlı', detail: '' }];
+  hub.emit('change'); await b.flush();
+  const [mc] = to(api, C), [ms] = to(api, S);
+  const real = hub.handle.bind(hub);
+  hub.handle = async (caller, method, p) => {
+    if (method === 'gate_decide' && p.by === 'telegram:selin') { hub.calls.push([caller, method, p]); throw new Error("bu gate'i yalnız admin onaylar"); }
+    return real(caller, method, p);
+  };
+  await b.onUpdate(press(S, 'g:11:yes', ms.id));
+  assert.equal(api.answers.at(-1)!.text, "⚠️ bu gate'i yalnız admin onaylar");
+  assert.equal(api.edits.length, 0, 'no copy closed, buttons stay');
+  await b.onUpdate(press(C, 'g:11:yes', mc.id));
+  assert.equal(api.answers.at(-1)!.text, '✅ onaylandı');
+  assert.equal(api.edits.length, 2);
+});

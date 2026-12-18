@@ -27,9 +27,12 @@ Agent'ların içinden (veya başka bir terminalden):
                                       ctx görevin içine eklenir (--ctx gibi); files: aynı dosyayı sırasız yazan iki düğüm için uyarı
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
-  coban gate "<başlık>" [--detail-file f] [--timeout sn]
+  coban gate "<başlık>" [--detail-file f] [--timeout sn] [--class c] [--run-json '<argv>'] [--json]
                                       kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; yayın betikleri gibi araçlar kullanır)
                                       çıkış: evet 0 · hayır 1 · zaman aşımı 2 — onayı YALNIZ kullanıcı verir (orkestratör veremez)
+                                      --class: config gateClasses'tan biri (gatePolicy kimin onaylayacağını söyler)
+                                      --run-json: onaylanacak komutun argv'si, JSON dizisi; birebir gösterilir
+                                      --json: {seq, decision, by, run?}
   coban gates                         bekleyen gate'ler
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
@@ -381,27 +384,36 @@ async function main() {
     }
     case 'gate': {
       const title = pos.join(' ').trim();
-      if (!title) { console.error('kullanım: coban gate "<başlık>" [--detail-file f] [--timeout sn]'); process.exit(64); }
+      if (!title) { console.error('kullanım: coban gate "<başlık>" [--detail-file f] [--timeout sn] [--class c] [--run-json \'<argv>\'] [--json]'); process.exit(64); }
       const df = typeof flags['detail-file'] === 'string' ? flags['detail-file'] : undefined;
       const detail = df ? fs.readFileSync(df === '-' ? 0 : df, 'utf8') : '';
       const limit = num(flags.timeout);   // none: wait until the human decides
-      const { seq } = await call('gate_request', { title, detail });
+      const cls = typeof flags.class === 'string' ? flags.class : undefined;
+      let run: unknown;
+      if (typeof flags['run-json'] === 'string') {
+        try { run = JSON.parse(flags['run-json']); } catch { console.error('coban gate: --run-json geçerli bir JSON dizisi değil'); process.exit(64); }
+        if (!Array.isArray(run) || !run.every((a) => typeof a === 'string')) { console.error('coban gate: --run-json bir string dizisi olmalı'); process.exit(64); }
+      } else if (flags['run-json'] !== undefined) { console.error('coban gate: --run-json değer ister'); process.exit(64); }
+      const opened = await call('gate_request', { title, detail, ...(cls ? { class: cls } : {}), ...(run ? { run } : {}) });
+      const seq = opened.seq;
       if (process.stderr.isTTY) console.error(`coban: gate #${seq} açıldı, kullanıcının kararı bekleniyor (arayüzde ^b g)…`);
       const end = limit === undefined ? Infinity : Date.now() + Math.max(0, limit) * 1000;
-      let decision = 'pending';
+      let decision = opened.decision ?? 'pending', by: string | undefined = opened.by;
       const withdraw = () => call('gate_cancel', { seq }).catch(() => {});
       process.once('SIGINT', () => { void withdraw().then(() => process.exit(130)); });
-      do {
+      while (decision === 'pending') {
         const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-        decision = (await call('gate_wait', { seq, timeout: Math.min(left, 300) })).decision;
-      } while (decision === 'pending' && Date.now() < end);
+        const w = await call('gate_wait', { seq, timeout: Math.min(left, 300), full: true });
+        decision = w.decision; by = w.by;
+        if (Date.now() >= end) break;
+      }
       if (decision === 'pending') await withdraw();   // nobody waits on it any more: a later yes must not count
-      print({ seq, decision }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`);
+      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}) }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`);
       process.exit(decision === 'yes' ? 0 : decision === 'no' ? 1 : 2);
     }
     case 'gates': {
       const r = await call('gates', {});
-      return print(r, () => r.gates.length ? r.gates.map((g: any) => `#${g.seq}  ${g.from}  ${one(g.title)}${g.detail ? `  (detay ${g.detail.split('\n').length} satır)` : ''}`).join('\n') : '(bekleyen gate yok)');
+      return print(r, () => r.gates.length ? r.gates.map((g: any) => `#${g.seq}  ${g.from}  ${g.cls && g.cls !== 'normal' ? `[${g.cls}] ` : ''}${one(g.title)}${g.detail ? `  (detay ${g.detail.split('\n').length} satır)` : ''}`).join('\n') : '(bekleyen gate yok)');
     }
     case 'gate-approve': {
       const seq = Number(pos[0]);
