@@ -5,7 +5,7 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
-import { notify, type Notifier } from './notify.ts';
+import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, ruleRegex, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
@@ -33,6 +33,13 @@ const SETTLED: Status[] = ['idle', 'blocked', 'limited', 'error', 'exited'];
 // Claude gets the same through --allowedTools 'Bash(coban:*)' in its cmd. Cursor has no per-run allow flag: its
 // prompts go through `coban approvals` (or add "Shell(coban)" to ~/.cursor/cli-config.json permissions.allow).
 // coban subcommands a worker may run without asking: reading and messaging only.
+// Heartbeat: a timestamp (ms) rewritten every minute while the hub listens; an outside alarm watches it go stale.
+export const HEARTBEAT_FILE = process.env.COBAN_HEARTBEAT || path.join(STATE_DIR, 'kalp');
+const HEARTBEAT_MS = 60_000;
+
+// The phone bridge as the hub sees it (src/telegram.ts Bridge; set by startTelegram while it runs).
+export type HubBridge = { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> };
+
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
 // RPC methods that act on other agents or widen permissions: only the user or the orchestrator may call them.
 const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
@@ -275,7 +282,17 @@ export class Hub extends EventEmitter {
   log: Msg[] = [];
   board: Msg[] = [];                              // shared box: `coban post all`
   gates = new Gates();                            // `coban gate`: pending user-only approvals (src/gate.ts)
-  notifier: Notifier = (t, x) => { notify(this.cfg, t, x); };
+  bridge: HubBridge | null = null;
+  notifyPlatform: NodeJS.Platform = process.platform;
+  // A desktop notification where there is one; otherwise (headless Linux) one line through the bridge to the first
+  // user in telegram.users (config order). No bridge: silent. Config `notify: false` turns both off.
+  notifier: Notifier = (t, x) => {
+    if (canDesktopNotify(this.notifyPlatform)) { desktopNotify(this.cfg, t, x, undefined, this.notifyPlatform); return; }
+    if (this.cfg.notify === false) return;
+    const b = this.bridge, u = b?.users[0];
+    if (!b || !u) return;
+    try { b.sendTo(u, `${t}: ${x}`.replace(/\s+/g, ' ').trim()).catch(() => {}); } catch {}
+  };
   private notifyTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private maybeNotify(a: Agent, s: 'blocked' | 'limited') {
     const k = `${a.id}:${s}`, now = Date.now();
@@ -306,6 +323,18 @@ export class Hub extends EventEmitter {
                                                    // a later non-zero exit doesn't undo that (depDone)
   private msgSeq = 0;
   private server?: net.Server;
+  heartbeatFile = HEARTBEAT_FILE;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+
+  // Atomic (temp file + rename), 0600. A failure never takes the hub down: the stale file is the alarm.
+  private beat() {
+    const f = this.heartbeatFile, tmp = `${f}.${process.pid}.tmp`;
+    try {
+      try { fs.unlinkSync(tmp); } catch {}
+      fs.writeFileSync(tmp, Date.now() + '\n', { mode: 0o600, flag: 'wx' });
+      fs.renameSync(tmp, f);
+    } catch { try { fs.unlinkSync(tmp); } catch {} }
+  }
   // Caller identity comes from a secret, never from a name the caller states: every agent gets its own random token
   // (env COBAN_TOKEN, see spawn). There is NO user secret anywhere an agent could read it (file, env, socket path):
   // 'user' exists only in-process (the TUI calls the hub directly). A socket caller without an agent token is 'anon';
@@ -1620,6 +1649,10 @@ export class Hub extends EventEmitter {
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
     try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} }); } finally { process.umask(old); }
+    this.beat();
+    clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
+    this.heartbeatTimer.unref?.();
   }
 
   shutdown() {
@@ -1627,6 +1660,8 @@ export class Hub extends EventEmitter {
     this.sessionFrozen = true;   // workers closing below are not "finished": the record keeps them for the next session
     clearTimeout(this.resumeTimer);
     this.usagePoller?.stop();
+    clearInterval(this.heartbeatTimer);   // the file stays: going stale is what the alarm watches for
+    this.heartbeatTimer = undefined;
     for (const a of this.agents.values()) this.finalizeCost(a, 'oturum kapandı');
     for (const a of this.agents.values()) a.kill();
     // Only the hub that listened may remove the socket: one that never did (in-process tests) would delete a live coban's.

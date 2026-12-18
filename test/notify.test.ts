@@ -1,21 +1,43 @@
 // Run: node --disable-warning=ExperimentalWarning test/notify.test.ts
-// macOS notification (config-gated, argv-safe) and one-shot takeover of a crashed worker.
+// Desktop notification (config-gated, argv-safe), the Telegram fallback without one, and one-shot takeover of a crashed worker.
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import { Hub } from '../src/hub.ts';
-import { notify } from '../src/notify.ts';
+import { canDesktopNotify, desktopNotify } from '../src/notify.ts';
 import type { Config } from '../src/config.ts';
+
+assert.equal(canDesktopNotify('darwin'), true);
+assert.equal(canDesktopNotify('linux'), false);
 
 delete process.env.COBAN_NO_NOTIFY;
 const calls: any[][] = [];
 const fake: any = (...a: any[]) => { calls.push(a); return { unref() {} }; };
-if (process.platform === 'darwin') {
-  assert.equal(notify({}, 't', 'x"; do shell script "rm"', fake), true);
-  assert.deepEqual(calls[0][1].slice(-2), ['x"; do shell script "rm"', 't'], 'text passed as argv');
-}
-assert.equal(notify({ notify: false }, 't', 'x', fake), false, 'disabled by config');
+assert.equal(desktopNotify({}, 't', 'x"; do shell script "rm"', fake, 'darwin'), true);
+assert.deepEqual(calls[0][1].slice(-2), ['x"; do shell script "rm"', 't'], 'text passed as argv');
+assert.equal(desktopNotify({}, 't', 'x', fake, 'linux'), false, 'no desktop notifications off macOS');
+assert.equal(desktopNotify({ notify: false }, 't', 'x', fake, 'darwin'), false, 'disabled by config');
 process.env.COBAN_NO_NOTIFY = '1';
-assert.equal(notify({}, 't', 'x', fake), false, 'disabled by env');
+assert.equal(desktopNotify({}, 't', 'x', fake, 'darwin'), false, 'disabled by env');
+
+// masaüstü bildirimi yoksa ilk kullanıcıya Telegram (5 dk debounce korunur); köprü yoksa sessiz
+{
+  const users = [{ ad: 'birinci', chatId: 1 }, { ad: 'ikinci', chatId: 2 }];
+  const h = new Hub({ orchestrator: 'o', profiles: [], telegram: { users } });
+  h.notifyPlatform = 'linux';
+  const fa: any = { id: 'w1', profile: { id: 'p' } };
+  (h as any).maybeNotify(fa, 'blocked');   // no bridge yet: silent, no throw
+  const sends: [number, string][] = [];
+  h.bridge = { users, sendTo: async (u: any, text: string) => { sends.push([u.chatId, text]); return 1; } };
+  (h as any).maybeNotify({ ...fa, id: 'w2' }, 'blocked');
+  (h as any).maybeNotify({ ...fa, id: 'w2' }, 'blocked');
+  assert.equal(sends.length, 1, 'once (debounce)');
+  assert.equal(sends[0][0], 1, 'first user only');
+  assert.match(sends[0][1], /w2 izin\/onay bekliyor/);
+  assert.ok(!sends[0][1].includes('\n'), 'one line');
+  h.cfg.notify = false;
+  (h as any).maybeNotify({ ...fa, id: 'w3' }, 'blocked');
+  assert.equal(sends.length, 1, 'notify:false → nothing');
+}
 
 const sh = (s: string) => `sh -c '${s}'`;
 const cfg: Config = {

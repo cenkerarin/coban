@@ -300,3 +300,72 @@ test('always option never offered on phone', async () => {
   const { hub, api, b } = setup(); hub.appr = [{ id: 'w1', profile: 'h2', title: 'Codex', prompt: { ...prompt('K3'), kind: 'menu', options: [{ label: 'Yes', selected: true }, { label: 'Yes, and always allow', selected: false }] } }];
   hub.emit('change'); await b.flush(); assert.ok(!api.sent[0].buttons!.flat().some((x) => /always/i.test(x.text)));
 });
+
+// ── C4: single listener (409) and telegram.enabled ──
+import { pollLoop, TgApi as RealTgApi, TgConflict } from '../src/telegram-api.ts';
+import { startTelegram } from '../src/telegram.ts';
+
+const TOK = '999:SECRETtokenVALUE';
+const conflictFetch = () => {
+  const urls: string[] = [];
+  const f = (async (url: string) => {
+    urls.push(String(url));
+    return new Response(JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' }), { status: 409 });
+  }) as unknown as typeof fetch;
+  return { f, urls };
+};
+class StartHubFake extends FakeHub {
+  posts: [string, string, string][] = [];
+  notes: string[] = [];
+  bridge: any = null;
+  notifier = (_t: string, x: string) => { this.notes.push(x); };
+  post(from: string, to: string, text: string) { this.posts.push([from, to, text]); }
+}
+
+test('getUpdates 409 → TgConflict, token scrubbed', async () => {
+  const { f } = conflictFetch();
+  const err = await new RealTgApi(TOK, f).getUpdates(0, 0).then(() => null, (e) => e);
+  assert.ok(err instanceof TgConflict);
+  assert.match(err.message, /409/);
+  assert.ok(!err.message.includes('SECRET'));
+});
+
+test('pollLoop stops on TgConflict: no retry, onError once', async () => {
+  let n = 0;
+  const errs: number[] = [];
+  const api = { getUpdates: async () => { n++; throw new TgConflict('telegram getUpdates: 409 Conflict'); } };
+  await pollLoop(api, () => {}, new AbortController().signal, async () => {}, (_e, k) => { errs.push(k); });
+  assert.equal(n, 1);
+  assert.deepEqual(errs, [1]);
+});
+
+test('telegram çakışmada durur', async () => {
+  const hub = new StartHubFake();
+  const { f, urls } = conflictFetch();
+  const env = { COBAN_SECRETS: 'env', COBAN_SECRET_COBAN_TELEGRAM_BOT: TOK };
+  const ac = new AbortController();
+  const b = await startTelegram(hub as any, { orchestrator: 'o', profiles: [], telegram: { users: [{ ad: 'a', chatId: CHAT }] } } as any, { env, fetchImpl: f, signal: ac.signal });
+  assert.ok(b);
+  await new Promise((r) => setTimeout(r, 60));
+  ac.abort();
+  assert.equal(urls.filter((u) => u.endsWith('/getUpdates')).length, 1, 'no second getUpdates');
+  const lines = hub.posts.filter((p) => /409/.test(p[2]));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0][2], /köprü kapatıldı/);
+  assert.equal(hub.notes.length, 1, 'notifier once');
+  assert.equal(hub.bridge, null, 'closed bridge no longer used for notices');
+  assert.equal(hub.listenerCount('change'), 0, 'detached from the hub');
+  assert.ok(!JSON.stringify([hub.posts, hub.notes]).includes('SECRET'));
+});
+
+test('enabled:false ise sır okunmaz', async () => {
+  const hub = new StartHubFake();
+  const { f, urls } = conflictFetch();
+  const exec = async () => { throw new Error('secret read'); };
+  const env = { COBAN_SECRETS: 'keychain' };
+  const r = await startTelegram(hub as any, { orchestrator: 'o', profiles: [], telegram: { enabled: false, users: [{ ad: 'a', chatId: CHAT }] } } as any, { exec, env, fetchImpl: f });
+  assert.equal(r, null);
+  assert.equal(urls.length, 0);
+  assert.equal(hub.posts.length, 1);
+  assert.match(hub.posts[0][2], /bu makinede kapalı \(config telegram\.enabled=false\)/);
+});

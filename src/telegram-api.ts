@@ -15,6 +15,10 @@ const who = (chat: any, from: any) => ({
   ...(Number.isSafeInteger(from?.id) ? { fromId: Number(from.id) } : {}),
 });
 
+// getUpdates answered 409: another process (another coban) is long-polling the same bot. Telegram serves one listener
+// per bot, so the bridge stops instead of fighting it. The message is scrubbed of the token like every other error.
+export class TgConflict extends Error {}
+
 export class TgApi {
   private token: string;
   private fetchImpl: typeof fetch;
@@ -44,6 +48,8 @@ export class TgApi {
       throw new Error(this.scrub(`telegram ${method}: ağ hatası (${e?.name === 'TimeoutError' ? 'zaman aşımı' : String(e?.message ?? e)})`));
     }
     if (!res.ok || !data?.ok) {
+      const code = data?.error_code ?? res.status;
+      if (method === 'getUpdates' && Number(code) === 409) throw new TgConflict(this.scrub(`telegram ${method}: 409 ${String(data?.description ?? res.statusText ?? '')}`.trim()));
       throw new Error(this.scrub(`telegram ${method}: ${data?.error_code ?? res.status} ${String(data?.description ?? res.statusText ?? '')}`.trim()));
     }
     return data.result as T;
@@ -92,7 +98,8 @@ const delay = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) 
 });
 
 // Long-poll until `signal` aborts. After a successful getUpdates the offset is the last id + 1 (Telegram then forgets
-// what came before). On failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
+// what came before). A TgConflict (another listener on this bot) ends the loop: onError is told once, no retry.
+// On any other failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
 // skipBacklog: the first successful poll only moves the offset past what is queued (sent while coban was off: a
 // yesterday's "/dur w1" must not run now) and hands nothing to onUpdate.
 export async function pollLoop(
@@ -114,6 +121,7 @@ export async function pollLoop(
       if (signal.aborted) break;
       fails++;
       try { onError?.(e, fails); } catch {}
+      if (e instanceof TgConflict) break;
       await sleep(Math.min(60, 2 ** (fails - 1)) * 1000, signal);
       continue;
     }

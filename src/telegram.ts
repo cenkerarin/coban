@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
-import { pollLoop, TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
 import { TG_AD_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
@@ -108,11 +108,15 @@ export class Bridge extends EventEmitter {
   }
 
   // Listen to the hub and poll Telegram until `signal` aborts. Never throws: Telegram being away only delays messages.
+  // Another listener on the bot (409) ends it for good: the bridge detaches from the hub and emits 'conflict'.
   start(signal: AbortSignal) {
     this.attach();
     this.kick();
     signal.addEventListener('abort', () => this.detach(), { once: true });
-    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => { if (n === 1) this.emit('down', e); }, { skipBacklog: true });
+    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => {
+      if (e instanceof TgConflict) { this.detach(); this.emit('conflict', e); }
+      else if (n === 1) this.emit('down', e);
+    }, { skipBacklog: true });
   }
 
   attach() {
@@ -261,7 +265,7 @@ export class Bridge extends EventEmitter {
 
   // Everything that goes to a phone passes here: redacted, cut, failures swallowed (null). A chat refusing for good
   // is reported to the others once (until it takes a message again); the report itself never triggers another.
-  private async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
+  async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
     const t = clip(redact(text));
     try {
       const id = await this.api.send(u.chatId, t, buttons);
@@ -475,13 +479,15 @@ function tokenProblem(why: 'missing' | 'perms' | 'invalid-name', env: NodeJS.Pro
 }
 
 type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal };
-type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown };
+// bridge/notifier: the hub's (hub.ts); startTelegram sets bridge while it runs, so notices without a desktop go to it.
+type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown; bridge?: { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> } | null; notifier?: (title: string, text: string) => void };
 
 // Starts the bridge when the config has at least one user and the Keychain has the token; else null. Without a
 // `telegram` block it does nothing at all (no Keychain read, no network). Problems become one line in the feed.
 export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {}): Promise<Bridge | null> {
   if (!cfg.telegram) return null;
   const feed = (t: string) => { try { hub.post('coban', 'user', t); } catch {} };
+  if (cfg.telegram.enabled === false) { feed('telegram: bu makinede kapalı (config telegram.enabled=false)'); return null; }
   const users = telegramUsers(cfg);
   if (!users.length) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
   const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
@@ -490,7 +496,16 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
-  b.start(deps.signal ?? new AbortController().signal);
+  b.on('conflict', () => {
+    const t = 'telegram: bot başka bir yerde dinleniyor (409) — köprü kapatıldı; öteki Çoban\'ı kapatıp yeniden başlat';
+    feed(t);
+    try { hub.notifier?.('coban', t); } catch {}   // sending still works (only getUpdates conflicts): a headless hub tells the first user
+    if (hub.bridge === b) hub.bridge = null;
+  });
+  const signal = deps.signal ?? new AbortController().signal;
+  hub.bridge = b;
+  signal.addEventListener('abort', () => { if (hub.bridge === b) hub.bridge = null; }, { once: true });
+  b.start(signal);
   return b;
 }
 
