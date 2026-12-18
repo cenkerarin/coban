@@ -194,3 +194,90 @@ test('doctor: runAs kullanıcısı için workerSocket ve sarmalayıcı denetimi'
   cs = await runDoctor({ configPath: cfgPath, sock: path.join(tmp, 'none') });
   assert.ok(st(cs, 'runAs b').includes('fail'), 'sarmalayıcı çalıştırılamaz');
 });
+
+// ── owner isolation on the worker socket: a runAs worker sees and reaches only its own owner's jobs ──
+const tok = async (h: Hub, id: string) => tokenOf(h, id);
+const call = async (h: Hub, id: string, method: string, params: object = {}) => rpc(WSOCK, { token: await tok(h, id), method, params });
+const setup = async () => {
+  const h = newHub();
+  await h.listenWorker();
+  h.spawn({ profile: 'o', role: 'orchestrator' });
+  const b1 = h.spawn({ profile: 'env', role: 'worker', for: 'b', task: '', cwd: tmp, name: 'b1' });
+  const b2 = h.spawn({ profile: 'env', role: 'worker', for: 'b', task: '', cwd: tmp, name: 'b2' });
+  const c1 = h.spawn({ profile: 'env', role: 'worker', for: 'c', task: '', cwd: tmp, name: 'c1' });
+  const m1 = h.spawn({ profile: 'env', role: 'worker', task: '', cwd: tmp, name: 'm1' });
+  return { h, b1, b2, c1, m1 };
+};
+
+test('sahip yalıtımı: runAs işçisi başka sahibin işçisini read edemez, agents listesinde görmez', async () => {
+  const { h } = await setup();
+  for (const id of ['c1', 'm1']) {
+    const r = await call(h, 'b1', 'read', { id });
+    assert.equal(r.ok, false, id);
+  }
+  assert.equal((await call(h, 'b1', 'read', { id: 'b2' })).ok, true);
+  const ag = await call(h, 'b1', 'agents');
+  assert.equal(ag.ok, true, ag.error);
+  const ids = ag.result.agents.map((a: any) => a.id).sort();
+  assert.deepEqual(ids, ['b1', 'b2', 'orkestra']);
+  assert.ok(!JSON.stringify(ag.result).includes('c1'));
+  const ap = await call(h, 'b1', 'approvals');
+  assert.ok(ap.result.approvals.every((a: any) => a.id.startsWith('b')));
+  h.closeWorker();
+});
+
+test('sahip yalıtımı: send/post başka sahibe ret; orkestra, kendi sahibi ve user:<sahip> olur', async () => {
+  const { h } = await setup();
+  for (const to of ['c1', 'm1', 'user:c']) assert.equal((await call(h, 'b1', 'post', { to, text: 'sizinti' })).ok, false, to);
+  assert.equal((await call(h, 'b1', 'send', { to: 'c1', text: 'sizinti' })).ok, false);
+  assert.ok(!h.log.some((m) => m.text === 'sizinti'));
+  for (const to of ['b2', 'orkestra', 'user:b']) assert.equal((await call(h, 'b1', 'post', { to, text: `ok-${to}` })).ok, true, to);
+  const r = await call(h, 'b1', 'post', { to: 'user', text: 'herkese' });
+  assert.equal(r.ok, true);
+  assert.equal(h.log.find((m) => m.text === 'herkese')!.to, 'user:b', "'user' runAs işçisinde kendi sahibine daralır");
+  // the other direction, on the main socket: another owner's worker can't message a runAs worker either
+  await assert.rejects(h.handle('c1', 'post', { to: 'b1', text: 'ters' }));
+  await assert.rejects(h.handle('c1', 'read', { id: 'b1' }));
+  assert.ok(await h.handle('orkestra', 'post', { to: 'b1', text: 'orkestradan' }));
+  h.closeWorker();
+});
+
+test('sahip yalıtımı: ortak kutu sahibe göre süzülür', async () => {
+  const { h } = await setup();
+  await h.handle('c1', 'post', { to: 'all', text: 'c-notu' });
+  await h.handle('m1', 'post', { to: 'all', text: 'm-notu' });
+  await h.handle('orkestra', 'post', { to: 'all', text: 'orkestra-notu' });
+  assert.equal((await call(h, 'b1', 'post', { to: 'all', text: 'b-notu' })).ok, true);
+  const texts = (r: any) => [...(r.result.board ?? [])].map((m: any) => m.text);
+  const b2 = texts(await call(h, 'b2', 'inbox'));
+  assert.deepEqual(b2.sort(), ['b-notu', 'orkestra-notu']);
+  assert.deepEqual(texts(await call(h, 'b1', 'board')).sort(), ['b-notu', 'orkestra-notu']);
+  const c1 = texts({ result: await h.handle('c1', 'inbox', {}) });
+  assert.ok(!c1.includes('b-notu') && c1.includes('m-notu'), 'runAs notu başka sahibe gitmez');
+  assert.ok(((await h.handle('user', 'board', { limit: 50 })) as any).board.some((m: any) => m.text === 'b-notu'), 'kullanıcı hepsini görür');
+  h.closeWorker();
+});
+
+test('sahip yalıtımı: log, history, wait, gates yalnız kendi sahibi; diğer okuma yöntemleri kapalı', async () => {
+  const { h } = await setup();
+  await h.handle('c1', 'post', { to: 'orkestra', text: 'c-gizli' });
+  await call(h, 'b1', 'post', { to: 'orkestra', text: 'b-acik' });
+  const log = await call(h, 'b2', 'log', { limit: 500 });
+  assert.ok(log.result.messages.some((m: any) => m.text === 'b-acik'));
+  assert.ok(!log.result.messages.some((m: any) => m.text === 'c-gizli'));
+  const hist = await call(h, 'b2', 'history', { limit: 500 });
+  assert.equal(hist.ok, true, hist.error);
+  assert.ok(hist.result.history.some((e: any) => e.text === 'b-acik'));
+  assert.ok(hist.result.history.every((e: any) => e.sahip === 'b'));
+  assert.equal((await call(h, 'b1', 'wait', { ids: ['c1'], timeout: 1 })).ok, false);
+  const w = await call(h, 'b1', 'wait', { timeout: 1 });
+  assert.ok(!JSON.stringify(w.result).match(/c1|m1/), JSON.stringify(w.result));
+  const gc = h.openGate('c1', 'c-kapisi', '');
+  const gb = await call(h, 'b1', 'gate_request', { title: 'b-kapisi' });
+  assert.equal(gb.ok, true);
+  const gl = await call(h, 'b2', 'gates');
+  assert.deepEqual(gl.result.gates.map((g: any) => g.title), ['b-kapisi']);
+  assert.equal((await call(h, 'b1', 'gate_wait', { seq: gc, timeout: 0 })).ok, false);
+  for (const m of ['cost', 'rules', 'plan_show', 'bilinmeyen']) assert.equal((await call(h, 'b1', m)).ok, false, m);
+  h.closeWorker();
+});

@@ -87,6 +87,9 @@ const SLASH_CMD = /^\s*\/[a-z][\w:-]*(?:[ \t][^\n]*)?\s*$/i;
 const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 // runAs (a TelegramUser's wrapper, another OS user): coban never runs git, verify or a merge as itself in such a job's
 // directory (the files there belong to that user and could make coban's own identity run their code).
+// What the worker socket serves (anything else is refused there): messaging and reading, each narrowed to the caller's
+// own owner in Hub.handleWorker.
+const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage']);
 export const RUNAS_RED = 'bu kullanıcının işinde Çoban kendi kimliğiyle komut çalıştırmaz (runAs)';
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
@@ -360,6 +363,11 @@ export class Hub extends EventEmitter {
   private runAsTokens = new Set<string>();          // tokens of runAs workers: the only ones the worker socket accepts
   private runAsAgents = new WeakSet<Agent>();       // workers started through a runAs wrapper (another OS user)
   private workerServer?: net.Server;
+  // Owner isolation for runAs workers: per message, whose jobs it concerns (sender's and addressee's owner), whether it
+  // comes from the user/coban/orchestrator (pub) and the owner of the runAs worker that sent it; per gate a runAs
+  // worker opened, its owner.
+  private msgScope = new WeakMap<Msg, { owners: string[]; pub: boolean; runAs?: string }>();
+  private gateOwner = new Map<number, string>();
   private workerSockPath?: string;
   confirmUI = false;                               // set by the TUI: it shows `confirms` and answers them
   confirmMs = 120_000;                             // an unanswered confirmation is refused after this
@@ -985,11 +993,14 @@ export class Hub extends EventEmitter {
     // "user:<ad>": the TUI and only that person's Telegram (the bridge reads m.to); "user": everyone.
     const toUser = to === 'user' || to.startsWith('user:');
     if (to.startsWith('user:') && !TG_AD_RE.test(to.slice(5))) throw new Error(`geçersiz kullanıcı: ${to} (user:<ad>, ad küçük harf/rakam/-)`);
+    if (!toUser && to !== 'all' && this.crossOwner(from, to)) throw new Error(`${to}: başka sahibin işi (runAs yalıtımı)`);
     if (from === 'user' && to && to === this.orchestratorId) {
       const ad = /^\[([a-z0-9-]{1,20})\] /.exec(text)?.[1];
       if (ad && telegramUsers(this.cfg).some((u) => u.ad === ad)) this.sonAd = { ad, at: Date.now(), warned: false };
     }
     const m: Msg = { id: ++this.msgSeq, from, to, text, ts: Date.now(), delivered: false };
+    const owners = [this.agents.get(from)?.owner, to.startsWith('user:') ? to.slice(5) : this.agents.get(to)?.owner].filter((x): x is string => !!x);
+    this.msgScope.set(m, { owners, pub: from === 'user' || from === 'coban' || (!!this.orchestratorId && from === this.orchestratorId), ...(this.isRunAs(from) ? { runAs: this.agents.get(from)!.owner } : {}) });
     this.log.push(m);
     if (this.log.length > 500) this.log.shift();
     this.record({ ts: m.ts, kind: 'msg', id: from, to, text });
@@ -1036,7 +1047,7 @@ export class Hub extends EventEmitter {
   boardUnread(id: string): number {
     const since = this.boardSeen.get(id) ?? 0;
     let n = 0;
-    for (const m of this.board) if (m.id > since && m.from !== id) n++;
+    for (const m of this.board) if (m.id > since && m.from !== id && this.boardVisible(m, id)) n++;
     return n;
   }
 
@@ -1050,10 +1061,30 @@ export class Hub extends EventEmitter {
 
   takeBoard(id: string): Msg[] {
     const since = this.boardSeen.get(id) ?? 0;
-    const fresh = this.board.filter((m) => m.id > since && m.from !== id);
+    const fresh = this.board.filter((m) => m.id > since && m.from !== id && this.boardVisible(m, id));
     if (this.board.length) this.boardSeen.set(id, this.board[this.board.length - 1].id);
     if (fresh.length) queueMicrotask(() => this.emit('change'));
     return fresh;
+  }
+
+  private isRunAs(id: string): boolean { const a = this.agents.get(id); return !!a && this.runAsAgents.has(a); }
+
+  // Two agents of different owners where either runs as another OS user (runAs): they may not message or read each
+  // other. The orchestrator, the user and coban are not agents of an owner and stay outside this rule.
+  private crossOwner(from: string, to: string): boolean {
+    if (from === to || !this.agents.has(from) || !this.agents.has(to)) return false;
+    if (this.orchestratorId && (from === this.orchestratorId || to === this.orchestratorId)) return false;
+    if (!this.isRunAs(from) && !this.isRunAs(to)) return false;
+    return this.agents.get(from)!.owner !== this.agents.get(to)!.owner;
+  }
+
+  // Shared box by owner: a runAs worker sees only notes of its own owner's runAs workers and of the user, coban and
+  // the orchestrator; its own notes reach only its owner's agents (and the user / orchestrator, who see everything).
+  private boardVisible(m: Msg, viewer: string): boolean {
+    if (viewer === 'user' || (!!this.orchestratorId && viewer === this.orchestratorId)) return true;
+    const s = this.msgScope.get(m), a = this.agents.get(viewer);
+    if (a && this.runAsAgents.has(a)) return !!s && (s.pub || s.runAs === a.owner);
+    return !s?.runAs || s.runAs === a?.owner;
   }
 
   private mirrorBoard(m: Msg) {
@@ -1076,10 +1107,11 @@ export class Hub extends EventEmitter {
   }
 
   // Resolve once any watched agent settles (and the caller hasn't seen that yet) or the caller gets mail.
-  wait(caller: string, ids: string[], timeoutS: number): Promise<object> {
+  // vis: which agents the caller may see at all (worker socket: its own owner's and the orchestrator).
+  wait(caller: string, ids: string[], timeoutS: number, vis: (id: string) => boolean = () => true): Promise<object> {
     const seen = this.seen.get(caller) ?? new Map<string, number>();
     this.seen.set(caller, seen);
-    const watched = () => (ids.length ? ids : this.order.filter((x) => x !== caller));
+    const watched = () => (ids.length ? ids : this.order.filter((x) => x !== caller && vis(x)));
     const check = () => {
       const settled = watched()
         .map((id) => this.agents.get(id))
@@ -1099,7 +1131,7 @@ export class Hub extends EventEmitter {
       const now = check();
       if (now) return resolve(now);
       const onChange = () => { const r = check(); if (r) { done(); resolve(r); } };
-      const timer = setTimeout(() => { done(); resolve({ timeout: true, agents: this.list() }); }, timeoutS * 1000);
+      const timer = setTimeout(() => { done(); resolve({ timeout: true, agents: this.list().filter((x) => vis(x.id)) }); }, timeoutS * 1000);
       const done = () => { clearTimeout(timer); this.off('change', onChange); };
       this.on('change', onChange);
     });
@@ -1402,7 +1434,8 @@ export class Hub extends EventEmitter {
   // An entry about an agent with a role carries it (spawn, decisions, the TUI's feed lines).
   record(e: HistoryEntry) {
     const a = this.agents.get(e.id), rol = e.rol ?? (a ? this.roles.get(a) : undefined);
-    appendHistory(rol ? { ...e, rol } : e);
+    const sahip = e.sahip ?? a?.owner ?? (e.to?.startsWith('user:') ? e.to.slice(5) : e.to ? this.agents.get(e.to)?.owner : undefined);
+    appendHistory({ ...e, ...(rol ? { rol } : {}), ...(sahip ? { sahip } : {}) });
   }
   private roles = new WeakMap<Agent, string>();   // COBAN_ROL each agent started with (roleOf at spawn)
 
@@ -1584,6 +1617,7 @@ export class Hub extends EventEmitter {
       case 'send':
       case 'post': return { ok: true, id: this.post(caller, p.to, p.text).id };
       case 'read': {
+        if (this.crossOwner(caller, p.id)) throw new Error(`${p.id}: başka sahibin işi (runAs yalıtımı)`);
         const a = this.get(p.id);
         const n = p.lines ?? 20;
         const screen = p.raw ? a.screenText(n, !!p.scrollback) : compactScreen(a.screenText(n * 3, !!p.scrollback), n);
@@ -1600,7 +1634,7 @@ export class Hub extends EventEmitter {
         board: this.takeBoard(caller).map(({ from, text, ts }) => ({ from, text, ts })),
       };
       case 'board': {
-        const r = { board: this.board.slice(-(p.limit ?? 20)).map(({ from, text, ts }) => ({ from, text, ts })) };
+        const r = { board: this.board.filter((m) => this.boardVisible(m, caller)).slice(-(p.limit ?? 20)).map(({ from, text, ts }) => ({ from, text, ts })) };
         this.markBoardRead(caller);
         return r;
       }
@@ -1727,10 +1761,50 @@ export class Hub extends EventEmitter {
     return id;
   }
 
-  async handleWorker(token: unknown, method: unknown, p: any): Promise<unknown> {
+  // Everything here is narrowed to the caller's owner: other owners' agents, messages, history entries and gates are
+  // neither shown nor reachable (the orchestrator, the user and coban stay reachable: they coordinate every job).
+  async handleWorker(token: unknown, method: unknown, params: any): Promise<unknown> {
     const caller = this.workerCallerFor(token);
-    if (typeof method !== 'string' || USER_ONLY.has(method) || PRIVILEGED.has(method)) throw new Error(`işçi soketi: ${String(method)} izinli değil`);
-    return this.handle(caller, method, p && typeof p === 'object' ? p : {});
+    if (typeof method !== 'string' || !WORKER_SOCKET_METHODS.has(method) || USER_ONLY.has(method) || PRIVILEGED.has(method)) throw new Error(`işçi soketi: ${String(method)} izinli değil`);
+    const p = params && typeof params === 'object' ? params : {};
+    const owner = this.agents.get(caller)!.owner!;   // runAs needs an owner (runAsOf)
+    const orch = this.orchestratorId;
+    const mine = (id: unknown) => typeof id === 'string' && (this.agents.get(id)?.owner === owner || this.queue.some((j) => j.id === id && j.spawn.for === owner));
+    const seen = (id: string) => mine(id) || id === orch;
+    const deny = (what: unknown) => { throw new Error(`işçi soketi: ${String(what)} başka sahibin (runAs yalıtımı)`); };
+    switch (method) {
+      case 'post': case 'send': {
+        let to = String(p.to ?? '');
+        if (to === 'user') to = `user:${owner}`;   // 'user' would reach every person's phone
+        if (to.startsWith('user:') ? to !== `user:${owner}` : to !== 'all' && to !== orch && !mine(to)) deny(to);
+        return this.handle(caller, method, { ...p, to });
+      }
+      case 'read': if (!mine(p.id)) deny(p.id); return this.handle(caller, method, p);
+      case 'agents': {
+        const r = await this.handle(caller, method, p) as any;
+        return { ...r, agents: r.agents.filter((a: any) => seen(a.id)).map((a: any) => (a.id === orch ? { id: a.id, role: a.role, status: a.status } : a)),
+          queued: r.queued.filter((j: any) => j.for === owner) };
+      }
+      case 'wait': {
+        const ids: string[] = Array.isArray(p.ids) ? p.ids.map(String) : [];
+        for (const id of ids) if (!seen(id)) deny(id);
+        return this.wait(caller, ids, p.timeout ?? 300, seen);
+      }
+      case 'log': {
+        const mineMsg = (m: Msg) => (m.to === 'all' ? this.boardVisible(m, caller) : !!this.msgScope.get(m)?.owners.includes(owner));
+        return { messages: this.log.filter(mineMsg).slice(-(Number(p.limit) || 30)) };
+      }
+      case 'history': return { history: readHistory(5000).filter((e) => e.sahip === owner).slice(-(Number(p.limit) || 50)) };
+      case 'approvals': return { approvals: this.approvals().filter((a) => mine(a.id)) };
+      case 'gates': return { gates: this.gates.list().filter((g) => this.gateOwner.get(g.seq) === owner) };
+      case 'gate_request': {
+        const r = await this.handle(caller, method, p) as { seq: number };
+        this.gateOwner.set(r.seq, owner);
+        return r;
+      }
+      case 'gate_wait': if (this.gateOwner.get(Number(p.seq)) !== owner) deny(`gate #${p.seq}`); return this.handle(caller, method, p);
+      default: return this.handle(caller, method, p);   // inbox (own mail, board by owner), board (by owner), usage, gate_cancel (opener only)
+    }
   }
 
   listenWorker(): Promise<void> {
