@@ -403,14 +403,21 @@ async function main() {
       let decision = opened.decision ?? 'pending', by: string | undefined = opened.by;
       const withdraw = () => call('gate_cancel', { seq }).catch(() => {});
       process.once('SIGINT', () => { void withdraw().then(() => process.exit(130)); });
-      while (decision === 'pending') {
+      // A yes on a gate coban runs itself (gateRun: a runAs owner's command) comes with the execution: gate_wait's
+      // `run` is then { pending: true } while it runs and { code, out } after (otherwise it is the argv). Wait for it.
+      let result: { pending?: true; code?: number | null; out?: string } | undefined;
+      let ask = opened.decision === 'yes' && !!run;   // an automatic yes: ask once whether coban runs it
+      while (decision === 'pending' || (decision === 'yes' && result?.pending) || ask) {
+        ask = false;
         const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
         const w = await call('gate_wait', { seq, timeout: Math.min(left, 300), full: true });
-        decision = w.decision; by = w.by;
+        decision = w.decision; by = w.by ?? by;
+        if (w.run && !Array.isArray(w.run)) result = w.run;
         if (Date.now() >= end) break;
       }
       if (decision === 'pending') await withdraw();   // nobody waits on it any more: a later yes must not count
-      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}) }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`);
+      const ran = !result ? '' : result.pending ? '\nyürütülüyor (sonuç henüz yok)' : `\nçalıştırıldı: ${result.code === null ? 'öldürüldü/başlatılamadı' : `çıkış ${result.code}`}${result.out ? `\n${result.out.trimEnd()}` : ''}`;
+      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}), ...(result ? { result } : {}) }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}${ran}`);
       process.exit(decision === 'yes' ? 0 : decision === 'no' ? 1 : 2);
     }
     case 'gates': {
