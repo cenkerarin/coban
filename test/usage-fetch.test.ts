@@ -11,7 +11,7 @@ const tmp = (p = 'coban-usefix-') => fs.mkdtempSync(path.join(os.tmpdir(), p));
 process.env.COBAN_USAGE_CALIB = path.join(tmp(), 'usage-calib.json');   // never the user's ~/.coban file
 
 const { accountKey, profileUsage, pctLabel, sortUsage, SERVER_MAX_AGE, DEFAULT_LIMIT_5H } = await import('../src/usage.ts');
-const { UsagePoller, credentialService, readToken, USAGE_URL } = await import('../src/usage-fetch.ts');
+const { UsagePoller, credentialService, credentialsFile, readToken, whyMissing, USAGE_URL } = await import('../src/usage-fetch.ts');
 
 const iso = (t: number) => new Date(t).toISOString();
 const TOKEN = 'sk-ant-oat01-' + 'Zx9Qw8Er7Ty6Ui5Op4As3Df2Gh1Jk0LzXcVbNm-SECRETTOKEN_abc123';
@@ -102,17 +102,18 @@ test('credential never appears in logs or errors', async () => {
   } finally {
     console.log = orig.log; console.error = orig.error; console.warn = orig.warn; (process.stderr as any).write = orig.write;
   }
+  const MAC = { platform: 'darwin' as const, readFile: () => { throw new Error('darwin reads no file'); } };
   // keychain: only a read (`security find-generic-password`), an expired login counts as unknown and is never refreshed
   const cmds: string[][] = [];
   const exec = (expiresAt: number) => async (file: string, args: string[]) => { cmds.push([file, ...args]); return JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, refreshToken: 'r-' + TOKEN, expiresAt } }); };
-  assert.deepEqual(await readToken(p, now, exec(now + 3600_000)), { token: TOKEN });
-  assert.deepEqual(await readToken(p, now, exec(now - 1000)), { token: null, why: 'expired' }, 'expired → unknown, but told apart');
-  assert.ok(cmds.every((c) => c[0] === 'security' && c[1] === 'find-generic-password'), 'read only');
-  const thrown = await readToken(p, now, async () => { throw new Error(`security: ${TOKEN}`); });
+  assert.deepEqual(await readToken(p, now, exec(now + 3600_000), MAC), { token: TOKEN });
+  assert.deepEqual(await readToken(p, now, exec(now - 1000), MAC), { token: null, why: 'expired' }, 'expired → unknown, but told apart');
+  assert.ok(cmds.length === 2 && cmds.every((c) => c[0] === 'security' && c[1] === 'find-generic-password'), 'read only');
+  const thrown = await readToken(p, now, async () => { throw new Error(`security: ${TOKEN}`); }, MAC);
   assert.deepEqual(thrown, { token: null, why: 'missing' });
   assert.ok(!JSON.stringify(thrown).includes('SECRETTOKEN'));
-  assert.deepEqual(await readToken(p, now, async () => JSON.stringify({ claudeAiOauth: {} })), { token: null, why: 'missing' });
-  assert.deepEqual(await readToken(p, now, async () => 'not json'), { token: null, why: 'missing' });
+  assert.deepEqual(await readToken(p, now, async () => JSON.stringify({ claudeAiOauth: {} }), MAC), { token: null, why: 'missing' });
+  assert.deepEqual(await readToken(p, now, async () => 'not json', MAC), { token: null, why: 'missing' });
 });
 
 test('fetch failure backs off and keeps last known with age', async () => {
@@ -231,4 +232,75 @@ test('unknown weekly % on a Claude account is not counted as 0', () => {
   assert.deepEqual(sortUsage([noWeek, week30]).map((x) => x.profileId), ['w30', 'nw']);
   const week70 = { ...base, profileId: 'w70', pct7d: 0.7 };
   assert.deepEqual(sortUsage([week70, noWeek]).map((x) => x.profileId), ['nw', 'w70']);
+});
+
+// Systems without a Keychain: the login is read (only read) from <CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json.
+test('credentialsFile: config dir, else ~/.claude', () => {
+  assert.equal(credentialsFile('/x/.claude-h1', '/home/u'), path.join('/x/.claude-h1', '.credentials.json'));
+  assert.equal(credentialsFile(undefined, '/home/u'), path.join('/home/u', '.claude', '.credentials.json'));
+  assert.equal(credentialsFile(undefined), path.join(os.homedir(), '.claude', '.credentials.json'));
+});
+
+test('non-darwin: token from .credentials.json, read only, security never run', async () => {
+  const now = Date.now();
+  const noExec = async () => { throw new Error('security must not run off darwin'); };
+  let execCalls = 0;
+  const countingExec = async (..._a: any[]) => { execCalls++; return ''; };
+  const files = new Map<string, string>();
+  const reads: string[] = [];
+  const readFile = (f: string) => { reads.push(f); const v = files.get(f); if (v === undefined) throw new Error(`ENOENT ${f}`); return v; };
+  const o = { platform: 'linux' as const, readFile };
+  const cred = (expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, refreshToken: 'r-' + TOKEN, expiresAt } });
+  const dir = '/srv/u/.claude-h1';
+  const p = { id: 'h1', title: 'H1', cmd: 'claude', env: { CLAUDE_CONFIG_DIR: dir } };
+  // CLAUDE_CONFIG_DIR/.credentials.json
+  files.set(path.join(dir, '.credentials.json'), cred(now + 3_600_000));
+  assert.deepEqual(await readToken(p, now, countingExec, o), { token: TOKEN });
+  assert.deepEqual(reads, [path.join(dir, '.credentials.json')]);
+  // no config dir → ~/.claude/.credentials.json
+  const def = { id: 'd', title: 'D', cmd: 'claude' };
+  files.set(credentialsFile(undefined), cred(now + 3_600_000));
+  assert.deepEqual(await readToken(def, now, countingExec, o), { token: TOKEN });
+  assert.equal(reads.at(-1), path.join(os.homedir(), '.claude', '.credentials.json'));
+  // expired → expired (not refreshed); missing file / broken JSON / no token → missing
+  files.set(path.join(dir, '.credentials.json'), cred(now - 1000));
+  assert.deepEqual(await readToken(p, now, countingExec, o), { token: null, why: 'expired' });
+  files.delete(path.join(dir, '.credentials.json'));
+  const gone = await readToken(p, now, countingExec, o);
+  assert.deepEqual(gone, { token: null, why: 'missing' });
+  files.set(path.join(dir, '.credentials.json'), '{not json ' + TOKEN);
+  const broken = await readToken(p, now, countingExec, o);
+  assert.deepEqual(broken, { token: null, why: 'missing' });
+  assert.ok(!JSON.stringify(broken).includes('SECRETTOKEN'));
+  files.set(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: {} }));
+  assert.deepEqual(await readToken(p, now, countingExec, o), { token: null, why: 'missing' });
+  assert.equal(execCalls, 0, 'security never called off darwin');
+  assert.deepEqual(await readToken(p, now, noExec, { platform: 'freebsd', readFile: () => cred(now + 3_600_000) }), { token: TOKEN });
+});
+
+test('non-darwin: no write to the credentials file (only the injected read touches fs)', async () => {
+  const now = Date.now();
+  const d = tmp();
+  const f = path.join(d, '.credentials.json');
+  const content = JSON.stringify({ claudeAiOauth: { accessToken: TOKEN, expiresAt: now - 1000 } });
+  fs.writeFileSync(f, content, { mode: 0o600 });
+  const before = fs.statSync(f).mtimeMs;
+  const p = { id: 'w', title: 'W', cmd: 'claude', env: { CLAUDE_CONFIG_DIR: d } };
+  const spied = ['writeFileSync', 'writeFile', 'appendFileSync', 'renameSync', 'openSync', 'readFileSync', 'unlinkSync', 'rmSync'] as const;
+  const orig: Record<string, any> = {};
+  const touched: string[] = [];
+  for (const k of spied) { orig[k] = (fs as any)[k]; (fs as any)[k] = (...a: any[]) => { touched.push(k); return orig[k](...a); }; }
+  let r;
+  try {
+    r = await readToken(p, now, async () => { throw new Error('no exec'); }, { platform: 'linux', readFile: (x) => orig.readFileSync(x, 'utf8') });
+  } finally { for (const k of spied) (fs as any)[k] = orig[k]; }
+  assert.deepEqual(r, { token: null, why: 'expired' });
+  assert.deepEqual(touched, [], 'no fs call besides the injected reader');
+  assert.equal(fs.readFileSync(f, 'utf8'), content);
+  assert.equal(fs.statSync(f).mtimeMs, before);
+});
+
+test('whyMissing names the platform\'s store', () => {
+  assert.equal(whyMissing('darwin'), 'giriş yok / Keychain okunamadı');
+  assert.equal(whyMissing('linux'), 'giriş yok / .credentials.json okunamadı');
 });

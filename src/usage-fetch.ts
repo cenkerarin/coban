@@ -6,13 +6,18 @@
 // opens /usage, so that cache is often days old. Claude Code has no side-effect-free command that refreshes it, so
 // Coban makes the same read-only call.
 //
-// The credential: read from the Keychain right before each call (`security find-generic-password`, read only), held
-// in memory for that call alone, sent only to api.anthropic.com, never logged or put into an error. An expired token
+// The credential: read right before each call, held in memory for that call alone, sent only to api.anthropic.com, never logged or put into an error. An expired token
 // is NOT refreshed (that would rotate Claude Code's own login): the account just stays "unknown" until Claude Code
 // itself renews it.
+//
+// Where it is read from: on macOS the Keychain (`security find-generic-password`, read only); on systems without a
+// Keychain Claude Code keeps the same JSON in <CLAUDE_CONFIG_DIR or ~/.claude>/.credentials.json, which is only read,
+// never written.
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import type { Profile } from './config.ts';
 import { redact } from './redact.ts';
 import { accountKey, isClaude, parseServerUsage, setFetched, type ServerUsage } from './usage.ts';
@@ -22,10 +27,12 @@ const INTERVAL_MS = 5 * 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const TIMEOUT_MS = 10_000;
 const EXPIRY_SLACK_MS = 60_000;   // a token this close to expiry counts as expired
-// No token (or an expired one) is a local Keychain read, not a server error: no backoff, just look again soon. With the
+// No token (or an expired one) is a local credential read, not a server error: no backoff, just look again soon. With the
 // hub's 20 s tick this means a renewed token is seen within a minute.
 const NO_TOKEN_RECHECK_MS = 40_000;
-const WHY_MISSING = 'giriş yok / Keychain okunamadı';
+export function whyMissing(platform: NodeJS.Platform = process.platform): string {
+  return platform === 'darwin' ? 'giriş yok / Keychain okunamadı' : 'giriş yok / .credentials.json okunamadı';
+}
 const WHY_EXPIRED = 'token süresi dolmuş; hesapta Claude Code çalışınca yenilenir';
 
 export type Exec = (file: string, args: string[]) => Promise<string>;
@@ -38,17 +45,27 @@ export function credentialService(configDir: string | undefined): string {
   return 'Claude Code-credentials-' + crypto.createHash('sha256').update(configDir).digest('hex').slice(0, 8);
 }
 
+// Where Claude Code keeps the login on systems without a Keychain.
+export function credentialsFile(configDir: string | undefined, home = os.homedir()): string {
+  return configDir ? path.join(configDir, '.credentials.json') : path.join(home, '.claude', '.credentials.json');
+}
+
 // The profile's OAuth access token, or why there is none: 'missing' (no entry, unreadable, no token in it) or
 // 'expired' (a login is there but its access token ran out; Claude Code renews it when it next runs). Never throws,
 // never says why in a way that could carry the secret.
 export type TokenRead = { token: string } | { token: null; why: 'missing' | 'expired' };
-export async function readToken(p: Profile, now = Date.now(), exec: Exec = defaultExec): Promise<TokenRead> {
+export type ReadTokenOpts = { platform?: NodeJS.Platform; readFile?: (f: string) => string };
+const defaultReadFile = (f: string) => fs.readFileSync(f, 'utf8');
+export async function readToken(p: Profile, now = Date.now(), exec: Exec = defaultExec, o: ReadTokenOpts = {}): Promise<TokenRead> {
   try {
-    const out = await exec('security', ['find-generic-password', '-a', os.userInfo().username, '-w', '-s', credentialService(p.env?.CLAUDE_CONFIG_DIR)]);
-    const o = JSON.parse(out)?.claudeAiOauth;
-    const tok = o?.accessToken;
+    const dir = p.env?.CLAUDE_CONFIG_DIR;
+    const out = (o.platform ?? process.platform) === 'darwin'
+      ? await exec('security', ['find-generic-password', '-a', os.userInfo().username, '-w', '-s', credentialService(dir)])
+      : (o.readFile ?? defaultReadFile)(credentialsFile(dir));
+    const c = JSON.parse(out)?.claudeAiOauth;
+    const tok = c?.accessToken;
     if (typeof tok !== 'string' || !tok) return { token: null, why: 'missing' };
-    if (typeof o.expiresAt === 'number' && o.expiresAt - EXPIRY_SLACK_MS <= now) return { token: null, why: 'expired' };
+    if (typeof c.expiresAt === 'number' && c.expiresAt - EXPIRY_SLACK_MS <= now) return { token: null, why: 'expired' };
     return { token: tok };
   } catch { return { token: null, why: 'missing' }; }
 }
@@ -120,7 +137,7 @@ export class UsagePoller {
     try {
       const r = await (this.o.readToken ?? ((q, n) => readToken(q, n)))(p, now);
       let token: string | null = typeof r === 'string' ? r : r?.token ?? null;
-      if (!token) { this.noToken(p, k, s, now, r && typeof r === 'object' && 'why' in r && r.why === 'expired' ? WHY_EXPIRED : WHY_MISSING); return; }
+      if (!token) { this.noToken(p, k, s, now, r && typeof r === 'object' && 'why' in r && r.why === 'expired' ? WHY_EXPIRED : whyMissing()); return; }
       try {
         const v = await fetchUsage(token, this.o.fetch ?? (globalThis.fetch as FetchFn), now);
         token = null;
