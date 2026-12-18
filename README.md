@@ -177,7 +177,8 @@ Config: `"notify": false` turns it off, `"notifyDelay": 30` changes the delay (s
 Optional and off by default: with it, coban sends what needs you to Telegram, and you answer from the phone. Several
 people can be linked, each in their own private chat with the bot, all with the same rights.
 The bot long-polls Telegram (no open port on the Mac); it runs inside the coban window's process, so it only answers
-while coban is open (messages sent while it was closed are dropped, never replayed).
+while coban is open (messages sent while it was closed are dropped, never replayed, unless an
+[external update source](#external-update-source-telegramsource) keeps them).
 
 **Setup (once, by you):**
 
@@ -573,6 +574,87 @@ WantedBy=multi-user.target
 
 `systemctl enable --now coban`. `PATH` in the unit must reach `coban`, `claude` and `codex` (add
 `Environment=PATH=…` if they live under a user-installed node).
+
+## External update source (`telegram.source`)
+
+By default the bridge long-polls Telegram itself. With `telegram.source` it runs a command of yours instead and takes
+Telegram updates from it, so they can come from anywhere (a queue, a relay, another machine) while coban was closed or
+the machine was off; coban doesn't know or care where.
+
+```json
+{
+  "telegram": {
+    "users": [{ "ad": "alice", "chatId": 111111111 }],
+    "source": { "cmd": ["/usr/local/bin/my-queue-reader"], "maxAgeSec": 900 }
+  }
+}
+```
+
+`cmd` is an argv: a non-empty list of strings whose first item is an absolute path. It runs without a shell, with
+coban's environment. `maxAgeSec` is 60–86400 (default 900). A bad `source` refuses the whole config. Without `source`
+nothing changes: the bridge polls as before and drops what was sent while it was closed.
+
+**Line protocol.** One JSON object per line, both ways:
+
+- command → coban (stdout): `{"ack": "<opaque string, 1–2048 chars>", "update": <a Telegram Update object>}`
+- coban → command (stdin): `{"ack": "<the same string>"}`
+
+coban writes the ack only **after** the update was handled; the command should delete the update from wherever it
+keeps it only then. An update never acked (coban stopped, crashed, or paused before handling it) stays with the
+command and comes again: delivery is **at least once**. Updates are handled one at a time, in order.
+
+**Filters.** Each line goes through these before it is handled; every case below is acked, so it won't come back:
+
+- *Duplicates:* an `update_id` seen among the last 2000 is acked and not handled again.
+- *Age:* a message older than `maxAgeSec` is not handled; the sender (only a linked person) gets
+  `⏳ <n> dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz.` A button press on a message sent before this coban
+  started is refused the same way, since gate and plan numbers start again with each run.
+- *Unusable lines:* not JSON, no `update`, or longer than 1 MB: dropped (and acked if they carry an `ack`), with one
+  line in the log that never contains the content.
+
+If the command exits, coban starts it again after `min(60, 2^(n-1))` seconds (`n` = exits in a row; a handled update
+resets it). Its stderr is redacted and logged, at most 10 lines a minute. On shutdown it gets `SIGTERM`, then `SIGKILL`
+after 5 s.
+
+**Webhooks.** Only one consumer can read a bot's updates. If the updates reach your command through a Telegram
+webhook, `getUpdates` answers `409` while the webhook is set: a coban without `source` on another machine stops its
+bridge, and `coban telegram link` (which reads the last chat with `getUpdates`) does not work. Link people before you
+set the webhook, or remove it while you link.
+
+## Idle state (`coban idle`, `quiesce`, `resume`)
+
+Something outside coban (a timer, a shutdown script) may want to know whether coban is busy before stopping the
+machine. coban only answers; whether and when to stop is not its decision.
+
+```sh
+coban idle [--json]          # exit 0 idle · 1 busy · 2 unreachable
+coban quiesce --for <s> --min-quiet <s> [--notice "<text>"] [--notify-role <role>]... [--json]
+                             # exit 0 paused · 1 busy or not quiet long enough · 2 error/unreachable
+coban resume                 # take updates again now
+```
+
+`coban idle` prints `boşta` or `meşgul: <reasons>`, the quiet time and the update source (`poll` or `cmd`, up or
+down, paused). `--json` gives `{ idle, reasons, quietMs, agents: { working, queued, idle }, approvals, gates, plans,
+gateRuns, source: { kind, up, paused } }`. coban is idle only when `reasons` is empty; each reason has a fixed form:
+
+| reason | meaning |
+|---|---|
+| `isci:<id>` | a worker is working (idle workers don't count) |
+| `kuyruk:<n>` | `n` jobs are queued |
+| `izin:<n>` | `n` permission prompts wait for an answer |
+| `gate:<seq>` | gate `seq` is open |
+| `plan:<seq>` | plan `seq` waits for approval |
+| `yurutme:<seq>` | gate `seq`'s run is still going |
+
+`quietMs` is the time since the last activity: coban's start, a message or button from a linked person, a key in the
+TUI, a gate opened or decided, a permission or plan answered.
+
+`coban quiesce` checks, in one step, that coban is idle and has been quiet at least `--min-quiet` seconds. If so it
+pauses taking updates for `--for` seconds (30–900): the source command is stopped (unacked updates stay with it), or
+polling stops. `--notice` is redacted and sent to the linked people with the `--notify-role` roles (`defaultRole`'s
+people without one). It then resumes by itself when the time is up, on `coban resume`, or as soon as a key is pressed
+in the TUI or a new gate or permission prompt opens (history: `quiesce iptal: <why>`). `quiesce` and `resume` are
+user-only: refused with an agent token and on the worker socket; `idle` is refused on the worker socket.
 
 ## Development
 
