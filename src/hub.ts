@@ -15,6 +15,7 @@ import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type
 import { addWorktree, checkVerify, gitStart, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates, runLine, runSha, type Gate } from './gate.ts';
+import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
 
@@ -388,6 +389,8 @@ export class Hub extends EventEmitter {
   // worker opened, its owner.
   private msgScope = new WeakMap<Msg, { owners: string[]; pub: boolean; runAs?: string }>();
   private gateOwner = new Map<number, string>();
+  // gateRun: per approved gate of a runAs owner, its execution (result once finished)
+  private gateRuns = new Map<number, { done: Promise<GateRunResult>; result?: GateRunResult }>();
   private workerSockPath?: string;
   confirmUI = false;                               // set by the TUI: it shows `confirms` and answers them
   confirmMs = 120_000;                             // an unanswered confirmation is refused after this
@@ -1594,10 +1597,16 @@ export class Hub extends EventEmitter {
     if (!gateClasses(this.cfg).includes(cls)) throw new Error(`gate: bilinmeyen gate sınıfı ${JSON.stringify(cls).slice(0, 40)} (var olanlar: ${gateClasses(this.cfg).join(', ')})`);
     const run = o.run === undefined || o.run === null ? undefined : checkRun(o.run);
     const owner = this.agents.get(from)?.owner;
+    // A runAs owner's worker can't run the approved command with other rights itself: coban does (gateRun), so a gate
+    // with a command is opened only when there is an executor to run it.
+    if (run && runAsOf(this.cfg, owner) && !gateRunOf(this.cfg)) throw new Error('gate: bu kullanıcının onaylı komutu için yürütücü yok (config gateRun)');
     const rol = roleOf(this.cfg, owner);
     let rule = gateRule(this.cfg, rol, cls);
     // An unauthenticated socket caller (anon: no agent token) is no job of anyone's: it never gets an automatic yes.
     if (rule.auto && from === 'anon') { const d = roleOf(this.cfg, undefined); rule = { approvers: d ? [d] : [] }; }
+    // ...and that command runs with rights other than the owner's: it needs approving roles (not "anyone linked",
+    // which would include the owner themself).
+    if (run && runAsOf(this.cfg, owner) && !rule.auto && !rule.approvers?.length) throw new Error(`gate: ${cls} sınıfında onaylayan rol tanımlı değil (gatePolicy); bu kullanıcının komutlu gate'i açılamaz`);
     const seq = this.gates.open(from, t, flat(detail, 20_000), { cls, run, owner, rol, approvers: rule.auto ? undefined : rule.approvers });
     const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
     this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} açıldı${cls !== 'normal' ? ` [${cls}]` : ''}: ${t}`, ...tag });
@@ -1607,6 +1616,7 @@ export class Hub extends EventEmitter {
       this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} onaylandı (otomatik): ${t}`, by, ...tag });
       this.notifyRoles(this.cfg.gateNotify, `🛠 [${owner ?? '-'} · ${from} · g${seq}] ${run ? runLine(run) : t} · otomatik onay`);
       this.emit('gate', { kind: 'yes', seq, from, title: t, by });
+      this.startGateRun(seq);
       this.emit('change');
       return { seq, decision: 'yes', by };
     }
@@ -1702,8 +1712,39 @@ export class Hub extends EventEmitter {
     this.gates.decide(seq, decision as 'yes' | 'no', by);
     this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} ${decision === 'yes' ? 'onaylandı' : 'reddedildi'}: ${g.title}`, by, ...tag });
     this.emit('gate', { kind: decision, seq, from: g.from, title: g.title, by });
+    if (decision === 'yes') this.startGateRun(seq);
     this.emit('change');
     return { ok: true };
+  }
+
+  // gateRun: a yes on a runAs owner's gate with a command → coban runs the config's executor (`<cmd…> <seq> -- <run…>`,
+  // fixed cwd, clean env, no shell; src/gate-run.ts), once. Owners without runAs run their command themselves.
+  private startGateRun(seq: number) {
+    const g = this.gates.decided(seq);
+    if (!g || g.decision !== 'yes' || !g.run || !runAsOf(this.cfg, g.owner) || this.gateRuns.has(seq)) return;
+    const gr = gateRunOf(this.cfg);
+    const tag = this.gateTag(g);
+    // Defence in depth (requestGate checks the first two): a yes from approving roles or a policy, never the owner's own.
+    const why = !gr ? 'yürütücü yok (config gateRun)'
+      : !g.by?.startsWith('policy:') && !g.approvers?.length ? 'onaylayan rol tanımlı değil'
+      : g.by === `telegram:${g.owner}` ? 'sahibi kendi komutunu onaylayamaz' : '';
+    let done: Promise<GateRunResult>;
+    if (why) {
+      done = Promise.resolve({ code: null, out: why });
+      this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütülmedi: ${why}`, by: g.by, ...tag });
+    } else {
+      this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütülüyor: ${oneLine(runLine(g.run), 300)}`, by: g.by, ...tag });
+      done = runGate(gr!, seq, g.run, SOCK);
+    }
+    const entry: { done: Promise<GateRunResult>; result?: GateRunResult } = { done };
+    entry.done = done.then((r) => {
+      entry.result = r;
+      if (!why) this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütüldü: ${r.code === null ? 'öldürüldü/başlatılamadı' : `çıkış ${r.code}`}`, by: g.by, ...tag });
+      this.emit('change');
+      return r;
+    });
+    this.gateRuns.set(seq, entry);
+    if (this.gateRuns.size > 500) this.gateRuns.delete(this.gateRuns.keys().next().value!);
   }
 
   async handle(caller: string, method: string, p: any): Promise<unknown> {
@@ -1830,11 +1871,22 @@ export class Hub extends EventEmitter {
       case 'gate_request': return this.requestGate(caller, p.title, p.detail, { class: p.class, run: p.run });   // anyone; from/owner/rol = the caller's identity
       case 'gate_wait': {
         const t = Math.min(Math.max(Number(p.timeout ?? 300) || 0, 0), 3600);
-        const seq = Number(p.seq), decision = await this.gates.wait(seq, t * 1000);
+        const t0 = Date.now(), seq = Number(p.seq), decision = await this.gates.wait(seq, t * 1000);
         if (decision === 'pending') this.emit('gate', { kind: 'timeout', seq });
-        if (!p.full || decision === 'pending') return { decision };
+        if (decision === 'pending') return { decision };
         const g = this.gates.decided(seq);   // full: who decided and the command it was about (coban gate --json)
-        return { decision, ...(g?.by ? { by: g.by } : {}), ...(g?.run ? { run: g.run } : {}) };
+        const by = p.full && g?.by ? { by: g.by } : {};
+        const ex = decision === 'yes' ? this.gateRuns.get(seq) : undefined;
+        if (ex) {   // gateRun: run = the execution's result (or pending: still running; wait again)
+          if (!ex.result) {
+            let timer: NodeJS.Timeout | undefined;
+            await Promise.race([ex.done, new Promise((r) => { timer = setTimeout(r, Math.max(0, t * 1000 - (Date.now() - t0))); })]);
+            clearTimeout(timer);
+          }
+          return { decision, ...by, run: ex.result ? { ...ex.result } : { pending: true } };
+        }
+        if (!p.full) return { decision };
+        return { decision, ...by, ...(g?.run ? { run: g.run } : {}) };
       }
       case 'gates': return { gates: this.gates.list() };
       case 'gate_cancel': {   // only the gate's own opener withdraws it (gave up waiting): nobody is left to act on a yes

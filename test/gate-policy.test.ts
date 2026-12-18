@@ -39,6 +39,7 @@ const mk = (extra: Partial<Config> = {}): Config => ({
   defaultRole: 'admin',
   telegram: { users: USERS },
   workerSocket: { path: path.join(tmp, 'w.sock') },
+  gateRun: { cmd: ['/usr/bin/true'], cwd: tmp },   // bob (runAs) may open gates with a command only when there is an executor
   ...(POLICY as unknown as Partial<Config>),
   ...extra,
   profiles: [{ id: 'o', title: 'o', cmd: 'sleep 30', promptArg: '' }],

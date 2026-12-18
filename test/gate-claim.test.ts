@@ -24,6 +24,7 @@ const mk = (): Config => ({
   defaultRole: 'admin',
   telegram: { users: USERS },
   workerSocket: { path: path.join(tmp, 'w.sock') },
+  gateRun: { cmd: ['/usr/bin/true'], cwd: tmp },   // bob (runAs) may open gates with a command only when there is an executor
   gateClasses: ['normal', 'prod', 'danger'],
   gateAutoAllowed: ['prod', 'danger'],
   gatePolicy: { admin: { prod: 'auto', danger: 'auto' }, member: { prod: { ask: ['admin'] }, danger: { ask: ['admin'] } } },

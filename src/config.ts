@@ -36,6 +36,7 @@ export type Config = {
   gateNotify?: string[];         // roles whose users get a Telegram line for each automatic approval
   gateHumanOnly?: string[];      // classes whose gates gate_claim takes only when a person (not a 'policy:' auto yes) approved them
   gateClaimMaxAgeMs?: number;    // gate_claim: how old a yes may be (default 15 min)
+  gateRun?: { cmd: string[]; cwd: string; timeoutMs?: number };   // executor for a runAs owner's approved command: `<cmd…> <seq> -- <run…>` in cwd (absolute, fixed), clean env, no shell (default timeout 30 min)
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };
