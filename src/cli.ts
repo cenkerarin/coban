@@ -37,6 +37,12 @@ Agent'ların içinden (veya başka bir terminalden):
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
   coban gate-report <seq> --ok|--fail --summary "<özet>" [--undo "<geri alma>"] [--ms n]
                                       claim edilmiş gate'in sonucunu bir kez bildirir (ana soketten; tek satır, redakte)
+  coban idle [--json]                 boşta mı: nedenler (isci:<id> kuyruk:<n> izin:<n> gate:<seq> plan:<seq> yurutme:<seq>), sessizlik
+                                      çıkış: boşta 0 · meşgul 1 · ulaşılamadı 2
+  coban quiesce --for <sn> --min-quiet <sn> [--notice "<metin>"] [--notify-role <rol>]... [--json]
+                                      (yalnız kullanıcı) boştaysa ve en az --min-quiet sn sessizse güncelleme alımını --for sn
+                                      (30–900) duraklatır; notice o rollere (yoksa defaultRole) gider · çıkış: tamam 0 · meşgul 1 · hata 2
+  coban resume                        (yalnız kullanıcı) duraklatılan alımı sürdürür
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
@@ -440,6 +446,31 @@ async function main() {
       const r = await call('gate_report', { seq, ok: !!flags.ok, summary: flags.summary, ...(typeof flags.undo === 'string' ? { undo: flags.undo } : {}), ...(ms !== undefined ? { ms } : {}) });
       return print(r, () => `gate #${seq}: sonuç bildirildi`);
     }
+    case 'idle': {
+      let r: any;
+      try { r = await call('idle', {}); } catch (e: any) { console.error('coban: ' + e.message); process.exit(2); }
+      print(r, () => `${r.idle ? 'boşta' : `meşgul: ${r.reasons.join(' ')}`} · sessiz ${Math.round(r.quietMs / 1000)} sn · kaynak ${r.source.kind}${r.source.up ? '' : ' (kapalı)'}${r.source.paused ? ' (duraklatıldı)' : ''}`);
+      process.exit(r.idle ? 0 : 1);
+    }
+    case 'quiesce': {
+      const use = 'kullanım: coban quiesce --for <sn> --min-quiet <sn> [--notice "<metin>"] [--notify-role <rol>]... [--json]';
+      const sec = (v: unknown) => (typeof v === 'string' && v.trim() !== '' ? Number(v) : NaN);
+      const forS = sec(flags.for), minS = sec(flags['min-quiet']);
+      if (!Number.isFinite(forS) || !Number.isFinite(minS) || (flags.notice !== undefined && typeof flags.notice !== 'string')) { console.error(use); process.exit(2); }
+      const roles: string[] = [];
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a.startsWith('--notify-role=')) roles.push(a.slice('--notify-role='.length));
+        else if (a === '--notify-role') { const v = rest[++i]; if (!v || v.startsWith('--')) { console.error(use); process.exit(2); } roles.push(v); }
+      }
+      let r: any;
+      try {
+        r = await call('quiesce', { forMs: Math.round(forS * 1000), minQuietMs: Math.round(minS * 1000), ...(typeof flags.notice === 'string' ? { notice: flags.notice } : {}), ...(roles.length ? { notifyRoles: roles } : {}) });
+      } catch (e: any) { console.error('coban: ' + e.message); process.exit(2); }
+      print(r, () => r.ok ? `alım ${Math.round(forS)} sn duraklatıldı` : `meşgul: ${r.status.reasons.join(' ') || `sessizlik ${Math.round(r.status.quietMs / 1000)} sn < ${Math.round(minS)} sn`}`);
+      process.exit(r.ok ? 0 : 1);
+    }
+    case 'resume': { const r = await call('resume', {}); return print(r, () => 'alım sürüyor'); }
     case 'map': console.log(repoMap(process.cwd(), pos[0] ?? '')); return;
     case 'help': case '-h': case '--help': console.log(HELP); return;
     default: console.error(HELP); process.exit(2);
