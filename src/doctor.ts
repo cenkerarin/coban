@@ -86,6 +86,23 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
     }
   }
 
+  // runAs users (workers as another OS user): the worker socket they need, and the wrapper's programs.
+  for (const u of Array.isArray(cfg?.telegram?.users) ? cfg.telegram.users : []) {
+    if (!u || typeof u.runAs !== 'string' || !u.runAs.trim()) continue;
+    const name = `runAs ${u.ad}`;
+    if (typeof cfg.workerSocket?.path !== 'string' || !cfg.workerSocket.path) {
+      add(name, 'fail', 'workerSocket tanımsız: bu kullanıcının işi başlatılamaz', 'config\'e "workerSocket": { "path": …, "group": … } ekle');
+      continue;
+    }
+    const words: string[] = u.runAs.trim().split(/\s+/);
+    const bad = [words[0], ...words.slice(1).filter((w) => w.startsWith('/'))].filter((w) => {
+      if (!w.includes('/')) return !onPath(w, env);
+      try { fs.accessSync(expand(w), fs.constants.X_OK); return !fs.statSync(expand(w)).isFile(); } catch { return true; }
+    });
+    if (bad.length) add(name, 'fail', `sarmalayıcı çalıştırılamaz: ${bad.join(', ')}`, 'yolu ve çalıştırma iznini kontrol et');
+    else add(name, 'ok', `${words[words.length - 1]} çalıştırılabilir; işçi soketi ${cfg.workerSocket.path}`);
+  }
+
   // Secret backend, and whether the bot token is readable — only its state, never its value.
   const backend = secretBackend(env);
   const sdir = secretsDir(env);

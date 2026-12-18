@@ -28,6 +28,7 @@ export type Config = {
   verifyAllow?: string[];        // spawn --verify: when set, only commands fully matching one of these regexes may run
   verifyTries?: number;          // spawn --verify: how many failed runs are sent back to the worker before giving up (default 3)
   telegram?: { enabled?: boolean; chatId?: number; users?: TelegramUser[] };   // enabled:false → no bridge on this machine (default true); phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
+  workerSocket?: { path: string; mode?: number; group?: string };   // second socket for runAs workers (they can't reach the 0600 main one): file mode (default 0o660) and group; required when any user has runAs
   defaultRole?: string;          // role (COBAN_ROL) of a job with no owner (started from the TUI / this machine); absent = no role. coban only carries role names, never interprets them
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
@@ -35,8 +36,9 @@ export type Config = {
 
 // One person on the phone bridge, in their own private chat. All have equal rights. profiller/sonCare: accounts
 // their work may run on (hub, see the multi-user spec §5.9); absent = no limit. rol: handed to their jobs' workers as
-// COBAN_ROL (coban only carries it; what a role may do is up to whoever reads it).
-export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string };
+// COBAN_ROL (coban only carries it; what a role may do is up to whoever reads it). runAs: a wrapper command their
+// workers are started through, as another OS user (`<runAs> <cwd> env K=V… -- <cmd…>`, e.g. "sudo -n -u <user> -- <wrapper>").
+export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string; runAs?: string };
 export const TG_AD_RE = /^[a-z0-9-]{1,20}$/;
 export const TG_ROL_RE = /^[a-z0-9-]{1,20}$/;
 const validRol = (r: unknown): string | undefined => (typeof r === 'string' && TG_ROL_RE.test(r) ? r : undefined);
@@ -46,6 +48,13 @@ const validRol = (r: unknown): string | undefined => (typeof r === 'string' && T
 export function roleOf(cfg: Config, owner?: string): string | undefined {
   if (owner) return validRol(telegramUsers(cfg).find((u) => u.ad === owner)?.rol);
   return validRol(cfg?.defaultRole);
+}
+
+// The wrapper an owner's workers start through (TelegramUser.runAs), or undefined: they run as coban's own user.
+export function runAsOf(cfg: Config, owner?: string): string | undefined {
+  if (!owner) return undefined;
+  const r = telegramUsers(cfg).find((u) => u.ad === owner)?.runAs;
+  return typeof r === 'string' && r.trim() ? r.trim() : undefined;
 }
 
 // The bridge's users: the `users` list, or an old config's single `chatId` as the user "sahip".

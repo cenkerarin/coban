@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
@@ -85,6 +85,9 @@ export function describeRequest(method: string, p: any): string[] {
 // One-line slash command: "/model claude-opus-5-5", "/compact", "/clear".
 const SLASH_CMD = /^\s*\/[a-z][\w:-]*(?:[ \t][^\n]*)?\s*$/i;
 const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
+// runAs (a TelegramUser's wrapper, another OS user): coban never runs git, verify or a merge as itself in such a job's
+// directory (the files there belong to that user and could make coban's own identity run their code).
+export const RUNAS_RED = 'bu kullanıcının işinde Çoban kendi kimliğiyle komut çalıştırmaz (runAs)';
 const MAX_LINE = 1 << 20;   // one RPC request; a client that sends more without a newline is cut off
 const newToken = () => randomBytes(24).toString('hex');
 
@@ -108,7 +111,21 @@ function worktreeGitPerms(cwd: string | undefined): Record<string, 'read' | 'wri
   } catch { return {}; }
 }
 
-export function launchFor(p: Profile, cwd?: string): { args: string[]; env: Record<string, string> } {
+// A group name or id → gid (workerSocket.group). Names through getent (Linux) or dscl (macOS); unknown → error.
+function groupId(g: string | number): number {
+  if (typeof g === 'number' || /^\d+$/.test(g)) return Number(g);
+  if (!/^[a-z_][a-z0-9_-]{0,31}$/i.test(g)) throw new Error(`workerSocket.group geçersiz: ${JSON.stringify(g)}`);
+  const tries: [string, string[], (o: string) => string | undefined][] = [
+    ['getent', ['group', g], (o) => o.split(':')[2]],
+    ['dscl', ['.', '-read', `/Groups/${g}`, 'PrimaryGroupID'], (o) => o.match(/PrimaryGroupID:\s*(\d+)/)?.[1]],
+  ];
+  for (const [cmd, args, pick] of tries) {
+    try { const v = pick(execFileSync(cmd, args, { stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).toString()); if (v && /^\d+$/.test(v.trim())) return Number(v.trim()); } catch {}
+  }
+  throw new Error(`workerSocket.group bulunamadı: ${g}`);
+}
+
+export function launchFor(p: Profile, cwd?: string, sock = SOCK): { args: string[]; env: Record<string, string> } {
   const bin = p.cmd.trim().split(/\s+/)[0].split('/').pop();
   const args: string[] = [], env: Record<string, string> = {};
   if (bin === 'codex' && !/\s(-s|--sandbox|--full-auto|--dangerously-bypass-approvals-and-sandbox)\b|network_access|writable_roots|default_permissions|permissions\./.test(' ' + p.cmd)) {
@@ -119,7 +136,7 @@ export function launchFor(p: Profile, cwd?: string): { args: string[]; env: Reco
     const git = worktreeGitPerms(cwd);
     if (Object.keys(git).length) set('filesystem', toml(git));
     set('network.enabled', 'true');
-    set('network.unix_sockets', toml({ [SOCK]: 'allow' }));
+    set('network.unix_sockets', toml({ [sock]: 'allow' }));
     if (!p.network) args.push('--enable network_proxy');   // the proxy allows no domain: only the socket gets through
   }
   if (bin === 'opencode' && !p.env?.OPENCODE_CONFIG_CONTENT && !p.env?.OPENCODE_PERMISSION) {
@@ -340,6 +357,10 @@ export class Hub extends EventEmitter {
   // 'user' exists only in-process (the TUI calls the hub directly). A socket caller without an agent token is 'anon';
   // its privileged requests wait for the human to confirm them in the TUI (`confirms`), or fail when no TUI is attached.
   private tokens = new Map<string, string>();      // token → agent id
+  private runAsTokens = new Set<string>();          // tokens of runAs workers: the only ones the worker socket accepts
+  private runAsAgents = new WeakSet<Agent>();       // workers started through a runAs wrapper (another OS user)
+  private workerServer?: net.Server;
+  private workerSockPath?: string;
   confirmUI = false;                               // set by the TUI: it shows `confirms` and answers them
   confirmMs = 120_000;                             // an unanswered confirmation is refused after this
   confirms: Confirm[] = [];                        // at most one at a time
@@ -486,8 +507,19 @@ export class Hub extends EventEmitter {
     this.post('coban', orch, `uyarı: ${what} --for olmadan açıldı; son [${s.ad}] isteğinden doğduysa --for ${s.ad} kullan (o kişinin işi yalnız izinli hesaplarında çalışır).`);
   }
 
+  // An owner's runAs wrapper, after checking the job can run that way: a worker socket must be configured, and coban
+  // won't make a worktree or run a verify command (git/shell as itself) in that user's directory.
+  private runAsCheck(owner: string | undefined, o: { worktree?: string | true; verify?: string }): string | undefined {
+    const runAs = runAsOf(this.cfg, owner);
+    if (!runAs) return undefined;
+    if (!this.cfg.workerSocket?.path) throw new Error(`${owner}: runAs tanımlı ama config'te workerSocket yok; bu kullanıcının işi başlatılamaz`);
+    if (o.worktree || o.verify) throw new Error(`--worktree/--verify: ${RUNAS_RED}`);
+    return runAs;
+  }
+
   spawn(o: { profile?: string; role: Role; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string }): Agent {
     const p = this.profile(this.hesap(o.for, o.profile, 'spawn'));
+    const runAs = this.runAsCheck(o.for, o);
     checkVerify(o.verify, this.cfg.verifyAllow);
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id));
     this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
@@ -497,7 +529,8 @@ export class Hub extends EventEmitter {
     let cwd = o.cwd || process.cwd();
     const wt = o.worktree ? addWorktree(cwd, id, typeof o.worktree === 'string' ? o.worktree : undefined) : undefined;
     if (wt) cwd = wt.dir;
-    const launch = launchFor(p, cwd);
+    const wsock = runAs ? this.cfg.workerSocket!.path : SOCK;
+    const launch = launchFor(p, runAs ? undefined : cwd, wsock);   // runAs: no git in that directory (worktreeGitPerms)
     const parts = [p.cmd, ...launch.args];
     // orchestratorModel is a Claude model id: applying it to codex/opencode/cursor breaks them ("model not supported").
     const model = (o.role === 'orchestrator' && p.cmd.startsWith('claude') && this.cfg.orchestratorModel) || p.model;
@@ -530,8 +563,20 @@ export class Hub extends EventEmitter {
     if (o.for) env.COBAN_SAHIP = o.for;
     if (rol) env.COBAN_ROL = rol;
 
-    if (o.role === 'worker') { ensureReportsDir(cwd); this.startHead.set(id, gitStart(cwd)); }
-    const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd: parts.join(' '), env, ...this.size });
+    let cmd = parts.join(' '), procEnv = env, procCwd: string | undefined;
+    if (runAs) {
+      // Another OS user's worker: `<runAs> <cwd> env K=V… -- <cmd…>`. Only the allow-listed variables reach it (the
+      // wrapper checks them again); coban's own environment goes neither to the worker nor to the wrapper beyond what
+      // starting a program needs. The pty starts in coban's home: the job's directory may be closed to coban.
+      const pass: Record<string, string> = { ...launch.env, ...(p.env ?? {}), COBAN_AGENT: id, COBAN_TOKEN: token, COBAN_SOCK: wsock };
+      if (o.for) pass.COBAN_SAHIP = o.for;
+      if (rol) pass.COBAN_ROL = rol;
+      cmd = [...runAs.split(/\s+/).map(q), q(cwd), 'env', ...Object.entries(pass).map(([k, v]) => q(`${k}=${v}`)), '--', cmd].join(' ');
+      procEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', TERM: 'xterm-256color', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) };
+      procCwd = os.homedir();
+    } else if (o.role === 'worker') { ensureReportsDir(cwd); this.startHead.set(id, gitStart(cwd)); }
+    const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd, env: procEnv, ...this.size, ...(procCwd ? { procCwd } : {}) });
+    if (runAs) { this.runAsAgents.add(a); this.runAsTokens.add(token); }
     a.model = model ?? '';
     if (o.for) a.owner = o.for;
     if (rol) this.roles.set(a, rol);
@@ -715,7 +760,7 @@ export class Hub extends EventEmitter {
     const waiting = finished ? [] : dependents();
     this.finalizeCost(a, 'kapatıldı');
     a.kill();
-    for (const [t, x] of this.tokens) if (x === id) this.tokens.delete(t);
+    for (const [t, x] of this.tokens) if (x === id) { this.tokens.delete(t); this.runAsTokens.delete(t); }
     for (const g of this.gates.list().filter((x) => x.from === id)) this.emit('gate', { kind: 'withdrawn', seq: g.seq });
     this.gates.dropFrom(id);   // nobody left to act on a yes
     const job = this.jobs.get(id);
@@ -757,6 +802,7 @@ export class Hub extends EventEmitter {
     if (o.profile) this.profile(o.profile);
     if (o.for) {
       this.refreshConfig();
+      this.runAsCheck(o.for, o);
       const r = profilSec({ owner: o.for, istenen: o.profile, kind: 'kuyruk', users: telegramUsers(this.cfg), usage: [] });
       if ('red' in r && !/uygun hesap yok/.test(r.red)) throw new Error(r.red);
     } else if (!o.profile) throw new Error('profil gerekli');
@@ -882,7 +928,7 @@ export class Hub extends EventEmitter {
   // ── verify gate: run the worker's `--verify` command when it settles; on failure send it the output's tail ──
   private verify(a: Agent) {
     const job = this.jobs.get(a.id);
-    if (!job?.verify || job.verifyState === 'running' || a.role !== 'worker') return;
+    if (!job?.verify || job.verifyState === 'running' || a.role !== 'worker' || this.runAsAgents.has(a)) return;
     if (this.cutByLimit(a)) return;   // half-done work: nothing to verify yet
     if (a.status === 'idle' && (!this.worked.has(a.id) || a.inbox.some((m) => !m.delivered))) return;
     if (job.verifyState === 'gaveup' || (job.verifyState === 'pass' && a.status === 'exited')) return;
@@ -1089,7 +1135,7 @@ export class Hub extends EventEmitter {
       }
     };
     let g: Awaited<ReturnType<typeof handoffGit>> = {};
-    try { g = await handoffGit(a.cwd, this.startHead.get(a.id)); } catch {}
+    if (!this.runAsAgents.has(a)) try { g = await handoffGit(a.cwd, this.startHead.get(a.id)); } catch {}   // runAs: no git as coban there
     if (g.branch) L.push(`dal: ${clean(g.branch)}`);
     else if (g.detached) L.push(`dal yok (ayrık HEAD ${clean(g.detached)})`);
     const base = a.id.replace(DEVIR_ID, '');
@@ -1590,6 +1636,8 @@ export class Hub extends EventEmitter {
         const note = this.kill(p.id, { removeWorktree: !!p.removeWorktree, done: !!p.done, force: !!p.force, strict: !by.startsWith('telegram:') }); decided(p.id, p.done ? 'durduruldu (bitti sayıldı)' : 'durduruldu'); return { ok: true, ...(note ? { note } : {}) }; }
       case 'merge': {   // runs git and `npm test` as coban in p.cwd: privileged (user confirm / orchestrator only)
         const job = this.jobs.get(p.id);
+        const ma = this.agents.get(p.id);
+        if (ma && this.runAsAgents.has(ma)) throw new Error(`${p.id}: ${RUNAS_RED}`);
         if (!job?.worktree) throw new Error(`${p.id}: worktree'li işçi değil`);
         return mergeWorktree(path.resolve(p.cwd || process.cwd()), job, { test: p.test !== false, remove: !!p.remove });
       }
@@ -1663,13 +1711,80 @@ export class Hub extends EventEmitter {
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
     try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} }); } finally { process.umask(old); }
+    if (this.cfg.workerSocket?.path) this.listenWorker().catch((e) => { try { this.tellOrch(`işçi soketi açılamadı: ${oneLine(e?.message ?? String(e), 200)}`); } catch {} });
     this.beat();
     clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => this.beat(), HEARTBEAT_MS);
     this.heartbeatTimer.unref?.();
   }
 
+  // ── worker socket (config workerSocket): for runAs workers, which run as another OS user and can't reach the 0600
+  // main socket. Only a runAs worker's own token gets in (no anon, no other worker's token, no user rights), and
+  // nothing that acts on other agents or widens permissions (USER_ONLY, PRIVILEGED) is served here.
+  workerCallerFor(token: unknown): string {
+    const id = typeof token === 'string' && this.runAsTokens.has(token) ? this.tokens.get(token) : undefined;
+    if (!id) throw new Error('işçi soketi: geçersiz token');
+    return id;
+  }
+
+  async handleWorker(token: unknown, method: unknown, p: any): Promise<unknown> {
+    const caller = this.workerCallerFor(token);
+    if (typeof method !== 'string' || USER_ONLY.has(method) || PRIVILEGED.has(method)) throw new Error(`işçi soketi: ${String(method)} izinli değil`);
+    return this.handle(caller, method, p && typeof p === 'object' ? p : {});
+  }
+
+  listenWorker(): Promise<void> {
+    const ws = this.cfg.workerSocket;
+    if (!ws?.path) return Promise.resolve();
+    this.closeWorker();
+    const file = path.resolve(ws.path);
+    const mode = typeof ws.mode === 'number' ? ws.mode & 0o777 : 0o660;
+    const gid = ws.group !== undefined ? groupId(ws.group) : undefined;
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o755 });
+    try { if (fs.lstatSync(file).isSocket()) fs.unlinkSync(file); } catch {}
+    const server = net.createServer((sock) => {
+      let buf = '';
+      sock.on('data', async (d) => {
+        buf += d;
+        if (buf.length > MAX_LINE && buf.indexOf('\n') < 0) { sock.destroy(); return; }
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i); buf = buf.slice(i + 1);
+          let req: any;
+          try { req = JSON.parse(line); } catch { continue; }
+          try { sock.write(JSON.stringify({ ok: true, result: await this.handleWorker(req?.token, req?.method, req?.params) }) + '\n'); }
+          catch (e: any) { sock.write(JSON.stringify({ ok: false, error: e.message }) + '\n'); }
+        }
+      });
+      sock.on('error', () => {});
+    });
+    this.workerServer = server;
+    this.workerSockPath = file;
+    return new Promise((resolve, reject) => {
+      const old = process.umask(0o077);   // 0600 until the mode and group below are set: never wider than asked
+      server.once('error', reject);
+      try {
+        server.listen(file, () => {
+          try {
+            if (gid !== undefined) fs.chownSync(file, process.getuid?.() ?? -1, gid);
+            fs.chmodSync(file, mode);
+            resolve();
+          } catch (e) { reject(e); }
+        });
+      } finally { process.umask(old); }
+    });
+  }
+
+  closeWorker() {
+    if (!this.workerServer) return;
+    this.workerServer.close();
+    try { if (this.workerSockPath && fs.lstatSync(this.workerSockPath).isSocket()) fs.unlinkSync(this.workerSockPath); } catch {}
+    this.workerServer = undefined;
+    this.workerSockPath = undefined;
+  }
+
   shutdown() {
+    this.closeWorker();
     this.saveSession();
     this.sessionFrozen = true;   // workers closing below are not "finished": the record keeps them for the next session
     clearTimeout(this.resumeTimer);
