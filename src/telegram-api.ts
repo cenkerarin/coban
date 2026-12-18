@@ -15,6 +15,19 @@ const who = (chat: any, from: any) => ({
   ...(Number.isSafeInteger(from?.id) ? { fromId: Number(from.id) } : {}),
 });
 
+// One raw Telegram Update (as getUpdates returns it, or an external source prints it) → TgUpdate.
+export function parseUpdate(u: any): TgUpdate {
+  if (u.callback_query) {
+    const cq = u.callback_query;
+    return { id: u.update_id, chatId: Number(cq.message?.chat?.id ?? 0), ...who(cq.message?.chat, cq.from), callback: { id: String(cq.id), data: String(cq.data ?? ''), messageId: Number(cq.message?.message_id ?? 0) } };
+  }
+  if (u.message) {
+    const m = u.message;
+    return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...who(m.chat, m.from), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
+  }
+  return { id: u.update_id, chatId: 0 };   // a kind we don't handle: still returned so the offset moves past it
+}
+
 // getUpdates answered 409: another process (another coban) is long-polling the same bot. Telegram serves one listener
 // per bot, so the bridge stops instead of fighting it. The message is scrubbed of the token like every other error.
 export class TgConflict extends Error {}
@@ -57,17 +70,7 @@ export class TgApi {
 
   async getUpdates(offset: number, timeoutSec = 50, signal?: AbortSignal): Promise<TgUpdate[]> {
     const raw = await this.call<any[]>('getUpdates', { offset, timeout: timeoutSec, allowed_updates: ['message', 'callback_query'] }, (timeoutSec + 15) * 1000, signal);
-    return (Array.isArray(raw) ? raw : []).map((u): TgUpdate => {
-      if (u.callback_query) {
-        const cq = u.callback_query;
-        return { id: u.update_id, chatId: Number(cq.message?.chat?.id ?? 0), ...who(cq.message?.chat, cq.from), callback: { id: String(cq.id), data: String(cq.data ?? ''), messageId: Number(cq.message?.message_id ?? 0) } };
-      }
-      if (u.message) {
-        const m = u.message;
-        return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...who(m.chat, m.from), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
-      }
-      return { id: u.update_id, chatId: 0 };   // a kind we don't handle: still returned so the offset moves past it
-    });
+    return (Array.isArray(raw) ? raw : []).map(parseUpdate);
   }
 
   async send(chatId: number, text: string, buttons?: TgButton[][]): Promise<number> {
