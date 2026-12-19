@@ -489,7 +489,7 @@ export class Bridge extends EventEmitter {
     try {
       if (!text.startsWith('/')) {
         const orch = this.hub.orchestratorId;
-        if (!orch) { await answer('orkestratör açık değil; mesaj iletilmedi (Mac\'te orkestratörü başlat)'); return; }
+        if (!orch) { await answer('orkestratör açık değil; mesaj iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
         // The prefix is always the real sender's; a "[name]" inside the text is only text.
         await this.call('post', { to: orch, text: `[${user.ad}] ${text}` });
         await answer('📨 orkestratöre iletildi');
