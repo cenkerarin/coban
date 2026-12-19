@@ -133,3 +133,25 @@ test('an owner\'s account rule holds at every step: chain and resume stay on tha
     assert.ok(!events.some((e) => e.toProfile === 'X'));
   } finally { done(); }
 });
+
+// Node may fire a timer a millisecond or two before Date.now() reaches its due time (it schedules from the loop's
+// cached clock). The resume compares resets with Date.now(): an early fire must not see the reset as still ahead and
+// give up with "no eligible account" (this made the owner test above fail on Linux CI). Timers are forced early here.
+test('a resume timer that fires early still resumes at the reset, not before and not never', async () => {
+  const { hub, resets, events, said, done } = setup([
+    { id: 'R1', title: 'R1', cmd: limits('nice'), promptArg: '' },
+  ]);
+  const real = globalThis.setTimeout;
+  (globalThis as any).setTimeout = (f: (...a: any[]) => void, ms?: number, ...rest: any[]) => real(f, ms && ms >= 500 ? ms - 50 : ms, ...rest);
+  try {
+    resets.R1 = Date.now() + 3000;
+    hub.spawn({ profile: 'R1', role: 'worker', name: 'r', task: 'HEDEF: erken', cwd });
+    await until(() => events.some((e) => e.from === 'r'), 8000);
+    assert.equal(events.find((e) => e.from === 'r').to, null, 'no other account: wait for the reset');
+    await until(() => hub.agents.has('r-devir'), 8000);
+    assert.ok(Date.now() >= resets.R1, 'not resumed before the reset');
+    assert.equal(hub.get('r-devir').profile.id, 'R1');
+    await until(() => said('r', 'sürdürüldü'), 3000);
+    assert.ok(!said('r', 'sürdürülemedi'));
+  } finally { (globalThis as any).setTimeout = real; done(); }
+});
