@@ -547,6 +547,7 @@ export class Tui {
 
   // ── input ────────────────────────────────────────────────────
   input(d: string): void {
+    this.hub.noteInput?.();   // activity; ends a quiesce (optional: tests drive the TUI with a stand-in hub)
     // A pending confirmation owns the keyboard: only y or n/esc, never passed on to an agent. Keys in its first
     // CONFIRM_GUARD_MS are ignored, so a "y" typed into an agent just as it pops up can't approve it.
     const cf = this.hub.confirms[0];
@@ -1786,6 +1787,7 @@ export class Tui {
     else if (this.mode === 'pick') left = ' ↑↓ / 1-9 seç · enter onayla · esc iptal ';
     else if (this.selectMode && !this.prefix) left = ' SEÇİM MODU · fareyle seç ve kopyala (⌘C) · çıkmak için ^b s ';
     else if (this.prefix) left = (hub.gates.list().length ? ' ^b → g:gate ·' : '') + (hub.plan ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
+    else if ((hub.quiesceLeftMs?.() ?? 0) > 0) left = ` uykuya hazırlanıyor (${Math.ceil(hub.quiesceLeftMs() / 1000)}s) · bir tuş iptal eder `;
     else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ${PLAN_HINT}${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else if (hub.gates.list().length) left = ` ⛔ ${hub.gates.list().length} gate onay bekliyor · ${GATE_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else left = ` ^b komut · ${hub.focus || '-'}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor (^b y/a/r${this.geo?.mode === 'stack' ? ', ^b i' : ''})` : ''}${unreadBoard ? `  ▤${unreadBoard} ortak kutu (^b m)` : ''} `;

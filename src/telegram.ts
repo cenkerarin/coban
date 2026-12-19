@@ -11,10 +11,11 @@ import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { sourceLoop, type SourceRun } from './update-source.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
-import { TG_AD_RE, TG_ROL_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
+import { TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
@@ -37,7 +38,8 @@ export type BridgeHub = EventEmitter & {
   record?(e: HistoryEntry): void;
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
 };
-export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number };
+// source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number } };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
 type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
@@ -89,6 +91,12 @@ export class Bridge extends EventEmitter {
   private timer?: ReturnType<typeof setTimeout>;
   private timerAt = Infinity;
   private unsubs: (() => void)[] = [];
+  // Intake (getUpdates or the source): paused by pauseIntake, then going again by itself or on resumeIntake.
+  private intake?: { pause(): void; resume(): void };
+  private resumeTimer?: ReturnType<typeof setTimeout>;
+  private seenIds = new Set<number>();              // update ids handed on (poll restarted after a pause may repeat some)
+  /** Last time a listed user wrote or pressed a button (ms; 0 = never). */
+  lastUserActivityAt = 0;
 
   constructor(hub: BridgeHub, cfg: BridgeCfg, api: Api, now: () => number = Date.now) {
     super();
@@ -111,16 +119,70 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  // Listen to the hub and poll Telegram until `signal` aborts. Never throws: Telegram being away only delays messages.
-  // Another listener on the bot (409) ends it for good: the bridge detaches from the hub and emits 'conflict'.
+  // Listen to the hub and take updates (getUpdates, or the external source) until `signal` aborts. Never throws:
+  // Telegram or the source being away only delays messages. Another getUpdates listener on the bot (409) ends it for
+  // good: the bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError'.
   start(signal: AbortSignal) {
     this.attach();
     this.kick();
-    signal.addEventListener('abort', () => this.detach(), { once: true });
-    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => {
-      if (e instanceof TgConflict) { this.detach(); this.emit('conflict', e); }
-      else if (n === 1) this.emit('down', e);
-    }, { skipBacklog: true });
+    signal.addEventListener('abort', () => { this.detach(); if (this.resumeTimer) clearTimeout(this.resumeTimer); }, { once: true });
+    const src = this.cfg.source;
+    if (src) {
+      const run: SourceRun = sourceLoop(src.cmd, (u) => this.onUpdate(u), signal, {
+        maxAgeSec: src.maxAgeSec,
+        now: this.now,
+        onStale: (u, age) => this.onStale(u, age),
+        onError: (e) => this.emit('sourceError', e),
+      });
+      this.intake = run;
+      return;
+    }
+    // getUpdates: a pause aborts the poll; the next one starts where Telegram kept the unconfirmed updates (no
+    // skipBacklog then: what came meanwhile is wanted). Ids already handed on are dropped.
+    let ctl: AbortController | null = null;
+    const poll = (skipBacklog: boolean) => {
+      ctl = new AbortController();
+      const sig = AbortSignal.any([signal, ctl.signal]);
+      void pollLoop(this.api, (u) => this.onPolled(u), sig, undefined, (e, n) => {
+        if (e instanceof TgConflict) { this.detach(); this.emit('conflict', e); }
+        else if (n === 1) this.emit('down', e);
+      }, { skipBacklog });
+    };
+    this.intake = {
+      pause: () => { ctl?.abort(); ctl = null; },
+      resume: () => { if (!ctl && !signal.aborted) poll(false); },
+    };
+    poll(true);
+  }
+
+  private onPolled(u: TgUpdate) {
+    if (this.seenIds.has(u.id)) return;
+    this.seenIds.add(u.id);
+    if (this.seenIds.size > 2000) this.seenIds.delete(this.seenIds.values().next().value!);
+    return this.onUpdate(u);
+  }
+
+  // Stops taking updates (none is lost: the unacked ones stay at the source / Telegram); goes on by itself after `ms`.
+  pauseIntake(ms: number) {
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.intake?.pause();
+    this.resumeTimer = setTimeout(() => this.resumeIntake(), Math.max(0, ms));
+    this.resumeTimer.unref?.();
+  }
+
+  resumeIntake() {
+    if (this.resumeTimer) clearTimeout(this.resumeTimer);
+    this.resumeTimer = undefined;
+    this.intake?.resume();
+  }
+
+  // A message too old to act on (the source held it while coban was away): its sender, if a listed user, is told.
+  // A button on a message from before this start is no longer valid (its gate/plan numbers may now mean another).
+  private async onStale(u: TgUpdate, ageSec: number) {
+    if (u.callback) return this.reply(u.callback.id, STALE);
+    const user = this.who(u);
+    if (!user) return;
+    await this.sendTo(user, `⏳ ${Math.max(1, Math.floor(ageSec / 60))} dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz.`);
   }
 
   attach() {
@@ -369,6 +431,7 @@ export class Bridge extends EventEmitter {
       }
       return;
     }
+    this.lastUserActivityAt = this.now();
     if (u.callback) return this.onButton(user, u.callback);
     return this.onText(user, u.text!);
   }
@@ -517,9 +580,12 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
   if (r.value === null) { const p = tokenProblem(r.why, deps.env); feed(`telegram: bot token'ı yok (${p.where}); kurulum: ${p.setup}`); return null; }
   const token = r.value;
-  const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
+  let source: ReturnType<typeof telegramSource>;
+  try { source = telegramSource(cfg); } catch (e: any) { feed(`telegram: ${e.message}`); return null; }
+  const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20, ...(source ? { source } : {}) }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
+  b.on('sourceError', (e: Error) => feed(`telegram kaynağı: ${e.message}`));
   b.on('conflict', () => {
     const t = 'telegram: bot başka bir yerde dinleniyor (409) — köprü kapatıldı; öteki Çoban\'ı kapatıp yeniden başlat';
     feed(t);

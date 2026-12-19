@@ -27,7 +27,7 @@ export type Config = {
   rules?: ApprovalRule[];        // standing approvals, see `coban rule`; none by default
   verifyAllow?: string[];        // spawn --verify: when set, only commands fully matching one of these regexes may run
   verifyTries?: number;          // spawn --verify: how many failed runs are sent back to the worker before giving up (default 3)
-  telegram?: { enabled?: boolean; chatId?: number; users?: TelegramUser[] };   // enabled:false → no bridge on this machine (default true); phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
+  telegram?: { enabled?: boolean; chatId?: number; users?: TelegramUser[]; source?: TelegramSource };   // enabled:false → no bridge on this machine (default true); phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
   workerSocket?: { path: string; mode?: number; group?: string };   // second socket for runAs workers (they can't reach the 0600 main one): file mode (default 0o660) and group; required when any user has runAs
   defaultRole?: string;          // role (COBAN_ROL) of a job with no owner (started from the TUI / this machine); absent = no role. coban only carries role names, never interprets them
   gateClasses?: string[];        // gate classes `coban gate --class` may ask for (default ['normal']; 'normal' is always one)
@@ -105,6 +105,24 @@ export function runAsOf(cfg: Config, owner?: string): string | undefined {
   if (!owner) return undefined;
   const r = telegramUsers(cfg).find((u) => u.ad === owner)?.runAs;
   return typeof r === 'string' && r.trim() ? r.trim() : undefined;
+}
+
+// telegram.source: updates come from an external command instead of getUpdates (src/update-source.ts). cmd: argv,
+// cmd[0] an absolute path, run without a shell. maxAgeSec: a message older than this is acked but not handled, and its
+// sender is told (default 900, 60–86400).
+export type TelegramSource = { cmd: string[]; maxAgeSec?: number };
+export const SOURCE_MAX_AGE = 900;
+
+// The checked source (maxAgeSec filled in), undefined when none; a bad one throws (the config is refused).
+export function telegramSource(cfg: Config): { cmd: string[]; maxAgeSec: number } | undefined {
+  const src = cfg?.telegram?.source as unknown;
+  if (src === undefined || src === null) return undefined;
+  if (typeof src !== 'object') throw new Error('telegram.source: nesne olmalı');
+  const { cmd, maxAgeSec } = src as Record<string, unknown>;
+  if (!Array.isArray(cmd) || !cmd.length || !cmd.every((a) => typeof a === 'string' && a.length > 0)) throw new Error('telegram.source.cmd: boş olmayan string dizisi olmalı');
+  if (!path.isAbsolute(cmd[0])) throw new Error('telegram.source.cmd[0]: mutlak yol olmalı');
+  if (maxAgeSec !== undefined && !(Number.isInteger(maxAgeSec) && (maxAgeSec as number) >= 60 && (maxAgeSec as number) <= 86_400)) throw new Error('telegram.source.maxAgeSec: 60–86400 arası tam sayı olmalı');
+  return { cmd: [...cmd] as string[], maxAgeSec: (maxAgeSec as number | undefined) ?? SOURCE_MAX_AGE };
 }
 
 // The bridge's users: the `users` list, or an old config's single `chatId` as the user "sahip".
@@ -293,5 +311,6 @@ export function loadConfig(): Config {
     if (m) { p.model ??= m[1]; p.cmd = p.cmd.replace(m[0], ''); }
     for (const k of Object.keys(p.env ?? {})) p.env![k] = expand(p.env![k]);
   }
+  telegramSource(cfg);   // a bad telegram.source refuses the whole file
   return cfg;
 }

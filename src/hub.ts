@@ -39,7 +39,24 @@ export const HEARTBEAT_FILE = process.env.COBAN_HEARTBEAT || path.join(STATE_DIR
 const HEARTBEAT_MS = 60_000;
 
 // The phone bridge as the hub sees it (src/telegram.ts Bridge; set by startTelegram while it runs).
-export type HubBridge = { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> };
+// pauseIntake/resumeIntake/lastUserActivityAt: taking updates (quiesce), the last time a listed user wrote.
+export type HubBridge = {
+  readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown>;
+  pauseIntake?(ms: number): void; resumeIntake?(): void; readonly lastUserActivityAt?: number;
+};
+
+// `coban idle`: why coban is not idle, as fixed-form words (isci:<id>, kuyruk:<n>, izin:<n>, gate:<seq>, plan:<seq>,
+// yurutme:<seq>); idle only with none. quietMs: since the last human activity (or coban's start).
+export type IdleStatus = {
+  idle: boolean; reasons: string[]; quietMs: number;
+  agents: { working: number; queued: number; idle: number };
+  approvals: number; gates: number; plans: number; gateRuns: number;
+  source: { kind: 'poll' | 'cmd'; up: boolean; paused: boolean };
+};
+const QUIESCE_MIN_MS = 30_000, QUIESCE_MAX_MS = 15 * 60_000;
+// Only the human, never an agent (its token) or the worker socket. Unlike USER_ONLY, a caller without a token is not
+// asked in the TUI: a scheduler outside coban calls these, and quiesce only acts when nothing is going on.
+const NO_AGENT = new Set(['quiesce', 'resume']);
 
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
 // RPC methods that act on other agents or widen permissions: only the user or the orchestrator may call them.
@@ -395,6 +412,10 @@ export class Hub extends EventEmitter {
   confirmUI = false;                               // set by the TUI: it shows `confirms` and answers them
   confirmMs = 120_000;                             // an unanswered confirmation is refused after this
   confirms: Confirm[] = [];                        // at most one at a time
+  now: () => number = () => Date.now();            // idle / quiesce clock (tests set it)
+  startedAt = Date.now();
+  private activityAt = 0;                          // last TUI key, gate opened/decided, permission answer, plan decision
+  private quiesceEnd?: number;                     // quiesce: intake paused until then (quiescedUntil)
   private confirmSeq = 0;
   private confirmFreeAt = 0;                       // no new box until then: one can't pop up right under the last keypress
 
@@ -409,6 +430,7 @@ export class Hub extends EventEmitter {
     this.on('change', () => this.markFinished());
     this.on('change', () => this.drainQueue());
     this.on('change', () => this.saveSession());
+    this.on('change', () => this.quiesceWatch());
     this.warnGatePolicy();
   }
 
@@ -630,6 +652,7 @@ export class Hub extends EventEmitter {
     a.on('status', (s: Status) => {
       if (s === 'limited') this.limitedAt.set(a.profile.id, Date.now());
       if (s === 'limited' && a.role === 'worker') this.limitCut.set(a.id, Date.now());
+      if (s === 'blocked') this.quiesceWatch();
       const pend = this.notifyTimers.get(a.id);
       if (pend) { clearTimeout(pend); this.notifyTimers.delete(a.id); } // any status change cancels a pending blocked notice
       if (s === 'limited' && a.role !== 'manual') this.maybeNotify(a, s);
@@ -945,6 +968,7 @@ export class Hub extends EventEmitter {
     }
     this.post('coban', this.orchestratorId || 'user', `plan onaylandı, başladı: ${started.join(', ') || '-'}` +
       (queued.length ? ` · kuyrukta: ${queued.join(', ')}` : '') + (failed.length ? ` · başlatılamadı: ${failed.join('; ')}` : ''));
+    this.noteActivity();
     this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `plan onaylandı: ${pl.title}`, by });
     this.emit('plan', { kind: 'approved', title: pl.title, n: pl.nodes.length, from: pl.from, by });
     this.emit('change');
@@ -962,6 +986,7 @@ export class Hub extends EventEmitter {
     const pl = this.pendingPlan(seq);
     this.plan = undefined;
     this.post('coban', this.orchestratorId || 'user', `plan reddedildi: ${pl.title} (işçi açılmadı; kullanıcıya neyin değişmesi gerektiğini sor)`);
+    this.noteActivity();
     this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `plan reddedildi: ${pl.title}`, by });
     this.emit('plan', { kind: 'rejected', title: pl.title, n: pl.nodes.length, from: pl.from, by });
     this.emit('change');
@@ -1416,6 +1441,7 @@ export class Hub extends EventEmitter {
     if (!keys) throw new Error(`${id}: bu soruda "${choice}" seçeneği yok`);
     for (const k of keys) { a.proc.write(k); await new Promise((r) => setTimeout(r, 80)); }
     a.lastOutput = Date.now();
+    this.noteActivity();
     this.emit('change');
     return p.kind === 'yn' ? (choice === 'no' ? 'n' : 'y') : p.options[pickOption(p, choice)].label;
   }
@@ -1427,7 +1453,7 @@ export class Hub extends EventEmitter {
     const keys = answerIndexKeys(p, index, a.term.modes.applicationCursorKeysMode);
     if (!keys) throw new Error(`${id}: seçenek artık geçerli değil`);
     for (const k of keys) { a.proc.write(k); await new Promise((r) => setTimeout(r, 80)); }
-    a.lastOutput = Date.now(); this.emit('change');
+    a.lastOutput = Date.now(); this.noteActivity(); this.emit('change');
     return p.options[index].label;
   }
 
@@ -1608,6 +1634,8 @@ export class Hub extends EventEmitter {
     // which would include the owner themself).
     if (run && runAsOf(this.cfg, owner) && !rule.auto && !rule.approvers?.length) throw new Error(`gate: ${cls} sınıfında onaylayan rol tanımlı değil (gatePolicy); bu kullanıcının komutlu gate'i açılamaz`);
     const seq = this.gates.open(from, t, flat(detail, 20_000), { cls, run, owner, rol, approvers: rule.auto ? undefined : rule.approvers });
+    this.noteActivity();
+    this.cancelQuiesce('gate');
     const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
     this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} açıldı${cls !== 'normal' ? ` [${cls}]` : ''}: ${t}`, ...tag });
     if (rule.auto) {
@@ -1710,6 +1738,7 @@ export class Hub extends EventEmitter {
       }
     }
     this.gates.decide(seq, decision as 'yes' | 'no', by);
+    this.noteActivity();
     this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} ${decision === 'yes' ? 'onaylandı' : 'reddedildi'}: ${g.title}`, by, ...tag });
     this.emit('gate', { kind: decision, seq, from: g.from, title: g.title, by });
     if (decision === 'yes') this.startGateRun(seq);
@@ -1748,6 +1777,84 @@ export class Hub extends EventEmitter {
     if (this.gateRuns.size > 500) this.gateRuns.delete(this.gateRuns.keys().next().value!);
   }
 
+  // ── idle / quiesce / resume: something outside coban (a sleep timer) asks whether anything is going on and, in the
+  // same step, has coban stop taking updates for a while. coban never decides to sleep itself.
+  get lastActivityAt(): number { return Math.max(this.startedAt, this.activityAt, Number(this.bridge?.lastUserActivityAt) || 0); }
+  noteActivity() { this.activityAt = this.now(); }
+  // A key in the TUI: activity, and the end of a quiesce.
+  noteInput() { this.noteActivity(); this.cancelQuiesce('tuş'); }
+
+  private quiesced(): boolean {
+    if (this.quiesceEnd !== undefined && this.now() >= this.quiesceEnd) this.quiesceEnd = undefined;   // the bridge went on by itself
+    return this.quiesceEnd !== undefined;
+  }
+  get quiescedUntil(): number | undefined { return this.quiesced() ? this.quiesceEnd : undefined; }
+  quiesceLeftMs(): number { return this.quiesced() ? this.quiesceEnd! - this.now() : 0; }
+
+  idleStatus(): IdleStatus {
+    const reasons: string[] = [];
+    let working = 0, idle = 0, blocked = 0;
+    for (const id of this.order) {
+      const st = this.agents.get(id)?.status;
+      if (st === 'working' || st === 'starting') { working++; reasons.push(`isci:${id}`); }
+      else if (st === 'idle') idle++;
+      else if (st === 'blocked') blocked++;
+    }
+    if (this.queue.length) reasons.push(`kuyruk:${this.queue.length}`);
+    if (blocked) reasons.push(`izin:${blocked}`);
+    const gates = this.gates.list();
+    for (const g of gates) reasons.push(`gate:${g.seq}`);
+    if (this.plan) reasons.push(`plan:${this.plan.seq}`);
+    let gateRuns = 0;
+    for (const [seq, r] of this.gateRuns) if (!r.result) { gateRuns++; reasons.push(`yurutme:${seq}`); }
+    return {
+      idle: !reasons.length, reasons, quietMs: Math.max(0, this.now() - this.lastActivityAt),
+      agents: { working, queued: this.queue.length, idle },
+      approvals: blocked, gates: gates.length, plans: this.plan ? 1 : 0, gateRuns,
+      source: { kind: this.cfg.telegram?.source ? 'cmd' : 'poll', up: !!this.bridge, paused: this.quiesced() },
+    };
+  }
+
+  // Checked and acted on in one synchronous step: nothing can start between the idle check and the pause.
+  quiesce(p: any, by = 'user'): { ok: boolean; status: IdleStatus } {
+    const forMs = Number(p?.forMs), minQuietMs = Number(p?.minQuietMs);
+    if (!Number.isInteger(forMs) || forMs < QUIESCE_MIN_MS || forMs > QUIESCE_MAX_MS) throw new Error('quiesce: forMs 30 sn – 15 dk arası olmalı');
+    if (!Number.isFinite(minQuietMs) || minQuietMs < 0) throw new Error('quiesce: minQuietMs negatif olmayan bir sayı olmalı');
+    const roles = p?.notifyRoles === undefined ? undefined : p.notifyRoles;
+    if (roles !== undefined && (!Array.isArray(roles) || !roles.every((r: unknown) => typeof r === 'string'))) throw new Error('quiesce: notifyRoles string dizisi olmalı');
+    const status = this.idleStatus();
+    const ok = status.idle && status.quietMs >= minQuietMs;
+    this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: ok ? `quiesce ok (${Math.round(forMs / 1000)} sn)` : `quiesce red: ${status.reasons.join(', ') || `sessizlik ${Math.round(status.quietMs / 1000)} sn`}`, by });
+    if (!ok) return { ok, status };
+    this.bridge?.pauseIntake?.(forMs);
+    this.quiesceEnd = this.now() + forMs;
+    const notice = typeof p?.notice === 'string' ? oneLine(redact(p.notice), 500) : '';
+    const b = this.bridge;
+    if (notice && b) {
+      const want = roles ?? [roleOf(this.cfg, undefined)].filter(Boolean);
+      for (const u of b.users) {
+        const r = roleOf(this.cfg, u.ad);
+        if (r && want.includes(r)) { try { b.sendTo(u, notice).catch(() => {}); } catch {} }
+      }
+    }
+    this.emit('change');
+    return { ok, status: { ...status, source: { ...status.source, paused: true } } };
+  }
+
+  resumeIntake(by = 'user', why?: string) {
+    this.bridge?.resumeIntake?.();
+    this.quiesceEnd = undefined;
+    this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: why ? `quiesce iptal: ${why}` : 'resume', by });
+    this.emit('change');
+  }
+
+  private cancelQuiesce(why: string) { if (this.quiesced()) this.resumeIntake('coban', why); }
+  // A permission prompt while quiesced (it began idle: none was open) is new: someone has to answer it.
+  private quiesceWatch() {
+    if (!this.quiesced()) return;
+    for (const a of this.agents.values()) if (a.status === 'blocked') { this.cancelQuiesce('izin'); return; }
+  }
+
   async handle(caller: string, method: string, p: any): Promise<unknown> {
     // Outside CLI (or an agent that dropped its token): user rights only with the human's yes in the TUI.
     if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method)) && this.confirmUI) {
@@ -1766,6 +1873,7 @@ export class Hub extends EventEmitter {
       caller = 'user';
     }
     if (USER_ONLY.has(method) && caller !== 'user') throw new Error(`${method} yalnız kullanıcıdan (agent içinden değil)`);
+    if (NO_AGENT.has(method) && caller !== 'user' && caller !== 'anon') throw new Error(`${method} yalnız kullanıcıdan (agent içinden değil)`);
     if (PRIVILEGED.has(method) && !this.privileged(caller)) throw new Error(`${method} yalnız kullanıcıdan veya orkestratörden (${caller} işçi)`);
     // Who decided, for history: the phone bridge (in-process, as 'user') says 'telegram:<ad>'; the user otherwise is the
     // Mac; any other caller is itself (an agent can't claim to be a person).
@@ -1890,6 +1998,9 @@ export class Hub extends EventEmitter {
         return { decision, ...by, ...(g?.run ? { run: g.run } : {}) };
       }
       case 'gates': return { gates: this.gates.list() };
+      case 'idle': return this.idleStatus();
+      case 'quiesce': return this.quiesce(p, by);
+      case 'resume': this.resumeIntake(by); return { ok: true };
       case 'gate_cancel': {   // only the gate's own opener withdraws it (gave up waiting): nobody is left to act on a yes
         const g = this.gates.get(Number(p.seq));
         if (!g) return { ok: false };
