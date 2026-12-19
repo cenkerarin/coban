@@ -1,4 +1,5 @@
 // Idle status (`coban idle`), quiesce (pause taking updates, atomically with the idle check) and resume.
+import './isolate.ts';   // child processes never reach the real secret store
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
