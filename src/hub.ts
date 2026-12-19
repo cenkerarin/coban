@@ -487,6 +487,22 @@ export class Hub extends EventEmitter {
     else { this.resumeTimer = setTimeout(() => this.sendResume(), this.resumeWaitMs); this.resumeTimer.unref?.(); }
   }
 
+  // config autoOrchestrator: start the orchestrator at once, no picker (a headless hub has no one to press Enter).
+  // Called after claimSession, so a carried session's notice goes to it as when it is picked by hand. Never throws.
+  autoStartOrchestrator() {
+    const v = this.cfg.autoOrchestrator;
+    if (!v || this.orchestratorId) return null;
+    const profile = v === true ? this.cfg.orchestrator : String(v);
+    try {
+      const a = this.spawn({ profile, role: 'orchestrator' });
+      this.setFocus(a.id);
+      return a;
+    } catch (e: any) {
+      try { this.post('coban', 'user', `orkestratör kendiliğinden başlatılamadı (autoOrchestrator: ${profile}): ${oneLine(e?.message ?? String(e), 200)}`); } catch {}
+      return null;
+    }
+  }
+
   // Once per session, to the orchestrator (or the user): nothing is restarted, a human decides.
   private sendResume() {
     if (this.resumeSent || !this.sessionCarried.length) return;
@@ -2101,7 +2117,7 @@ export class Hub extends EventEmitter {
     });
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
-    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} }); } finally { process.umask(old); }
+    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.autoStartOrchestrator(); }); } finally { process.umask(old); }
     if (this.cfg.workerSocket?.path) this.listenWorker().catch((e) => { try { this.tellOrch(`işçi soketi açılamadı: ${oneLine(e?.message ?? String(e), 200)}`); } catch {} });
     this.beat();
     clearInterval(this.heartbeatTimer);
