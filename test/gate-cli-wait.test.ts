@@ -1,5 +1,6 @@
 // `coban gate` waits for the decision and, on a gate coban runs itself (gateRun), for the execution's result; it prints
 // both. A stand-in coban on a temporary socket answers gate_request / gate_wait in a scripted order.
+import './isolate.ts';   // child processes never reach the real secret store
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';

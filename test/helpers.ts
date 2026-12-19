@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { isolatedEnv } from './isolate.ts';   // first: no test reaches the real Keychain / secret store
 
 // A test file run on its own (not through `npm test`) must not write to the real ~/.coban either.
 const isolated = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-env-'));
@@ -56,11 +57,11 @@ export async function startCoban(cols = 200, rows = 46, profiles: Profile[] = [f
     profiles,
     ...extra,
   }));
-  const env: Record<string, string> = {
-    ...(process.env as Record<string, string>),
+  const env: Record<string, string> = isolatedEnv({
+    ...process.env,
     COBAN_FROM_SRC: "1", COBAN_CONFIG: path.join(dir, 'config.json'), COBAN_SOCK: sock, COBAN_HISTORY: path.join(dir, 'history.jsonl'), COBAN_SESSION: path.join(dir, 'session.json'),
     PATH: `${path.join(ROOT, 'bin')}:${path.dirname(process.execPath)}:${process.env.PATH}`,
-  };
+  });
   delete env.COBAN_AGENT;
   delete env.COBAN_TOKEN;
   const term = new Terminal({ cols, rows, allowProposedApi: true });
