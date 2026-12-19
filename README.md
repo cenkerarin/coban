@@ -255,8 +255,8 @@ A profile whose command is `claude` and that has such a token starts with `CLAUD
 environment only (never in argv), which Claude Code prefers over the stored `/login`. A token set in the profile's own
 `env` wins; without any, an inherited `CLAUDE_CODE_OAUTH_TOKEN` is dropped for a profile with its own
 `CLAUDE_CONFIG_DIR`, so one account never runs as another. `COBAN_SECRET_*` variables are never passed to agents.
-**runAs workers** (another OS user) get no token: their wrapper takes variables as argv, which a process list shows;
-they keep using that user's own login. `token set/rm` refuse to run inside an agent.
+**runAs workers** (another OS user) get no token: their wrapper takes most variables as argv, which a process list
+shows; they keep using that user's own login. `token set/rm` refuse to run inside an agent.
 
 The setup token is made for inference only, so Coban does not use it for the usage endpoint: while the account's
 `/login` is still valid the server numbers are fetched as before; once it lapses that account shows the local
@@ -542,8 +542,10 @@ what a role may do is up to the wrapper, the hooks or the tools that read them.
 
 **Workers as another OS user (`runAs`).** A linked person's workers can be started through a wrapper command that
 switches to another OS user. coban runs `<runAs> <cwd> env K=V… -- <cmd…>`, passing only the worker's own variables
-(`COBAN_AGENT`, `COBAN_TOKEN`, `COBAN_SOCK`, the profile's `env`, `COBAN_SAHIP`, `COBAN_ROL`); the wrapper should check
-them again before it `exec`s. Such a worker can't open coban's `0600` socket, so `workerSocket` is required: a second
+(`COBAN_AGENT`, `COBAN_SOCK`, the profile's `env`, `COBAN_SAHIP`, `COBAN_ROL`); the wrapper should check them again
+before it `exec`s. argv shows in a process list, so `COBAN_TOKEN` is not among them: coban puts it in the wrapper's
+environment instead, and profile `env` keys that look like secrets (`TOKEN`, `SECRET`, `KEY`, `PASSWORD` in the name)
+are left out of argv with a one-time warning. Such a worker can't open coban's `0600` socket, so `workerSocket` is required: a second
 socket that accepts only runAs workers' tokens (no `anon`, no user-only or privileged calls), for messaging and
 reading. On it each worker sees only its own owner's jobs and shared notes. In a runAs job coban never runs a command
 as itself in the worker's directory: `--worktree`, `--verify` and merges are refused, and a handoff note carries no
@@ -566,7 +568,9 @@ git data.
 
 `mode` is a JSON number (432 = `0o660`, the default); `group` (name or gid) owns the socket, so put `bob` in it and
 not other users. A sudoers line limits what alice may run as bob, e.g.
-`alice ALL=(bob) NOPASSWD: /usr/local/bin/coban-worker`. `coban doctor` reports each runAs user whose `workerSocket` is missing or whose wrapper can't be run.
+`alice ALL=(bob) NOPASSWD: /usr/local/bin/coban-worker`. sudo resets the environment, so sudoers also needs
+`env_keep += COBAN_TOKEN` for that command (e.g. `Defaults!/usr/local/bin/coban-worker env_keep += "COBAN_TOKEN"`),
+or the worker reaches coban without its token. `coban doctor` reports each runAs user whose `workerSocket` is missing or whose wrapper can't be run.
 
 **Running without a terminal.** coban is a TUI; on a server keep it in tmux and attach when you want to look:
 
