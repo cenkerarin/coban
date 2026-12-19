@@ -5,13 +5,14 @@
 // are edited to say who did. Inbound: everything goes through hub.handle('user', …) but only for the methods in
 // PHONE_ALLOWED (never rule_add/rule_rm/agent_token, never "always": those widen permissions and stay at the Mac).
 // Only a private chat whose id is the sender's own and is in the list is listened to. Answers to a command go to who
-// asked; what concerns everyone goes to all. Every text sent is redacted and cut at 1500 chars.
+// asked; what concerns everyone goes to all. Every text sent is redacted and cut at 1500 chars (a gate at 4000).
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
+import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
 import { TG_AD_RE, TG_ROL_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
@@ -29,7 +30,7 @@ export function phoneAllowed(method: string, p: any): boolean {
 export type BridgeHub = EventEmitter & {
   approvals(): { id: string; profile: string; title: string; prompt: Prompt | null }[];
   handle(caller: string, method: string, p: any): Promise<unknown>;
-  gates: { list(): { seq: number; from: string; title: string; detail: string }[] };
+  gates: { list(): GateView[] };
   plan?: { seq: number; title: string; nodes: any[]; warnings?: string[]; from?: string };
   orchestratorId: string;
   list?(): { id: string; role: string; status: string; task?: string }[];
@@ -37,6 +38,8 @@ export type BridgeHub = EventEmitter & {
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
 };
 export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number };
+// A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
+type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
 type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
 type Group = Map<number, number>;                 // chat id → telegram message id: one notice, one copy per user
 type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
@@ -44,7 +47,8 @@ type Outcome = boolean | null | 'timeout';        // approved / rejected · no l
 const MAX_OUT = 1500;
 const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
-const clip = (s: string) => (s.length > MAX_OUT ? s.slice(0, MAX_OUT - 1) + '…' : s);
+const GATE_MAX = 4000;                            // a gate's text: its command must never be cut (Telegram takes 4096)
+const clip = (s: string, max = MAX_OUT) => (s.length > max ? s.slice(0, max - 1) + '…' : s);
 const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id>\n/ ile başlamayan mesaj orkestratöre gider.';
 const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
 // Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
@@ -233,9 +237,29 @@ export class Bridge extends EventEmitter {
     if (next < Infinity) this.wakeAt(next);
   }
 
-  private sendGate(g: { seq: number; from: string; title: string; detail: string }, to?: TelegramUser[]) {
-    const detail = g.detail.trim() ? `\n\n${g.detail.trim().slice(0, 1000)}` : '';
-    return this.say(`⛔ gate #${g.seq} · ${g.from}\n${g.title}${detail}`, [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]], to);
+  // Buttons go only to users who may decide (approvers absent: everyone, as before). The gate's owner, if not one of
+  // them, gets the same text without buttons and who is awaited; anyone else hears nothing unless they asked (/onaylar:
+  // `to` given). The command is shown in full (a gate's run is ≤ 3500 chars); only the detail is cut to fit.
+  private async sendGate(g: GateView, to?: TelegramUser[]): Promise<Group> {
+    const badge = g.cls && g.cls !== 'normal' ? ` [${g.cls}]` : '';
+    const cmd = g.run?.length ? `\nÇalışacak komut:\n${runLine(g.run)}` : '';
+    // the command before anything the requester wrote: a title can't reach it (say, a PEM start redaction masks to the end)
+    const head = `⛔ gate #${g.seq} · ${g.from}${badge}${cmd}${cmd ? '\n\n' : '\n'}${g.title}`;
+    const room = Math.min(1000, GATE_MAX - head.length - 200);
+    const detail = g.detail.trim() && room > 0 ? `\n\n${g.detail.trim().slice(0, room)}` : '';
+    const buttons = [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]];
+    if (!g.approvers) return this.say(head + detail, buttons, to, GATE_MAX);
+    const rolOf = (u: TelegramUser) => (typeof u.rol === 'string' && TG_ROL_RE.test(u.rol) ? u.rol : undefined);
+    const may = (u: TelegramUser) => { const r = rolOf(u); return !!r && g.approvers!.includes(r); };
+    const names = this.cfg.users.filter(may).map((u) => u.ad);
+    const wait = `\n\n${names.length ? names.join(', ') : 'onaylayabilen kimse yok;'} onayı bekleniyor`;
+    const ids: Group = new Map();
+    for (const u of [...(to ?? this.cfg.users)]) {
+      if (!may(u) && !to && u.ad !== g.owner) continue;
+      const id = may(u) ? await this.sendTo(u, head + detail, buttons, true, GATE_MAX) : await this.sendTo(u, head + wait + detail, undefined, true, GATE_MAX);
+      if (id !== null) ids.set(u.chatId, id);
+    }
+    return ids;
   }
 
   private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
@@ -257,16 +281,16 @@ export class Bridge extends EventEmitter {
   }
 
   // To every user (or `to`), one after the other; one chat failing never stops the rest. Returns the copies sent.
-  private async say(text: string, buttons?: TgButton[][], to: readonly TelegramUser[] = this.cfg.users): Promise<Group> {
+  private async say(text: string, buttons?: TgButton[][], to: readonly TelegramUser[] = this.cfg.users, max = MAX_OUT): Promise<Group> {
     const ids: Group = new Map();
-    for (const u of [...to]) { const id = await this.sendTo(u, text, buttons); if (id !== null) ids.set(u.chatId, id); }
+    for (const u of [...to]) { const id = await this.sendTo(u, text, buttons, true, max); if (id !== null) ids.set(u.chatId, id); }
     return ids;
   }
 
   // Everything that goes to a phone passes here: redacted, cut, failures swallowed (null). A chat refusing for good
   // is reported to the others once (until it takes a message again); the report itself never triggers another.
-  async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
-    const t = clip(redact(text));
+  async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true, max = MAX_OUT): Promise<number | null> {
+    const t = clip(redact(text), max);
     try {
       const id = await this.api.send(u.chatId, t, buttons);
       this.unreachable.delete(u.chatId);
@@ -370,12 +394,12 @@ export class Bridge extends EventEmitter {
       if (parts[0] === 'g' && parts.length === 3 && (parts[2] === 'yes' || parts[2] === 'no')) {
         const seq = Number(parts[1]), dk = `g:${seq}`;
         if (this.decided.has(dk) || !this.hub.gates.list().some((g) => g.seq === seq)) return stale(dk);
-        return decide(dk, this.gateMsg, seq, parts[2] === 'yes', () => this.call('gate_decide', { seq, decision: parts[2], by }));
+        return await decide(dk, this.gateMsg, seq, parts[2] === 'yes', () => this.call('gate_decide', { seq, decision: parts[2], by }));
       }
       if (parts[0] === 'p' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) {
         const seq = Number(parts[1]), dk = `p:${seq}`;
         if (this.decided.has(dk) || this.hub.plan?.seq !== seq) return stale(dk);
-        return decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
+        return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
       }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
@@ -385,9 +409,9 @@ export class Bridge extends EventEmitter {
         if (this.decided.has(dk) || !p || keyHash(p.key) !== hash) return stale(dk);
         if (choice !== 'yes' && choice !== 'no') {
           if (!Number.isInteger(index) || index < 0 || index >= p.options.length || /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) return this.reply(cb.id, 'Bu seçenek telefondan verilemez.');
-          return decide(dk, this.approvalMsg, dk, true, () => this.call('approve_option', { id, index, key: p.key, by }));
+          return await decide(dk, this.approvalMsg, dk, true, () => this.call('approve_option', { id, index, key: p.key, by }));
         }
-        return decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }));
+        return await decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }));
       }
       return this.reply(cb.id, 'bilinmeyen buton');
     } catch (e: any) {

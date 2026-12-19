@@ -27,11 +27,16 @@ Agent'ların içinden (veya başka bir terminalden):
                                       ctx görevin içine eklenir (--ctx gibi); files: aynı dosyayı sırasız yazan iki düğüm için uyarı
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
-  coban gate "<başlık>" [--detail-file f] [--timeout sn]
+  coban gate "<başlık>" [--detail-file f] [--timeout sn] [--class c] [--run-json '<argv>'] [--json]
                                       kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; yayın betikleri gibi araçlar kullanır)
                                       çıkış: evet 0 · hayır 1 · zaman aşımı 2 — onayı YALNIZ kullanıcı verir (orkestratör veremez)
+                                      --class: config gateClasses'tan biri (gatePolicy kimin onaylayacağını söyler)
+                                      --run-json: onaylanacak komutun argv'si, JSON dizisi; birebir gösterilir
+                                      --json: {seq, decision, by, run?}
   coban gates                         bekleyen gate'ler
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
+  coban gate-report <seq> --ok|--fail --summary "<özet>" [--undo "<geri alma>"] [--ms n]
+                                      claim edilmiş gate'in sonucunu bir kez bildirir (ana soketten; tek satır, redakte)
   coban map [alt-dizin]               repo haritası: dosyalar, satır sayıları, semboller:satır
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
@@ -93,7 +98,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -381,33 +386,59 @@ async function main() {
     }
     case 'gate': {
       const title = pos.join(' ').trim();
-      if (!title) { console.error('kullanım: coban gate "<başlık>" [--detail-file f] [--timeout sn]'); process.exit(64); }
+      if (!title) { console.error('kullanım: coban gate "<başlık>" [--detail-file f] [--timeout sn] [--class c] [--run-json \'<argv>\'] [--json]'); process.exit(64); }
       const df = typeof flags['detail-file'] === 'string' ? flags['detail-file'] : undefined;
       const detail = df ? fs.readFileSync(df === '-' ? 0 : df, 'utf8') : '';
       const limit = num(flags.timeout);   // none: wait until the human decides
-      const { seq } = await call('gate_request', { title, detail });
+      const cls = typeof flags.class === 'string' ? flags.class : undefined;
+      let run: unknown;
+      if (typeof flags['run-json'] === 'string') {
+        try { run = JSON.parse(flags['run-json']); } catch { console.error('coban gate: --run-json geçerli bir JSON dizisi değil'); process.exit(64); }
+        if (!Array.isArray(run) || !run.every((a) => typeof a === 'string')) { console.error('coban gate: --run-json bir string dizisi olmalı'); process.exit(64); }
+      } else if (flags['run-json'] !== undefined) { console.error('coban gate: --run-json değer ister'); process.exit(64); }
+      const opened = await call('gate_request', { title, detail, ...(cls ? { class: cls } : {}), ...(run ? { run } : {}) });
+      const seq = opened.seq;
       if (process.stderr.isTTY) console.error(`coban: gate #${seq} açıldı, kullanıcının kararı bekleniyor (arayüzde ^b g)…`);
       const end = limit === undefined ? Infinity : Date.now() + Math.max(0, limit) * 1000;
-      let decision = 'pending';
+      let decision = opened.decision ?? 'pending', by: string | undefined = opened.by;
       const withdraw = () => call('gate_cancel', { seq }).catch(() => {});
       process.once('SIGINT', () => { void withdraw().then(() => process.exit(130)); });
-      do {
+      // A yes on a gate coban runs itself (gateRun: a runAs owner's command) comes with the execution: gate_wait's
+      // `run` is then { pending: true } while it runs and { code, out } after (otherwise it is the argv). Wait for it.
+      let result: { pending?: true; code?: number | null; out?: string } | undefined;
+      let ask = opened.decision === 'yes' && !!run;   // an automatic yes: ask once whether coban runs it
+      while (decision === 'pending' || (decision === 'yes' && result?.pending) || ask) {
+        ask = false;
         const left = Math.max(0, Math.ceil((end - Date.now()) / 1000));
-        decision = (await call('gate_wait', { seq, timeout: Math.min(left, 300) })).decision;
-      } while (decision === 'pending' && Date.now() < end);
+        const w = await call('gate_wait', { seq, timeout: Math.min(left, 300), full: true });
+        decision = w.decision; by = w.by ?? by;
+        if (w.run && !Array.isArray(w.run)) result = w.run;
+        if (Date.now() >= end) break;
+      }
       if (decision === 'pending') await withdraw();   // nobody waits on it any more: a later yes must not count
-      print({ seq, decision }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`);
+      const ran = !result ? '' : result.pending ? '\nyürütülüyor (sonuç henüz yok)' : `\nçalıştırıldı: ${result.code === null ? 'öldürüldü/başlatılamadı' : `çıkış ${result.code}`}${result.out ? `\n${result.out.trimEnd()}` : ''}`;
+      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}), ...(result ? { result } : {}) }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}${ran}`);
       process.exit(decision === 'yes' ? 0 : decision === 'no' ? 1 : 2);
     }
     case 'gates': {
       const r = await call('gates', {});
-      return print(r, () => r.gates.length ? r.gates.map((g: any) => `#${g.seq}  ${g.from}  ${one(g.title)}${g.detail ? `  (detay ${g.detail.split('\n').length} satır)` : ''}`).join('\n') : '(bekleyen gate yok)');
+      return print(r, () => r.gates.length ? r.gates.map((g: any) => `#${g.seq}  ${g.from}  ${g.cls && g.cls !== 'normal' ? `[${g.cls}] ` : ''}${one(g.title)}${g.detail ? `  (detay ${g.detail.split('\n').length} satır)` : ''}`).join('\n') : '(bekleyen gate yok)');
     }
     case 'gate-approve': {
       const seq = Number(pos[0]);
       if (!Number.isInteger(seq)) { console.error('kullanım: coban gate-approve <seq> [yes|no]'); process.exit(64); }
       const r = await call('gate_decide', { seq, decision: pos[1] ?? 'yes' });
       return print(r, () => `gate #${seq}: ${(pos[1] ?? 'yes') === 'yes' ? 'onaylandı' : 'reddedildi'}`);
+    }
+    case 'gate-report': {
+      const seq = Number(pos[0]);
+      const use = 'kullanım: coban gate-report <seq> --ok|--fail --summary "<özet>" [--undo "<geri alma>"] [--ms n]';
+      if (!Number.isInteger(seq) || !!flags.ok === !!flags.fail || typeof flags.summary !== 'string') { console.error(use); process.exit(64); }
+      if (flags.undo !== undefined && typeof flags.undo !== 'string') { console.error(use); process.exit(64); }
+      const ms = flags.ms === undefined ? undefined : Number(flags.ms);
+      if (ms !== undefined && !(Number.isFinite(ms) && ms >= 0)) { console.error('coban gate-report: --ms negatif olmayan bir sayı olmalı'); process.exit(64); }
+      const r = await call('gate_report', { seq, ok: !!flags.ok, summary: flags.summary, ...(typeof flags.undo === 'string' ? { undo: flags.undo } : {}), ...(ms !== undefined ? { ms } : {}) });
+      return print(r, () => `gate #${seq}: sonuç bildirildi`);
     }
     case 'map': console.log(repoMap(process.cwd(), pos[0] ?? '')); return;
     case 'help': case '-h': case '--help': console.log(HELP); return;

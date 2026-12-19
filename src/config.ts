@@ -30,6 +30,13 @@ export type Config = {
   telegram?: { enabled?: boolean; chatId?: number; users?: TelegramUser[] };   // enabled:false → no bridge on this machine (default true); phone bridge (src/telegram.ts): the people (each in their own private chat) it listens to; token only in Keychain (coban/telegram-bot); `coban telegram link/unlink` edit it. chatId: old single-chat form, read as user 'sahip'
   workerSocket?: { path: string; mode?: number; group?: string };   // second socket for runAs workers (they can't reach the 0600 main one): file mode (default 0o660) and group; required when any user has runAs
   defaultRole?: string;          // role (COBAN_ROL) of a job with no owner (started from the TUI / this machine); absent = no role. coban only carries role names, never interprets them
+  gateClasses?: string[];        // gate classes `coban gate --class` may ask for (default ['normal']; 'normal' is always one)
+  gatePolicy?: Record<string, Record<string, GateRule>>;   // role → class → rule (see GateRule); none = ask, as before
+  gateAutoAllowed?: string[];    // the only classes 'auto' may apply to (never 'normal'); 'auto' elsewhere → warning, {ask: [defaultRole]}
+  gateNotify?: string[];         // roles whose users get a Telegram line for each automatic approval
+  gateHumanOnly?: string[];      // classes whose gates gate_claim takes only when a person (not a 'policy:' auto yes) approved them
+  gateClaimMaxAgeMs?: number;    // gate_claim: how old a yes may be (default 15 min)
+  gateRun?: { cmd: string[]; cwd: string; timeoutMs?: number };   // executor for a runAs owner's approved command: `<cmd…> <seq> -- <run…>` in cwd (absolute, fixed), clean env, no shell (default timeout 30 min)
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   profiles: Profile[];
 };
@@ -48,6 +55,49 @@ const validRol = (r: unknown): string | undefined => (typeof r === 'string' && T
 export function roleOf(cfg: Config, owner?: string): string | undefined {
   if (owner) return validRol(telegramUsers(cfg).find((u) => u.ad === owner)?.rol);
   return validRol(cfg?.defaultRole);
+}
+
+// Gate policy (role × class): 'auto' = approved at once (by 'policy:<rol>'), 'ask' = asked as always (the job's owner or
+// any linked user), {ask: [roles]} = only users in these roles may decide. coban never interprets class or role names.
+export type GateRule = 'auto' | 'ask' | { ask: string[] };
+export const GATE_CLASS_RE = /^[a-z0-9-]{1,20}$/;
+
+// Classes a gate may be opened with: the configured valid names, 'normal' always among them.
+export function gateClasses(cfg: Config): string[] {
+  const out = ['normal'];
+  for (const c of Array.isArray(cfg?.gateClasses) ? cfg.gateClasses : []) if (typeof c === 'string' && GATE_CLASS_RE.test(c) && !out.includes(c)) out.push(c);
+  return out;
+}
+
+const autoOk = (cfg: Config, cls: string) => cls !== 'normal' && Array.isArray(cfg?.gateAutoAllowed) && cfg.gateAutoAllowed.includes(cls);
+const roles = (x: unknown): string[] => (Array.isArray(x) ? x.filter((r): r is string => !!validRol(r)) : []);
+
+// What a gate of class `cls` opened by a job of role `rol` needs: { auto: true }, or who may decide (approvers absent =
+// anyone, as before). 'auto' outside gateAutoAllowed (and for 'normal') or an unreadable rule falls back to
+// {ask: [defaultRole]}; with no defaultRole nobody can approve it (it can still be withdrawn or time out).
+export function gateRule(cfg: Config, rol: string | undefined, cls: string): { auto: true } | { auto?: false; approvers?: string[] } {
+  const r: unknown = rol ? cfg?.gatePolicy?.[rol]?.[cls] : undefined;
+  if (r === undefined || r === 'ask') return {};
+  if (r && typeof r === 'object' && Array.isArray((r as any).ask)) return { approvers: roles((r as any).ask) };
+  if (r === 'auto' && autoOk(cfg, cls)) return { auto: true };
+  const d = validRol(cfg?.defaultRole);   // 'auto' where it isn't allowed, or a rule coban can't read: the safe side
+  return { approvers: d ? [d] : [] };
+}
+
+// Problems in the gate settings, one line each, for the user when the config is (re)loaded.
+export function gatePolicyWarnings(cfg: Config): string[] {
+  const out: string[] = [];
+  const known = gateClasses(cfg);
+  for (const c of Array.isArray(cfg?.gateClasses) ? cfg.gateClasses : []) if (typeof c !== 'string' || !GATE_CLASS_RE.test(c)) out.push(`gateClasses: geçersiz sınıf adı ${JSON.stringify(c)} yok sayıldı`);
+  for (const [rol, byCls] of Object.entries(cfg?.gatePolicy ?? {})) {
+    if (!validRol(rol)) { out.push(`gatePolicy: geçersiz rol adı ${JSON.stringify(rol)}`); continue; }
+    for (const [cls, rule] of Object.entries(byCls ?? {})) {
+      if (!known.includes(cls)) out.push(`gatePolicy.${rol}.${cls}: sınıf gateClasses'ta yok`);
+      if (rule === 'auto' && !autoOk(cfg, cls)) out.push(`gatePolicy.${rol}.${cls}: 'auto' yalnız gateAutoAllowed sınıflarında geçerli; bunun yerine ${cfg?.defaultRole ? `{ask: [${cfg.defaultRole}]}` : 'kimse onaylayamaz'} uygulanıyor`);
+      else if (rule !== 'auto' && rule !== 'ask' && !(rule && typeof rule === 'object' && Array.isArray((rule as any).ask))) out.push(`gatePolicy.${rol}.${cls}: bilinmeyen kural ${JSON.stringify(rule)}; ${cfg?.defaultRole ? `{ask: [${cfg.defaultRole}]}` : 'kimse onaylayamaz'} uygulanıyor`);
+    }
+  }
+  return out;
 }
 
 // The wrapper an owner's workers start through (TelegramUser.runAs), or undefined: they run as coban's own user.

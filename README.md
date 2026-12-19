@@ -361,6 +361,87 @@ closes without deciding. From your own terminal, `coban gate-approve <N> [yes|no
 user-rights requests, showing the hub's record of the gate). `gate_decide` is user-only: the orchestrator and workers
 get `yalnız kullanıcıdan`. When the agent that opened a gate is killed, its gates are dropped (answered no).
 
+### Gate classes and roles
+
+Every gate has a **class**: `normal` unless the opener asks for one listed in `gateClasses` (`coban gate --class prod …`;
+names are lower case, digits and `-`, at most 20; an unknown class is refused). The gate's **owner and role** are those
+of the job that opened it (its owner's `rol`, or `defaultRole` for a job with no owner; see *Roles* under
+[Running on a headless server](#running-on-a-headless-server)), never what the request says. coban never interprets
+class or role names: what `prod` means is up to you. `gatePolicy` maps role → class → rule:
+
+| rule | effect |
+|---|---|
+| `"ask"` or none | as before: the job's owner or any linked user decides |
+| `{ "ask": ["admin"] }` | only users with one of these roles decide (the coban window counts as `defaultRole`, a Telegram user as their `rol`); anyone else's answer is refused and logged, the gate stays open |
+| `"auto"` | approved at once, `by` = `policy:<rol>`; only for classes in `gateAutoAllowed` (never `normal`) |
+
+`"auto"` outside `gateAutoAllowed`, or a rule coban can't read, is treated as `{ "ask": [<defaultRole>] }` (with no
+`defaultRole` nobody can approve it; it can still be withdrawn or time out) and is reported as a warning when the config
+is loaded. A socket caller without an agent token (`anon`) never gets an automatic yes. The other settings:
+
+- `gateNotify`: roles whose linked users get one Telegram line for each automatic approval and for each reported result.
+- `gateHumanOnly`: classes that need a person's yes: a `policy:` yes on them is not claimable (`gate_claim` → `insan`)
+  and is not run by `gateRun`.
+- `gateClaimMaxAgeMs`: how old a yes may be when it is claimed (default 15 minutes).
+- `gateRun`: the executor for approved commands of `runAs` owners (below).
+
+```json
+{
+  "defaultRole": "admin",
+  "gateClasses": ["prod", "danger"],
+  "gatePolicy": {
+    "admin":  { "prod": "auto",                "danger": { "ask": ["admin"] } },
+    "member": { "prod": { "ask": ["admin"] },  "danger": { "ask": ["admin"] } }
+  },
+  "gateAutoAllowed": ["prod"],
+  "gateHumanOnly": ["danger"],
+  "gateNotify": ["admin"],
+  "gateClaimMaxAgeMs": 900000,
+  "gateRun": { "cmd": ["/usr/local/bin/coban-gate-run"], "cwd": "/var/lib/coban-gate", "timeoutMs": 1800000 },
+  "telegram": {
+    "users": [
+      { "ad": "alice", "chatId": 111111111, "rol": "admin" },
+      { "ad": "bob", "chatId": 222222222, "rol": "member", "runAs": "sudo -n -u bob -- /usr/local/bin/coban-worker" }
+    ]
+  }
+}
+```
+
+Here alice's `prod` steps go through at once (and admins are told), bob's `prod` steps wait for an admin, and `danger`
+always waits for an admin's own yes.
+
+**The command a gate approves.** `coban gate "<title>" --class prod --run-json '["deploy","web","--ref","3f2a…"]'`
+freezes the exact argv in the gate: the approver sees it verbatim as one shell line, and a yes is a yes for that argv
+only. It must be a non-empty array of strings, at most 4 KB as JSON, without control or invisible characters, and with
+nothing redaction would mask (a secret in argv would end up on a phone and in logs: such a gate is not opened).
+`--json` prints `{ seq, decision, by?, run?, result? }`; the exit codes stay 0 yes, 1 no, 2 timeout.
+
+**`gateRun`.** A worker running as another OS user (`runAs`) must not run its approved command with anyone else's
+rights. For such an owner, a gate with a command opens only if `gateRun` is set and the rule names approving roles (or
+is `"auto"`); after the yes coban itself runs `<cmd…> <seq> -- <run…>`: no shell, in the fixed absolute `cwd` (never the
+worker's directory), with a clean environment (`PATH`, `HOME`, `LANG` and `COBAN_SOCK` = the main socket), and kills
+its process group after `timeoutMs` (default 30 minutes). It is not run when the owner approved their own command or
+when a `gateHumanOnly` class got only a `policy:` yes. `coban gate` then waits for the run too and prints its exit code
+and the last 8 KB of its output (redacted) — in `--json` as `result: { code, out }` (`code` is `null` when it was killed
+or could not start). An execution failure still exits **0** (the gate was approved): read `result.code`. Owners without
+`runAs` run their approved command themselves.
+
+**`gate_claim` / `gate_report` (socket).** The socket speaks one JSON line per request,
+`{"token": "<COBAN_TOKEN or empty>", "method": "…", "params": {…}}`, answered by `{"ok": true, "result": …}` or
+`{"ok": false, "error": "…"}`. A tool that performs an approved step (the `gateRun` executor, or a deploy script an
+owner runs) proves the yes before acting, on the **main socket only** (the `workerSocket` doesn't offer these calls):
+
+- `gate_claim` `{ seq, cls, runSha }` → `{ owner?, rol?, by?, agent, decidedAt }`. `runSha` is the hex sha256 of
+  `JSON.stringify(run)` — the compact JSON of the argv, e.g. `printf '%s' '["deploy","web"]' | sha256sum`. A claim
+  succeeds **once**, for a yes on that class and exactly that argv, no older than `gateClaimMaxAgeMs`. A refusal's
+  error is one word: `yok` (unknown gate), `karar` (not a yes, or not decided yet), `sinif` (other class), `komut`
+  (other command), `kullanildi` (already claimed), `sure` (too old), `insan` (`gateHumanOnly` class approved by policy).
+  Every claim and refusal is a feed and history line.
+- `gate_report` `{ seq, ok, summary, undo?, ms? }`, once per claimed gate: the result goes to the feed, history, the
+  gate's owner and the `gateNotify` roles (`🛠 [bob · w1 · g7] deploy web … · ✓ 2m · geri al: …`). A claimed gate with no
+  report after 2 hours gets one `g<N> sonuç bildirilmedi` line. From a shell:
+  `coban gate-report <seq> --ok|--fail --summary "<summary>" [--undo "<how to undo>"] [--ms n]`.
+
 ## Keeping context small
 
 Each request an agent makes re-reads its whole context (Claude Code alone is ~45k tokens before any work), so coban
