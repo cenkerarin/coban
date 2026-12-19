@@ -17,6 +17,7 @@ export type Profile = {
 
 export type Config = {
   orchestrator: string;          // profile preselected in the orchestrator picker
+  autoOrchestrator?: boolean | string;   // true → start the orchestrator (profile `orchestrator`) as soon as coban opens, no picker; a profile id → that profile. For headless hubs; absent/false = wait for the picker (default)
   orchestratorModel?: string;    // overrides the profile's model when it runs as orchestrator
   notifyDelay?: number;          // seconds a worker must stay continuously blocked before a notification (default 20)
   stuckMinutes?: number;         // watchdog: a 'working' worker whose screen hasn't changed this long is reported as stuck (default 8, 0 = off)

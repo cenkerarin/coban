@@ -39,7 +39,8 @@ export type BridgeHub = EventEmitter & {
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
 };
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
-export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number } };
+// conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[] };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
 type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
@@ -121,7 +122,8 @@ export class Bridge extends EventEmitter {
 
   // Listen to the hub and take updates (getUpdates, or the external source) until `signal` aborts. Never throws:
   // Telegram or the source being away only delays messages. Another getUpdates listener on the bot (409) ends it for
-  // good: the bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError'.
+  // good once it outlasts pollLoop's retry window (CONFLICT_WAITS, ~2.5 min; a single 409 is retried silently): the
+  // bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError'.
   start(signal: AbortSignal) {
     this.attach();
     this.kick();
@@ -146,7 +148,7 @@ export class Bridge extends EventEmitter {
       void pollLoop(this.api, (u) => this.onPolled(u), sig, undefined, (e, n) => {
         if (e instanceof TgConflict) { this.detach(); this.emit('conflict', e); }
         else if (n === 1) this.emit('down', e);
-      }, { skipBacklog });
+      }, { skipBacklog, ...(this.cfg.conflictWaits ? { conflictWaits: this.cfg.conflictWaits } : {}) });
     };
     this.intake = {
       pause: () => { ctl?.abort(); ctl = null; },
@@ -565,7 +567,7 @@ function tokenProblem(why: 'missing' | 'perms' | 'invalid-name', env: NodeJS.Pro
   return { where, setup: setupHint(SECRET_NAME, backend, secretsDir(env)) };
 }
 
-type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal };
+type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal; conflictWaits?: readonly number[] };
 // bridge/notifier: the hub's (hub.ts); startTelegram sets bridge while it runs, so notices without a desktop go to it.
 type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown; bridge?: { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> } | null; notifier?: (title: string, text: string) => void };
 
@@ -582,7 +584,7 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   const token = r.value;
   let source: ReturnType<typeof telegramSource>;
   try { source = telegramSource(cfg); } catch (e: any) { feed(`telegram: ${e.message}`); return null; }
-  const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20, ...(source ? { source } : {}) }, new TgApi(token, deps.fetchImpl ?? fetch));
+  const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20, ...(source ? { source } : {}), ...(deps.conflictWaits ? { conflictWaits: deps.conflictWaits } : {}) }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
   b.on('sourceError', (e: Error) => feed(`telegram kaynağı: ${e.message}`));

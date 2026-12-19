@@ -93,6 +93,9 @@ export class TgApi {
   }
 }
 
+// Waits after the 1st, 2nd… 409 in a row (2 min 40 s in all) before the bridge gives up on getUpdates.
+export const CONFLICT_WAITS: readonly number[] = [5_000, 15_000, 45_000, 95_000];
+
 const delay = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) => {
   if (signal?.aborted) return resolve();
   const t = setTimeout(done, ms);
@@ -101,8 +104,10 @@ const delay = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve) 
 });
 
 // Long-poll until `signal` aborts. After a successful getUpdates the offset is the last id + 1 (Telegram then forgets
-// what came before). A TgConflict (another listener on this bot) ends the loop: onError is told once, no retry.
-// On any other failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
+// what came before). A TgConflict (409: another listener on this bot) is not final at once: Telegram also answers 409
+// once when this client's previous long-poll hasn't closed yet. It waits conflictWaits[k] ms after the k-th 409 in a
+// row and tries again, silently; a successful getUpdates resets the count. Only a 409 after the last wait ends the
+// loop, and only then is onError told (once). On any other failure it waits min(60, 2^n) s (n = failures in a row - 1) and tries again; never throws.
 // skipBacklog: the first successful poll only moves the offset past what is queued (sent while coban was off: a
 // yesterday's "/dur w1" must not run now) and hands nothing to onUpdate.
 export async function pollLoop(
@@ -111,10 +116,12 @@ export async function pollLoop(
   signal: AbortSignal,
   sleep: (ms: number, signal?: AbortSignal) => Promise<void> = delay,
   onError?: (e: Error, fails: number) => void,
-  opts: { skipBacklog?: boolean } = {},
+  opts: { skipBacklog?: boolean; conflictWaits?: readonly number[] } = {},
 ): Promise<void> {
+  const waits = opts.conflictWaits ?? CONFLICT_WAITS;
   let offset = 0;
   let fails = 0;
+  let conflicts = 0;
   let skip = !!opts.skipBacklog;
   while (!signal.aborted) {
     let ups: TgUpdate[];
@@ -122,13 +129,18 @@ export async function pollLoop(
       ups = skip ? await api.getUpdates(-1, 0, signal) : await api.getUpdates(offset, 50, signal);
     } catch (e: any) {
       if (signal.aborted) break;
+      if (e instanceof TgConflict) {
+        if (conflicts < waits.length) { await sleep(waits[conflicts++], signal); continue; }
+        try { onError?.(e, fails + 1); } catch {}
+        break;
+      }
       fails++;
       try { onError?.(e, fails); } catch {}
-      if (e instanceof TgConflict) break;
       await sleep(Math.min(60, 2 ** (fails - 1)) * 1000, signal);
       continue;
     }
     fails = 0;
+    conflicts = 0;
     if (skip) {
       skip = false;
       for (const u of ups) offset = Math.max(offset, u.id + 1);

@@ -177,3 +177,45 @@ test('real coban: a second coban on a busy socket leaves the live record alone; 
     assert.deepEqual(readSession(file).map((p) => p.id), ['canli'], 'quit kept the unfinished worker');
   } finally { await c.stop(); }
 });
+
+// ── autoOrchestrator: a headless hub starts its orchestrator itself; the carried notice still goes to it ──
+test('autoOrchestrator: off by default — nothing starts', () => {
+  const h = newHub();
+  assert.equal(h.autoStartOrchestrator(), null);
+  assert.equal(h.agents.size, 0);
+});
+
+test('autoOrchestrator: true → config.orchestrator starts, focused; the carried session notice goes to it', async () => {
+  const dir = tmp(), file = path.join(dir, 'session.json');
+  writeSession([{ id: 'w', profile: 'slow', task: 'yarım iş', cwd: dir }], [], file);
+  const h = new Hub({ ...cfg(), orchestrator: 'slow', autoOrchestrator: true }); hubs.push(h);
+  h.claimSession(file);
+  const a = h.autoStartOrchestrator();
+  assert.ok(a);
+  assert.equal(a!.role, 'orchestrator');
+  assert.equal(a!.profile.id, 'slow');
+  assert.equal(h.focus, a!.id);
+  await until(() => notices(h).length === 1, 2000);
+  assert.equal(notices(h)[0].to, a!.id);
+  assert.equal(h.autoStartOrchestrator(), null, 'one orchestrator only');
+  assert.equal([...h.agents.values()].filter((x) => x.role === 'orchestrator').length, 1);
+  h.shutdown();
+});
+
+test('autoOrchestrator: a profile id picks that profile; an unknown one is a feed line, no throw', () => {
+  const h = new Hub({ ...cfg(), autoOrchestrator: 'slow' }); hubs.push(h);
+  assert.equal(h.autoStartOrchestrator()?.profile.id, 'slow');
+  h.shutdown();
+  const h2 = new Hub({ ...cfg(), autoOrchestrator: 'yok' }); hubs.push(h2);
+  assert.equal(h2.autoStartOrchestrator(), null);
+  assert.ok(h2.log.some((m) => m.to === 'user' && /kendiliğinden başlatılamadı \(autoOrchestrator: yok\)/.test(m.text)));
+  h2.shutdown();
+});
+
+test('autoOrchestrator: the real coban starts it without a key press', async () => {
+  const c = await startCoban(160, 40, [slow as any], { autoOrchestrator: true });
+  try {
+    await until(async () => (await c.cli('', 'agents')).includes('★'), 8000);
+    assert.match(await c.cli('', 'agents'), /slow.*★/);
+  } finally { await c.stop(); }
+});

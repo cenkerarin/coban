@@ -303,7 +303,7 @@ test('always option never offered on phone', async () => {
 });
 
 // ── C4: single listener (409) and telegram.enabled ──
-import { pollLoop, TgApi as RealTgApi, TgConflict } from '../src/telegram-api.ts';
+import { pollLoop, TgApi as RealTgApi, TgConflict, CONFLICT_WAITS } from '../src/telegram-api.ts';
 import { startTelegram } from '../src/telegram.ts';
 
 const TOK = '999:SECRETtokenVALUE';
@@ -331,30 +331,75 @@ test('getUpdates 409 → TgConflict, token scrubbed', async () => {
   assert.ok(!err.message.includes('SECRET'));
 });
 
-test('pollLoop stops on TgConflict: no retry, onError once', async () => {
+test('pollLoop: a 409 that outlasts the waits ends it; onError once, after the last wait', async () => {
   let n = 0;
-  const errs: number[] = [];
+  const errs: number[] = [], slept: number[] = [];
   const api = { getUpdates: async () => { n++; throw new TgConflict('telegram getUpdates: 409 Conflict'); } };
-  await pollLoop(api, () => {}, new AbortController().signal, async () => {}, (_e, k) => { errs.push(k); });
-  assert.equal(n, 1);
+  await pollLoop(api, () => {}, new AbortController().signal, async (ms) => { slept.push(ms); assert.equal(errs.length, 0, 'silent while retrying'); }, (_e, k) => { errs.push(k); });
+  assert.deepEqual(slept, [...CONFLICT_WAITS]);
+  assert.equal(n, CONFLICT_WAITS.length + 1);
   assert.deepEqual(errs, [1]);
+  const total = CONFLICT_WAITS.reduce((a, b) => a + b, 0);
+  assert.ok(total >= 120_000 && total <= 180_000, `window ${total} ms`);
 });
 
-test('telegram çakışmada durur', async () => {
+test('pollLoop: a single 409 is retried silently; a success resets the count', async () => {
+  const ac = new AbortController();
+  const seq = ['409', 'ok', '409', '409', 'ok', '409', '409', '409', 'ok'];
+  let i = 0;
+  const errs: Error[] = [], slept: number[] = [];
+  const api = { getUpdates: async () => {
+    const r = seq[i++];
+    if (r === undefined) { ac.abort(); return []; }
+    if (r === '409') throw new TgConflict('telegram getUpdates: 409 Conflict');
+    return [];
+  } };
+  await pollLoop(api, () => {}, ac.signal, async (ms) => { slept.push(ms); }, (e) => { errs.push(e); }, { conflictWaits: [5, 15, 45] });
+  assert.equal(errs.length, 0, 'never told');
+  assert.deepEqual(slept, [5, 5, 15, 5, 15, 45], 'count restarts after each success');
+});
+
+test('telegram: tek seferlik 409 → köprü açık kalır, kimseye bir şey söylenmez', async () => {
+  const hub = new StartHubFake();
+  const urls: string[] = [];
+  let polls = 0;
+  const f = (async (url: string) => {
+    urls.push(String(url));
+    if (String(url).endsWith('/getUpdates') && polls++ === 0) return new Response(JSON.stringify({ ok: false, error_code: 409, description: 'Conflict: terminated by other getUpdates request' }), { status: 409 });
+    if (String(url).endsWith('/getUpdates')) { await new Promise((r) => setTimeout(r, 20)); return new Response(JSON.stringify({ ok: true, result: [] })); }
+    return new Response(JSON.stringify({ ok: true, result: { message_id: 1 } }));
+  }) as unknown as typeof fetch;
+  const env = { COBAN_SECRETS: 'env', COBAN_SECRET_COBAN_TELEGRAM_BOT: TOK };
+  const ac = new AbortController();
+  const b = await startTelegram(hub as any, { orchestrator: 'o', profiles: [], telegram: { users: [{ ad: 'a', chatId: CHAT }] } } as any, { env, fetchImpl: f, signal: ac.signal, conflictWaits: [5, 15, 45] });
+  assert.ok(b);
+  await new Promise((r) => setTimeout(r, 120));
+  const n = urls.filter((u) => u.endsWith('/getUpdates')).length;
+  assert.equal(hub.bridge, b, 'still the hub\'s bridge');
+  assert.ok(hub.listenerCount('change') > 0, 'still attached');
+  ac.abort();
+  assert.ok(n >= 3, `polling went on (${n} getUpdates)`);
+  assert.equal(hub.posts.filter((p) => /409|telegram/.test(p[2])).length, 0, 'no line in the feed');
+  assert.equal(hub.notes.length, 0, 'no notice');
+});
+
+test('telegram: süren 409 → pencere sonunda köprü kapanır, mesaj bir kez', async () => {
   const hub = new StartHubFake();
   const { f, urls } = conflictFetch();
   const env = { COBAN_SECRETS: 'env', COBAN_SECRET_COBAN_TELEGRAM_BOT: TOK };
   const ac = new AbortController();
-  const b = await startTelegram(hub as any, { orchestrator: 'o', profiles: [], telegram: { users: [{ ad: 'a', chatId: CHAT }] } } as any, { env, fetchImpl: f, signal: ac.signal });
+  const b = await startTelegram(hub as any, { orchestrator: 'o', profiles: [], telegram: { users: [{ ad: 'a', chatId: CHAT }] } } as any, { env, fetchImpl: f, signal: ac.signal, conflictWaits: [5, 15, 45] });
   assert.ok(b);
+  assert.equal(hub.bridge, b, 'open while retrying');
+  for (let t = 0; hub.bridge !== null && t < 300; t++) await new Promise((r) => setTimeout(r, 10));
+  assert.equal(hub.bridge, null, 'closed after the window');
   await new Promise((r) => setTimeout(r, 60));
   ac.abort();
-  assert.equal(urls.filter((u) => u.endsWith('/getUpdates')).length, 1, 'no second getUpdates');
+  assert.equal(urls.filter((u) => u.endsWith('/getUpdates')).length, 4, 'first try + one per wait, then no more');
   const lines = hub.posts.filter((p) => /409/.test(p[2]));
   assert.equal(lines.length, 1);
   assert.match(lines[0][2], /köprü kapatıldı/);
   assert.equal(hub.notes.length, 1, 'notifier once');
-  assert.equal(hub.bridge, null, 'closed bridge no longer used for notices');
   assert.equal(hub.listenerCount('change'), 0, 'detached from the hub');
   assert.ok(!JSON.stringify([hub.posts, hub.notes]).includes('SECRET'));
 });
