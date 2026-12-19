@@ -28,6 +28,8 @@ const spyFetch = () => {
   return { f, urls };
 };
 const base = { orchestrator: 'h1', profiles: [] };
+// Tests that fake `security` pin the Keychain backend (off macOS the default is the file backend; COBAN_SECRETS may be set).
+const KEYCHAIN: NodeJS.ProcessEnv = { ...process.env, COBAN_SECRETS: 'keychain' };
 
 test('no config → no network', async () => {
   const hub = new WireHub();
@@ -49,7 +51,7 @@ test('missing keychain token → null + one feed line', async () => {
   const hub = new WireHub();
   const { f, urls } = spyFetch();
   const exec = async () => { throw Object.assign(new Error('security: item not found'), { code: 44 }); };
-  assert.equal(await startTelegram(hub as any, { ...base, telegram: { chatId: 5 } } as any, { exec, fetchImpl: f }), null);
+  assert.equal(await startTelegram(hub as any, { ...base, telegram: { chatId: 5 } } as any, { exec, env: KEYCHAIN, fetchImpl: f }), null);
   assert.equal(urls.length, 0);
   assert.equal(hub.posts.length, 1);
   assert.deepEqual(hub.posts[0].slice(0, 2), ['coban', 'user']);
@@ -62,7 +64,7 @@ test('token in Keychain + chat id → bridge polls; token only in the request UR
   const ac = new AbortController();
   const args: string[][] = [];
   const exec = async (cmd: string, a: string[]) => { args.push([cmd, ...a]); return '999:SECRETtokenVALUE\n'; };
-  const b = await startTelegram(hub as any, { ...base, telegram: { chatId: 5 } } as any, { exec, fetchImpl: f, signal: ac.signal });
+  const b = await startTelegram(hub as any, { ...base, telegram: { chatId: 5 } } as any, { exec, env: KEYCHAIN, fetchImpl: f, signal: ac.signal });
   assert.ok(b instanceof Bridge);
   assert.deepEqual(args[0], ['security', 'find-generic-password', '-s', 'coban/telegram-bot', '-w']);
   await new Promise((r) => setTimeout(r, 40));
