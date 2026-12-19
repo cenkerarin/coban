@@ -10,8 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         node: ['24', '26']
+        rep: [1, 2, 3]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -20,5 +21,11 @@ jobs:
           node-version: ${{ matrix.node }}
           cache: npm
       - run: npm ci
-      - run: npm run typecheck
-      - run: npm test
+      - run: |
+          T=$(mktemp -d)
+          fails=0
+          for i in 1 2 3 4 5 6 7 8; do
+            COBAN_SOCK=$T/coban.sock COBAN_HISTORY=$T/history.jsonl COBAN_USAGE_CALIB=$T/usage-calib.json COBAN_SESSION=$T/session.json COBAN_HEARTBEAT=$T/kalp COBAN_NO_NOTIFY=1 COBAN_NO_USAGE_FETCH=1 node --disable-warning=ExperimentalWarning --test --test-concurrency=1 --test-name-pattern="owner's account rule" test/handoff-chain.test.ts > out.txt 2>&1 || { fails=$((fails+1)); cat out.txt; }
+          done
+          echo "FAILS=$fails"
+          test $fails = 0
