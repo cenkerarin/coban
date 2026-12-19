@@ -1,4 +1,4 @@
-// User-only gates: an external tool (say tavan, running inside a worker) asks the human before an irreversible step.
+// User-only gates: an external tool (say a release script running inside a worker) asks the human before an irreversible step.
 // Anyone may open one and wait on it; only the human decides (hub: gate_decide is USER_ONLY). Pure data, no I/O.
 export type Decision = 'yes' | 'no';
 export type Gate = { seq: number; from: string; title: string; detail: string; at: number };

@@ -1,5 +1,5 @@
 // Deterministic context packing: a cheap repo map for the orchestrator and code snippets inlined into worker tasks,
-// so workers don't spend requests (each re-reading ~45k of baseline context) searching for code they were pointed at.
+// so workers don't spend requests (each re-reading ~45k of starting context) searching for code they were pointed at.
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';

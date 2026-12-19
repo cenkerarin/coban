@@ -117,7 +117,7 @@ export class Agent extends EventEmitter {
   owner?: string;       // whose job this is (`spawn --for <ad>`, a Telegram user); absent = the Mac's
   handedOff = false;    // hit a limit and its task was already handed to another account (hub.handoff)
 
-  constructor(o: { id: string; profile: Profile; role: Role; task: string; cwd: string; cmd: string; env: Record<string, string>; cols: number; rows: number }) {
+  constructor(o: { id: string; profile: Profile; role: Role; task: string; cwd: string; cmd: string; env: Record<string, string>; cols: number; rows: number; procCwd?: string }) {
     super();
     this.id = o.id;
     this.profile = o.profile;
@@ -132,7 +132,7 @@ export class Agent extends EventEmitter {
     // /bin/sh, not the user's shell: profiles are plain commands and sh exists everywhere (zsh is missing on most Linux).
     // `exec` keeps the agent as the pty's direct child, but `exec VAR=x cmd` would try to run "VAR=x": skip it then.
     this.proc = pty.spawn('/bin/sh', ['-c', /^\s*\w+=/.test(o.cmd) ? o.cmd : `exec ${o.cmd}`], {
-      name: 'xterm-256color', cols: o.cols, rows: o.rows, cwd: o.cwd, env: o.env,
+      name: 'xterm-256color', cols: o.cols, rows: o.rows, cwd: o.procCwd ?? o.cwd, env: o.env,   // procCwd: where the pty starts when that differs from the job's cwd (runAs)
     });
     this.proc.onData((d) => {
       this.lastOutput = Date.now();

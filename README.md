@@ -351,7 +351,7 @@ tells it `plan reddedildi`. Only the orchestrator (or you) may propose; only you
 
 ## Gates (`coban gate`)
 
-A gate is the human's word on an irreversible step, for tools that run inside a worker (e.g. `tavan` before submitting
+A gate is the human's word on an irreversible step, for tools that run inside a worker (e.g. a release script before submitting
 for review, changing a price or buying a domain). `coban gate "<title>" [--detail-file f] [--timeout s]` opens one and
 waits: exit **0** yes, **1** no, **2** timeout (no `--timeout` waits for as long as it takes; a timed-out or Ctrl+C'd
 gate is withdrawn, so a late yes never counts). Anyone may open one (its `from` is the caller's identity, never a stated
@@ -382,6 +382,116 @@ chat are forwarded when the agent asks for them.
 `ctrl+b` then: `c` input line · `y`/`a`/`r` approve / always / reject · `i` next approval · `p`/`P` approve / reject the pending plan · `g` open the oldest gate (`y`/`n`) · `n` new agent · `1-9` select · `j`/`k` next/prev · `o` orchestrator · `m` board panel ·
 `l` toggle feed · `←`/`→` (or `<`/`>`) widen / narrow the chat, arrows repeat for a second without `ctrl+b` (saved as `chatWidth`, 0.3-0.6; the `l` feed toggle is saved as `feedHidden`) · `[`/`]` narrow / widen the feed, `=` reset widths · **drag** the borders between feed│graph│chat with the mouse (hover highlights, live redraw, saved as `feedWidth`/`chatWidth`; columns keep minimum widths) · `s` select mode (release the mouse to copy text) · `u` next unread · `x` close agent · `q` quit ·
 `ctrl+b` send a literal ctrl+b.
+
+## Running on a headless server
+
+coban runs on Linux too; nothing here is specific to one setup. The examples use two people, `alice` (who runs coban)
+and `bob`.
+
+**Secrets.** The Telegram bot token (`coban/telegram-bot`) is read from a secret backend picked by `COBAN_SECRETS`:
+
+| `COBAN_SECRETS` | where the secret `<name>` lives | default on |
+|---|---|---|
+| `keychain` | macOS login Keychain, service `<name>` | macOS |
+| `file` | `$COBAN_SECRETS_DIR/<name>` (default `~/.config/coban/secrets/<name>`) | every other system |
+| `env` | `COBAN_SECRET_<NAME>` (`/`, `.`, `-` → `_`, upper case), e.g. `COBAN_SECRET_COBAN_TELEGRAM_BOT` | — |
+
+A file secret is used only if it is a regular file (no symlink), owned by the user running coban, and not readable or
+writable by group or others (`0400` or `0600`); otherwise it is refused as `izin yanlış` and the value is never read.
+Names are lower case `[a-z0-9._-]` path segments, no `..`. `coban doctor` shows the backend, the directory and the
+command that stores a missing secret, e.g.:
+
+```sh
+install -d -m 0700 ~/.config/coban/secrets/coban
+install -m 0400 /dev/stdin ~/.config/coban/secrets/coban/telegram-bot   # paste the token, then ctrl+d
+```
+
+The directory may also be filled by something else (a provisioning job writing `/run/…/alice/`): point
+`COBAN_SECRETS_DIR` at it; the same ownership and mode rules apply to each file.
+
+**Accounts and limits.** Without a Keychain, Claude Code keeps its login in `$CLAUDE_CONFIG_DIR/.credentials.json`
+(`~/.claude/.credentials.json` without one). coban only reads it for the usage call and never refreshes the token; a
+missing or unreadable file makes that account read `?`. Log in once per config dir on the server with `claude` (it
+prints a link to open in your own browser). For Codex profiles, `coban usage` and the status bar read the newest
+`rate_limits` record Codex writes to `$CODEX_HOME/sessions/YYYY/MM/DD/*.jsonl` (default `~/.codex`), read-only and
+shown with its age like any other stale figure (`~38%? 2sa`).
+
+**Telegram.** Only one process may long-poll a bot. If Telegram answers `409` (the bot is already being polled
+elsewhere), the bridge shuts down for good on this machine and says so (`bot başka bir yerde dinleniyor (409)`); stop
+the other coban and restart this one. To keep a second machine (say a laptop) from competing with the server, set
+`"telegram": { "enabled": false, … }` there: the linked users stay in its config, but no bridge starts. Without a
+desktop (anything but macOS) the notices that would be desktop notifications go as one line through the bridge to the
+first user in `telegram.users`; `"notify": false` turns both off.
+
+**Heartbeat.** While coban runs it writes the current time (ms since epoch) to `~/.coban/kalp` once a minute (atomic,
+`0600`; `COBAN_HEARTBEAT` changes the path). It is left in place on exit: a monitor that alarms when the file's
+timestamp is older than a few minutes catches a crashed or hung coban.
+
+**Roles.** A linked person may carry a `rol` (lower case, digits, `-`, at most 20). Their jobs' workers get it as
+`COBAN_ROL`, and the owner's name as `COBAN_SAHIP`; both are written to history. `defaultRole` is the role of jobs with
+no owner (started from the TUI or the machine itself); an owner without `rol` has none. coban only carries role names:
+what a role may do is up to the wrapper, the hooks or the tools that read them.
+
+**Workers as another OS user (`runAs`).** A linked person's workers can be started through a wrapper command that
+switches to another OS user. coban runs `<runAs> <cwd> env K=V… -- <cmd…>`, passing only the worker's own variables
+(`COBAN_AGENT`, `COBAN_TOKEN`, `COBAN_SOCK`, the profile's `env`, `COBAN_SAHIP`, `COBAN_ROL`); the wrapper should check
+them again before it `exec`s. Such a worker can't open coban's `0600` socket, so `workerSocket` is required: a second
+socket that accepts only runAs workers' tokens (no `anon`, no user-only or privileged calls), for messaging and
+reading. On it each worker sees only its own owner's jobs and shared notes. In a runAs job coban never runs a command
+as itself in the worker's directory: `--worktree`, `--verify` and merges are refused, and a handoff note carries no
+git data.
+
+```json
+{
+  "defaultRole": "admin",
+  "telegram": {
+    "enabled": true,
+    "users": [
+      { "ad": "alice", "chatId": 111111111, "rol": "admin" },
+      { "ad": "bob", "chatId": 222222222, "rol": "dev", "profiller": ["h2"],
+        "runAs": "sudo -n -u bob -- /usr/local/bin/coban-worker" }
+    ]
+  },
+  "workerSocket": { "path": "/run/coban/worker.sock", "mode": 432, "group": "coban-workers" }
+}
+```
+
+`mode` is a JSON number (432 = `0o660`, the default); `group` (name or gid) owns the socket, so put `bob` in it and
+not other users. A sudoers line limits what alice may run as bob, e.g.
+`alice ALL=(bob) NOPASSWD: /usr/local/bin/coban-worker`. `coban doctor` reports each runAs user whose `workerSocket` is missing or whose wrapper can't be run.
+
+**Running without a terminal.** coban is a TUI; on a server keep it in tmux and attach when you want to look:
+
+```sh
+tmux new-session -d -s coban coban      # start
+ssh server -t tmux attach -t coban      # look; detach with ctrl+b d
+```
+
+With tmux's default prefix, coban's own `ctrl+b` keys need `ctrl+b` pressed twice. coban keeps working with nobody attached (the phone bridge and the agents don't need a viewer). To start it at boot, a
+systemd unit for alice:
+
+```ini
+# /etc/systemd/system/coban.service
+[Unit]
+Description=coban (tmux session "coban")
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=forking
+User=alice
+WorkingDirectory=/home/alice
+Environment=COBAN_SECRETS=file
+ExecStart=/usr/bin/tmux new-session -d -s coban coban
+ExecStop=/usr/bin/tmux kill-session -t coban
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+`systemctl enable --now coban`. `PATH` in the unit must reach `coban`, `claude` and `codex` (add
+`Environment=PATH=…` if they live under a user-installed node).
 
 ## Development
 

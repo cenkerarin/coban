@@ -9,11 +9,11 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
-import { execFile } from 'node:child_process';
-import { pollLoop, TgApi, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
+import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { planSummary } from './plan.ts';
 import { renderCost } from './usage.ts';
-import { TG_AD_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
+import { TG_AD_RE, TG_ROL_RE, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
@@ -50,7 +50,7 @@ const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
 // Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
 const PERMANENT = /\b403\b|chat not found|user is deactivated/i;
 
-// Turkish case suffix after an apostrophe, by vowel harmony: ek('w1', 'i') → "w1'i", ek('selin', 'e') → "selin'e".
+// Turkish case suffix after an apostrophe, by vowel harmony: ek('w1', 'i') → "w1'i", ek('bob', 'e') → "bob'a".
 // A final digit is read as its word (1 = bir, 2 = iki …). Good enough for agent ids and user names.
 const DIGITS = ['sıfır', 'bir', 'iki', 'üç', 'dört', 'beş', 'altı', 'yedi', 'sekiz', 'dokuz'];
 const HARMONY_I: Record<string, string> = { a: 'ı', ı: 'ı', e: 'i', i: 'i', o: 'u', u: 'u', ö: 'ü', ü: 'ü' };
@@ -108,11 +108,15 @@ export class Bridge extends EventEmitter {
   }
 
   // Listen to the hub and poll Telegram until `signal` aborts. Never throws: Telegram being away only delays messages.
+  // Another listener on the bot (409) ends it for good: the bridge detaches from the hub and emits 'conflict'.
   start(signal: AbortSignal) {
     this.attach();
     this.kick();
     signal.addEventListener('abort', () => this.detach(), { once: true });
-    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => { if (n === 1) this.emit('down', e); }, { skipBacklog: true });
+    void pollLoop(this.api, (u) => this.onUpdate(u), signal, undefined, (e, n) => {
+      if (e instanceof TgConflict) { this.detach(); this.emit('conflict', e); }
+      else if (n === 1) this.emit('down', e);
+    }, { skipBacklog: true });
   }
 
   attach() {
@@ -261,7 +265,7 @@ export class Bridge extends EventEmitter {
 
   // Everything that goes to a phone passes here: redacted, cut, failures swallowed (null). A chat refusing for good
   // is reported to the others once (until it takes a message again); the report itself never triggers another.
-  private async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
+  async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true): Promise<number | null> {
     const t = clip(redact(text));
     try {
       const id = await this.api.send(u.chatId, t, buttons);
@@ -456,50 +460,67 @@ export class Bridge extends EventEmitter {
 }
 
 // ── wiring (cli.ts) ──────────────────────────────────────────────
-export const KEYCHAIN_SERVICE = 'coban/telegram-bot';
-export type Exec = (cmd: string, args: string[]) => Promise<string>;
-const defaultExec: Exec = (cmd, args) => new Promise((resolve, reject) => {
-  execFile(cmd, args, { timeout: 10_000 }, (e, stdout) => (e ? reject(e) : resolve(String(stdout))));
-});
+export const SECRET_NAME = 'coban/telegram-bot';
+/** @deprecated old name, kept as an alias of SECRET_NAME */
+export const KEYCHAIN_SERVICE = SECRET_NAME;
+export type { Exec };
 
-// The bot token, read from the login Keychain; null when it isn't there. Never logged, never written anywhere.
-export async function readToken(exec: Exec = defaultExec): Promise<string | null> {
-  try {
-    const t = (await exec('security', ['find-generic-password', '-s', KEYCHAIN_SERVICE, '-w'])).trim();
-    return t || null;
-  } catch { return null; }
+// The bot token from the secret backend (Keychain on macOS, permission-checked file elsewhere, or env); null when
+// it isn't there. Never logged, never written anywhere.
+export async function readToken(exec?: Exec, env?: NodeJS.ProcessEnv): Promise<string | null> {
+  return (await readSecret(SECRET_NAME, { exec, env })).value;
 }
 
-const SETUP = `security add-generic-password -s ${KEYCHAIN_SERVICE} -a coban -w`;
+// "<backend>: <name>[; reason]" and the command that stores the token, for the feed / CLI line (never the value).
+function tokenProblem(why: 'missing' | 'perms' | 'invalid-name', env: NodeJS.ProcessEnv = process.env) {
+  const backend = secretBackend(env);
+  const where = `${backend}: ${SECRET_NAME}${why === 'missing' ? '' : `; ${whyText(why)}`}`;
+  return { where, setup: setupHint(SECRET_NAME, backend, secretsDir(env)) };
+}
 
-type Deps = { exec?: Exec; fetchImpl?: typeof fetch; signal?: AbortSignal };
-type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown };
+type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal };
+// bridge/notifier: the hub's (hub.ts); startTelegram sets bridge while it runs, so notices without a desktop go to it.
+type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown; bridge?: { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> } | null; notifier?: (title: string, text: string) => void };
 
 // Starts the bridge when the config has at least one user and the Keychain has the token; else null. Without a
 // `telegram` block it does nothing at all (no Keychain read, no network). Problems become one line in the feed.
 export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {}): Promise<Bridge | null> {
   if (!cfg.telegram) return null;
   const feed = (t: string) => { try { hub.post('coban', 'user', t); } catch {} };
+  if (cfg.telegram.enabled === false) { feed('telegram: bu makinede kapalı (config telegram.enabled=false)'); return null; }
   const users = telegramUsers(cfg);
   if (!users.length) { feed('telegram: sohbet bağlı değil — bota bir mesaj at, sonra `coban telegram link`'); return null; }
-  const token = await readToken(deps.exec);
-  if (!token) { feed(`telegram: Keychain'de bot token'ı yok (${KEYCHAIN_SERVICE}); kurulum: ${SETUP}`); return null; }
+  const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
+  if (r.value === null) { const p = tokenProblem(r.why, deps.env); feed(`telegram: bot token'ı yok (${p.where}); kurulum: ${p.setup}`); return null; }
+  const token = r.value;
   const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20 }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
-  b.start(deps.signal ?? new AbortController().signal);
+  b.on('conflict', () => {
+    const t = 'telegram: bot başka bir yerde dinleniyor (409) — köprü kapatıldı; öteki Çoban\'ı kapatıp yeniden başlat';
+    feed(t);
+    try { hub.notifier?.('coban', t); } catch {}   // sending still works (only getUpdates conflicts): a headless hub tells the first user
+    if (hub.bridge === b) hub.bridge = null;
+  });
+  const signal = deps.signal ?? new AbortController().signal;
+  hub.bridge = b;
+  signal.addEventListener('abort', () => { if (hub.bridge === b) hub.bridge = null; }, { once: true });
+  b.start(signal);
   return b;
 }
 
 // `coban telegram link/unlink`: the config's users are read and written through io (tests pass a fake one).
 export type UsersIo = { ask: (q: string) => Promise<boolean>; out: (s: string) => void; users: () => TelegramUser[]; save: (users: TelegramUser[]) => void };
 
-// `coban telegram link [--ad <ad>]`: finds the private chat that last wrote to the bot and, on a yes, adds it to the
-// users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is renamed.
-export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string } = {}): Promise<number> {
+// `coban telegram link [--ad <ad>] [--rol <rol>]`: finds the private chat that last wrote to the bot and, on a yes, adds
+// it to the users as <ad> (the first one without --ad is "sahip"). A chat already in the list given another --ad is
+// renamed. --rol is written on the user (their jobs' COBAN_ROL); coban does not interpret it.
+export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: string; rol?: string } = {}): Promise<number> {
   if (o.ad !== undefined && !TG_AD_RE.test(o.ad)) { io.out(`geçersiz ad: ${JSON.stringify(o.ad)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
-  const token = await readToken(deps.exec);
-  if (!token) { io.out(`Keychain'de bot token'ı yok. Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${SETUP}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
+  if (o.rol !== undefined && !TG_ROL_RE.test(o.rol)) { io.out(`geçersiz rol: ${JSON.stringify(o.rol)} (küçük harf, rakam ve -; en fazla 20 karakter)`); return 1; }
+  const r = await readSecret(SECRET_NAME, { exec: deps.exec, env: deps.env });
+  if (r.value === null) { const p = tokenProblem(r.why, deps.env); io.out(`Bot token'ı yok (${p.where}). Önce @BotFather ile bot oluştur, token'ı kaydet:\n  ${p.setup}\nsonra bota bir mesaj at ve bu komutu tekrar çalıştır.`); return 1; }
+  const token = r.value;
   let ups: TgUpdate[];
   try { ups = await new TgApi(token, deps.fetchImpl ?? fetch).getUpdates(0, 0); }
   catch (e: any) { io.out(`Telegram'a sorulamadı: ${e.message}${/409/.test(e.message) ? ' (coban açıkken bot zaten dinleniyor; önce arayüzü kapat)' : ''}`); return 1; }
@@ -512,13 +533,21 @@ export async function linkTelegram(io: UsersIo, deps: Deps = {}, o: { ad?: strin
   io.out(`Son mesaj: "${preview}" · sohbet: ${last.chatId}`);
   const ad = o.ad ?? (mine ? mine.ad : users.length ? undefined : 'sahip');
   if (!ad) { io.out('Bağlı kullanıcı var; yenisi için ad ver: coban telegram link --ad <ad>'); return 1; }
-  if (mine && mine.ad === ad) { io.out(`zaten bağlı: ${ad}`); return 0; }
+  if (mine && mine.ad === ad) {
+    if (o.rol === undefined || mine.rol === o.rol) { io.out(`zaten bağlı: ${ad}${mine.rol ? ` (rol ${mine.rol})` : ''}`); return 0; }
+    if (!(await io.ask(`"${ad}" kullanıcısının rolü ${mine.rol ? `"${mine.rol}" → ` : ''}"${o.rol}" olsun mu? (y/n) `))) { io.out('vazgeçildi'); return 1; }
+    mine.rol = o.rol;
+    io.save(users);
+    io.out(`rol yazıldı: ${ad} → ${o.rol}. Açık bir coban config'i yeniden okuyunca geçerli olur.`);
+    return 0;
+  }
   if (users.some((u) => u.ad === ad)) { io.out(`"${ad}" adı başka bir sohbette; önce: coban telegram unlink ${ad}`); return 1; }
   const q = mine
     ? `Bu sohbet (${mine.ad}) "${ad}" olarak yeniden adlandırılsın mı? (y/n) `
     : `Bu sohbet "${ad}" olarak coban'a bağlansın mı? Diğer kullanıcılarla aynı yetkiyle onay verebilir. (y/n) `;
   if (!(await io.ask(q))) { io.out('vazgeçildi'); return 1; }
-  if (mine) mine.ad = ad; else users.push({ ad, chatId: last.chatId });
+  if (mine) { mine.ad = ad; if (o.rol !== undefined) mine.rol = o.rol; }
+  else users.push({ ad, chatId: last.chatId, ...(o.rol !== undefined ? { rol: o.rol } : {}) });
   io.save(users);
   io.out(`${mine ? 'yeniden adlandırıldı' : 'bağlandı'}: ${ad} (sohbet …${String(last.chatId).slice(-4)}). Açık bir coban config'i yeniden okuyunca geçerli olur; Telegram hesabında iki adımlı doğrulama açık olsun.`);
   return 0;

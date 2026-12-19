@@ -6,7 +6,7 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { Bridge, linkTelegram, unlinkTelegram, telegramList, type BridgeHub } from '../src/telegram.ts';
 import { telegramUsers, type TelegramUser } from '../src/config.ts';
 import type { TgApi, TgButton, TgUpdate } from '../src/telegram-api.ts';
@@ -226,6 +226,8 @@ const updatesFetch = (chatId: number, chatType = 'private') => (async () => new 
   { update_id: 1, message: { message_id: 1, chat: { id: chatId, type: chatType }, from: { id: chatId }, text: '/start' } },
 ] }), { status: 200 })) as unknown as typeof fetch;
 const exec = async () => '1:tok';
+// exec fakes `security`: pin the Keychain backend (the default is the file backend off macOS, and COBAN_SECRETS may be set).
+const KEYCHAIN: NodeJS.ProcessEnv = { ...process.env, COBAN_SECRETS: 'keychain' };
 function io(start: TelegramUser[], yes = true) {
   const st = { users: start.map((u) => ({ ...u })), out: [] as string[], saves: 0 };
   return { st, io: { ask: async () => yes, out: (s: string) => { st.out.push(s); }, users: () => st.users, save: (u: TelegramUser[]) => { st.users = u; st.saves++; } } };
@@ -233,28 +235,28 @@ function io(start: TelegramUser[], yes = true) {
 
 test('link --ad adds, same chat with another --ad renames, unlink removes, bad name refused', async () => {
   const a = io([{ ad: 'sahip', chatId: C }]);
-  assert.equal(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(S) }, { ad: 'selin' }), 0);
+  assert.equal(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(S) }, { ad: 'selin' }), 0);
   assert.deepEqual(a.st.users, [{ ad: 'sahip', chatId: C }, { ad: 'selin', chatId: S }]);
   // rename keeps the chat and its other fields
   a.st.users[0].profiller = ['h1'];
-  assert.equal(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(C) }, { ad: 'cenker' }), 0);
+  assert.equal(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(C) }, { ad: 'cenker' }), 0);
   assert.deepEqual(a.st.users[0], { ad: 'cenker', chatId: C, profiller: ['h1'] });
   // already linked
   const saves = a.st.saves;
-  assert.equal(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(S) }, {}), 0);
+  assert.equal(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(S) }, {}), 0);
   assert.equal(a.st.saves, saves);
   assert.match(a.st.out.at(-1)!, /zaten bağlı/);
   // a name another chat holds
-  assert.notEqual(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(333) }, { ad: 'selin' }), 0);
+  assert.notEqual(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(333) }, { ad: 'selin' }), 0);
   // a second user needs a name
-  assert.notEqual(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(333) }, {}), 0);
+  assert.notEqual(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(333) }, {}), 0);
   // a group chat is never linked
-  assert.notEqual(await linkTelegram(a.io, { exec, fetchImpl: updatesFetch(-9, 'group') }, { ad: 'grup' }), 0);
+  assert.notEqual(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(-9, 'group') }, { ad: 'grup' }), 0);
   assert.equal(a.st.users.length, 2);
   // bad name: refused before anything else
   let fetched = 0;
   const f = (async () => { fetched++; return new Response('{}'); }) as unknown as typeof fetch;
-  assert.notEqual(await linkTelegram(a.io, { exec, fetchImpl: f }, { ad: 'Selin!' }), 0);
+  assert.notEqual(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: f }, { ad: 'Selin!' }), 0);
   assert.equal(fetched, 0);
   // unlink
   assert.equal(await unlinkTelegram(a.io, 'selin'), 0);
@@ -262,11 +264,11 @@ test('link --ad adds, same chat with another --ad renames, unlink removes, bad n
   assert.notEqual(await unlinkTelegram(a.io, 'selin'), 0);
   // no consent → nothing saved
   const n = io([], false);
-  assert.notEqual(await linkTelegram(n.io, { exec, fetchImpl: updatesFetch(C) }, {}), 0);
+  assert.notEqual(await linkTelegram(n.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(C) }, {}), 0);
   assert.equal(n.st.saves, 0);
   // first user without a name is "sahip"
   const s = io([]);
-  assert.equal(await linkTelegram(s.io, { exec, fetchImpl: updatesFetch(C) }, {}), 0);
+  assert.equal(await linkTelegram(s.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(C) }, {}), 0);
   assert.deepEqual(s.st.users, [{ ad: 'sahip', chatId: C }]);
   assert.equal(telegramList([{ ad: 'cenker', chatId: 123456789 }]), 'cenker · …6789');
 });
@@ -283,4 +285,30 @@ test('saveTelegramUsers turns an old chatId config into users (cli: telegram unl
   const raw = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
   assert.deepEqual(raw.telegram, { users: [] });
   assert.equal(fs.statSync(cfgPath).mode & 0o777, 0o600);
+});
+
+test('link --rol: writes the rol (new user or an existing one); invalid rol refused; saveTelegramUsers checks it', async () => {
+  const a = io([{ ad: 'sahip', chatId: C }]);
+  assert.equal(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(S) }, { ad: 'selin', rol: 'ortak' }), 0);
+  assert.deepEqual(a.st.users[1], { ad: 'selin', chatId: S, rol: 'ortak' });
+  // same chat, same name, a new rol → updated
+  assert.equal(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: updatesFetch(C) }, { ad: 'sahip', rol: 'kurucu' }), 0);
+  assert.deepEqual(a.st.users[0], { ad: 'sahip', chatId: C, rol: 'kurucu' });
+  // invalid rol: refused before anything else
+  let fetched = 0;
+  const f = (async () => { fetched++; return new Response('{}'); }) as unknown as typeof fetch;
+  const saves = a.st.saves;
+  assert.notEqual(await linkTelegram(a.io, { exec, env: KEYCHAIN, fetchImpl: f }, { ad: 'x', rol: 'Ortak!' }), 0);
+  assert.equal(fetched, 0);
+  assert.equal(a.st.saves, saves);
+  assert.match(a.st.out.at(-1)!, /geçersiz rol/);
+  // the config writer refuses one too
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-tgr-'));
+  const cfgPath = path.join(dir, 'config.json');
+  fs.writeFileSync(cfgPath, JSON.stringify({ orchestrator: 'h1', profiles: [{ id: 'h1', title: 'H1', cmd: 'true' }] }));
+  const env: NodeJS.ProcessEnv = { ...process.env, COBAN_FROM_SRC: '1', COBAN_CONFIG: cfgPath };
+  delete env.COBAN_TOKEN; delete env.COBAN_AGENT;
+  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '-e',
+    `import('${path.join(ROOT, 'src', 'config.ts')}').then((m) => { try { m.saveTelegramUsers([{ ad: 'x', chatId: 1, rol: 'BAD ROL' }]); } catch (e) { console.log('RED', e.message); } })`], { env, encoding: 'utf8' });
+  assert.match(r.stdout, /RED geçersiz rol/);
 });

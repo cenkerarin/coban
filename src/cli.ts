@@ -28,7 +28,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban plan --show                   bekleyen planın tek satırlık özeti
   coban plan --approve | --reject     (yalnız kullanıcı) bekleyen planı başlat / sil — arayüzde: ^b p / ^b P
   coban gate "<başlık>" [--detail-file f] [--timeout sn]
-                                      kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; tavan gibi araçlar kullanır)
+                                      kullanıcıdan onay ister ve bekler (geri alınamaz adımlar için; yayın betikleri gibi araçlar kullanır)
                                       çıkış: evet 0 · hayır 1 · zaman aşımı 2 — onayı YALNIZ kullanıcı verir (orkestratör veremez)
   coban gates                         bekleyen gate'ler
   coban gate-approve <seq> [yes|no]   (yalnız kullanıcı) gate'e karar ver (varsayılan yes) — arayüzde: ^b g
@@ -58,7 +58,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
   coban export [--out dosya.md]         geçmişi Markdown rapora çevirir (zaman çizelgesi, işçi tablosu, kararlar)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
-  coban telegram link [--ad ad]         (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır (README: Telefon)
+  coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
   coban telegram list                   bağlı kişiler (ad · sohbetin son 4 hanesi)
   coban doctor [--json]                 ortam kontrolü: Node, config, profil komutları, Claude girişi, soket, git (hata varsa çıkış 1)
@@ -133,7 +133,7 @@ async function main() {
 
   if (cmd === 'telegram') {
     const sub = pos[0];
-    if (sub !== 'link' && sub !== 'unlink' && sub !== 'list') { console.error('kullanım: coban telegram link [--ad <ad>] | unlink <ad> | list'); process.exit(2); }
+    if (sub !== 'link' && sub !== 'unlink' && sub !== 'list') { console.error('kullanım: coban telegram link [--ad <ad>] [--rol <rol>] | unlink <ad> | list'); process.exit(2); }
     // Linking decides who may approve gates and permissions from a phone: never from inside an agent.
     if (sub !== 'list' && inAgent()) { console.error(`coban: telegram ${sub} yalnız kullanıcıdan (agent içinden değil)`); process.exit(1); }
     const { linkTelegram, unlinkTelegram, telegramList } = await import('./telegram.ts');
@@ -150,8 +150,8 @@ async function main() {
       if (!pos[1]) { console.error('kullanım: coban telegram unlink <ad>'); process.exit(2); }
       process.exit(await unlinkTelegram(io, pos[1]));
     }
-    if (flags.ad === true) { console.error('kullanım: coban telegram link [--ad <ad>]'); process.exit(2); }
-    process.exit(await linkTelegram(io, {}, { ad: flags.ad as string | undefined }));
+    if (flags.ad === true || flags.rol === true) { console.error('kullanım: coban telegram link [--ad <ad>] [--rol <rol>]'); process.exit(2); }
+    process.exit(await linkTelegram(io, {}, { ad: flags.ad as string | undefined, rol: flags.rol as string | undefined }));
   }
 
   if (cmd === 'doctor') {
@@ -337,7 +337,11 @@ async function main() {
         u.srvErr ? `son deneme: ${u.srvErr}` : '',
         shownPct5h(u) === null ? `${tok(u.used5h)} token, plan limiti bilinmiyor` : `tahmin ${tok(u.used5h)}/${tok(u.limit5h)} (${u.limitSrc === 'kalibre' ? 'kalibre' : 'config'})`,
       ].filter(Boolean).join('; ');
-      const line = (u: AccountUsage) => !u.limit5h
+      const line = (u: AccountUsage) => u.codex
+        ? [u.profileId, `5s ${pctLabel(u)}`, u.resetAt ? `sıfırlanma ${day(u.resetAt)}` : 'sıfırlanma -',
+          `kredi ${u.codex.credits === null ? '?' : u.codex.credits.toLocaleString('tr-TR')}`,
+          u.srvAt ? `${fmtAge(Math.max(0, Date.now() - u.srvAt))} önce` : 'yaş bilinmiyor'].join('  ')
+        : !u.limit5h
         ? [u.profileId, 'bilinmiyor', lim(u)].filter(Boolean).join('  ')
         : [u.profileId,
           u.src === 'sunucu' ? `5s ${pctLabel(u)}` : `5s ${pctLabel(u)} (${unknownWhy(u)})`,
