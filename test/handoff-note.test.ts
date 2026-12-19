@@ -120,8 +120,13 @@ test('handoffGit: no git, git errors, timeouts, odd index files → what is not 
   const none = await handoffGit(r.dir, r.start, { git: '/nonexistent/git' });
   assert.equal(none.branch, 'feature/x', 'branch comes from files');
   assert.equal(none.commits, undefined); assert.equal(none.status, undefined); assert.equal(none.diffstat, undefined);
-  const slow = await handoffGit(r.dir, r.start, { timeoutMs: 1 });
-  assert.equal(slow.status, undefined);
+  // a git that never answers (a 1 ms timeout raced a fast git on quick runners): killed at the timeout, left out
+  const hang = path.join(tmp('coban-hang-'), 'git');
+  fs.writeFileSync(hang, '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 });
+  const t1 = Date.now();
+  const slow = await handoffGit(r.dir, r.start, { git: hang, timeoutMs: 200 });
+  assert.ok(Date.now() - t1 < 5000, 'never a hang');
+  assert.equal(slow.status, undefined); assert.equal(slow.commits, undefined); assert.equal(slow.diffstat, undefined);
   const unknown = await handoffGit(r.dir, null);
   assert.equal(unknown.commits, undefined, 'start unknown: no commit list');
   const same = await handoffGit(r.dir, git(r.dir, 'rev-parse', 'HEAD').trim());
