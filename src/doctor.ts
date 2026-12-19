@@ -82,7 +82,8 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
     if (onPath(bin, env)) add(`profil ${p.id}`, 'ok', `${bin} PATH'te`);
     else add(`profil ${p.id}`, 'fail', `${bin} PATH'te yok`, `${bin} kur veya profili config'ten çıkar`);
     if (bin === 'claude') {
-      await claudeTokenCheck(p, env, opts, add);
+      const hasToken = await claudeTokenCheck(p, env, opts, add);
+      if (hasToken) { add(`profil ${p.id} giriş`, 'ok', 'kalıcı token kullanılıyor (/login gerekmez)'); continue; }
       const raw = p.env?.CLAUDE_CONFIG_DIR;
       if (!raw) { add(`profil ${p.id} giriş`, 'warn', 'CLAUDE_CONFIG_DIR tanımsız (varsayılan ~/.claude kullanılır)', 'ayrı hesap için env.CLAUDE_CONFIG_DIR ekle; `coban account add`'); continue; }
       const dir = expand(raw);
@@ -132,9 +133,10 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
 
 // The profile's long-lived token (secret claude-token-<id>): its presence and age only, never its value. Without one,
 // an expired stored /login gets the hint to set one up.
-async function claudeTokenCheck(p: Profile, env: NodeJS.ProcessEnv, opts: DoctorOpts, add: (n: string, s: Check['status'], m: string, h?: string) => void) {
+// Returns true when the profile has a stored long-lived token (then /login state does not matter).
+async function claudeTokenCheck(p: Profile, env: NodeJS.ProcessEnv, opts: DoctorOpts, add: (n: string, s: Check['status'], m: string, h?: string) => void): Promise<boolean> {
   const name = claudeTokenName(p.id);
-  if (!name) return;
+  if (!name) return false;
   const now = opts.now ?? Date.now();
   const setHint = `claude setup-token ile kalıcı token kur → coban token set ${p.id}`;
   if (await hasSecret(name, { env, exec: opts.exec })) {
@@ -142,11 +144,12 @@ async function claudeTokenCheck(p: Profile, env: NodeJS.ProcessEnv, opts: Doctor
     const days = at === null ? null : Math.max(0, Math.floor((now - at) / 86_400_000));
     if (at !== null && now - at > TOKEN_OLD_MS) add(`profil ${p.id} token`, 'warn', `kalıcı token ${days} günlük (1 yılda biter)`, `yenile: ${setHint}`);
     else add(`profil ${p.id} token`, 'ok', `kalıcı token var${days === null ? '' : ` (${days} gün önce kuruldu)`}`);
-    return;
+    return true;
   }
   let r: TokenRead;
-  try { r = await (opts.readCreds ?? ((q, n) => readToken(q, n, opts.exec)))(p, now); } catch { return; }
+  try { r = await (opts.readCreds ?? ((q, n) => readToken(q, n, opts.exec)))(p, now); } catch { return false; }
   if (r.token === null && r.why === 'expired') add(`profil ${p.id} token`, 'warn', 'kalıcı token yok ve Claude girişinin süresi dolmuş', setHint);
+  return false;
 }
 
 const ICON = { ok: '✓', warn: '!', fail: '✗' } as const;

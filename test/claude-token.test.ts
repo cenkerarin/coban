@@ -223,6 +223,23 @@ const doctorCfg = (d: string) => {
   return f;
 };
 const tokCheck = (cs: any[]) => cs.find((c) => c.name === 'profil h1 token');
+const loginCheck = (cs: any[]) => cs.find((c) => c.name === 'profil h1 giriş');
+
+test('doctor: kalıcı token varken boş CLAUDE_CONFIG_DIR "giriş yapılmamış" uyarısı vermez; token yoksa verir', async () => {
+  const d = tmp();
+  const env = { ...process.env, COBAN_SECRETS: 'file', COBAN_SECRETS_DIR: path.join(d, 'sec') };
+  const base = { configPath: doctorCfg(d), sock: path.join(d, 's.sock'), env, readCreds: async () => ({ token: 'gecerli' }) };
+  let cs = await runDoctor(base);
+  assert.equal(loginCheck(cs)?.status, 'warn');
+  assert.match(loginCheck(cs).msg, /giriş yapılmamış olabilir/);
+
+  assert.deepEqual(await writeSecret('claude-token-h1', VAL, { env }), { ok: true });
+  cs = await runDoctor(base);
+  assert.equal(loginCheck(cs)?.status, 'ok');
+  assert.equal(loginCheck(cs).msg, 'kalıcı token kullanılıyor (/login gerekmez)');
+  assert.equal(cs.filter((c) => c.name === 'profil h1 giriş').length, 1);
+  noVal(cs);
+});
 
 test('doctor: token yok + giriş dolmuş → setup-token ipucu; token var → ok, değer yok', async () => {
   const d = tmp();

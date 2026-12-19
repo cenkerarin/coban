@@ -231,7 +231,8 @@ test('free text goes to orchestrator', async () => {
   hub.orchestratorId = '';
   await b.onUpdate(txt(8, 'merhaba'));
   assert.equal(hub.calls.length, 4);
-  assert.match(api.sent.at(-1)!.text, /orkestratör/);
+  assert.match(api.sent.at(-1)!.text, /orkestratör açık değil; mesaj iletilmedi/);
+  assert.doesNotMatch(api.sent.at(-1)!.text, /Mac/, 'makineye bağlı metin yok');
 });
 
 test('decision edits message', async () => {
