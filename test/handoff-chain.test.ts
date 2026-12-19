@@ -131,5 +131,5 @@ test('an owner\'s account rule holds at every step: chain and resume stay on tha
     assert.equal(r.owner, 'selin');
     await until(() => said('s-devir', 'sürdürüldü'), 3000);
     assert.ok(!events.some((e) => e.toProfile === 'X'));
-  } finally { done(); }
+  } catch (e) { console.error('DBG', JSON.stringify(events), JSON.stringify(hub.log.map((m) => [m.ts, m.from, m.to, m.text.slice(0, 300)]), null, 1), [...hub.agents.values()].map((a: any) => [a.id, a.status, a.lastBusy, a.exitCode, a.screenText(80).slice(-1500)])); throw e; } finally { done(); }
 });
