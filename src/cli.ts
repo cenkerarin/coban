@@ -72,6 +72,10 @@ Agent'ların içinden (veya başka bir terminalden):
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
   coban telegram list                   bağlı kişiler (ad · sohbetin son 4 hanesi)
+  coban token set <profil>              (yalnız kullanıcı) \`claude setup-token\` çıktısını stdin'den (ya da gizli istemle) alıp
+                                      sır arka ucuna yazar (claude-token-<profil>); o profil CLAUDE_CODE_OAUTH_TOKEN ile açılır
+  coban token ls                        Claude profilleri: kalıcı token var/yok ve yaşı (değer hiç basılmaz)
+  coban token rm <profil>               (yalnız kullanıcı) kalıcı tokenı siler; profil yine /login ile açılır
   coban doctor [--json]                 ortam kontrolü: Node, config, profil komutları, Claude girişi, soket, git (hata varsa çıkış 1)
 
 spawn/approve/key/kill/rule agent dışından (bu terminalden) çalıştırılınca coban penceresinde onay ister: y onayla, n reddet.
@@ -163,6 +167,11 @@ async function main() {
     }
     if (flags.ad === true || flags.rol === true) { console.error('kullanım: coban telegram link [--ad <ad>] [--rol <rol>]'); process.exit(2); }
     process.exit(await linkTelegram(io, {}, { ad: flags.ad as string | undefined, rol: flags.rol as string | undefined }));
+  }
+
+  if (cmd === 'token') {
+    const { tokenCmd } = await import('./token-cmd.ts');
+    process.exit(await tokenCmd(pos, { inAgent: inAgent(), profiles: loadConfig().profiles, out: (l) => console.log(l), err: (l) => console.error(l) }));
   }
 
   if (cmd === 'doctor') {

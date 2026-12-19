@@ -5,11 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { CONFIG_PATH, SOCK } from './config.ts';
-import { readSecret, secretBackend, secretsDir, setupHint, type Exec } from './secrets.ts';
+import { claudeTokenName, hasSecret, readSecret, secretBackend, secretsDir, secretWrittenAt, setupHint, type Exec } from './secrets.ts';
+import { readToken, type TokenRead } from './usage-fetch.ts';
+import type { Profile } from './config.ts';
 import { SECRET_NAME } from './telegram.ts';
 
 export type Check = { name: string; status: 'ok' | 'warn' | 'fail'; msg: string; hint?: string };
-export type DoctorOpts = { configPath?: string; sock?: string; env?: NodeJS.ProcessEnv; nodeVersion?: string; exec?: Exec };
+export type DoctorOpts = { configPath?: string; sock?: string; env?: NodeJS.ProcessEnv; nodeVersion?: string; exec?: Exec;
+  now?: number; readCreds?: (p: Profile, now: number) => Promise<TokenRead> };   // tests: the stored /login, without the Keychain
+
+// A setup-token token lasts a year: warn a month before.
+const TOKEN_OLD_MS = 335 * 86_400_000;
 
 const expand = (v: string) => v.replace(/^~(?=\/|$)/, os.homedir());
 
@@ -76,6 +82,7 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
     if (onPath(bin, env)) add(`profil ${p.id}`, 'ok', `${bin} PATH'te`);
     else add(`profil ${p.id}`, 'fail', `${bin} PATH'te yok`, `${bin} kur veya profili config'ten çıkar`);
     if (bin === 'claude') {
+      await claudeTokenCheck(p, env, opts, add);
       const raw = p.env?.CLAUDE_CONFIG_DIR;
       if (!raw) { add(`profil ${p.id} giriş`, 'warn', 'CLAUDE_CONFIG_DIR tanımsız (varsayılan ~/.claude kullanılır)', 'ayrı hesap için env.CLAUDE_CONFIG_DIR ekle; `coban account add`'); continue; }
       const dir = expand(raw);
@@ -121,6 +128,25 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
   else if (s === 'absent') add('socket', 'ok', `coban açık değil (${sock} yok)`);
   else add('socket', 'warn', `bayat soket (${sock})`, `rm ${sock}`);
   return out;
+}
+
+// The profile's long-lived token (secret claude-token-<id>): its presence and age only, never its value. Without one,
+// an expired stored /login gets the hint to set one up.
+async function claudeTokenCheck(p: Profile, env: NodeJS.ProcessEnv, opts: DoctorOpts, add: (n: string, s: Check['status'], m: string, h?: string) => void) {
+  const name = claudeTokenName(p.id);
+  if (!name) return;
+  const now = opts.now ?? Date.now();
+  const setHint = `claude setup-token ile kalıcı token kur → coban token set ${p.id}`;
+  if (await hasSecret(name, { env, exec: opts.exec })) {
+    const at = await secretWrittenAt(name, { env, exec: opts.exec });
+    const days = at === null ? null : Math.max(0, Math.floor((now - at) / 86_400_000));
+    if (at !== null && now - at > TOKEN_OLD_MS) add(`profil ${p.id} token`, 'warn', `kalıcı token ${days} günlük (1 yılda biter)`, `yenile: ${setHint}`);
+    else add(`profil ${p.id} token`, 'ok', `kalıcı token var${days === null ? '' : ` (${days} gün önce kuruldu)`}`);
+    return;
+  }
+  let r: TokenRead;
+  try { r = await (opts.readCreds ?? ((q, n) => readToken(q, n, opts.exec)))(p, now); } catch { return; }
+  if (r.token === null && r.why === 'expired') add(`profil ${p.id} token`, 'warn', 'kalıcı token yok ve Claude girişinin süresi dolmuş', setHint);
 }
 
 const ICON = { ok: '✓', warn: '!', fail: '✗' } as const;

@@ -18,6 +18,7 @@ import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
+import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync } from './secrets.ts';
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const CLEAN_EXIT = [0, 130, 143];
@@ -165,6 +166,22 @@ function groupId(g: string | number): number {
   }
   throw new Error(`workerSocket.group bulunamadı: ${g}`);
 }
+
+// Claude's long-lived login (`claude setup-token`, kept by coban as secret claude-token-<profile>): set as
+// CLAUDE_CODE_OAUTH_TOKEN in the child's environment only (never argv), where it outranks the stored /login. A token
+// the profile's own env sets is left alone. Without one, a CLAUDE_CODE_OAUTH_TOKEN inherited from coban's shell is
+// dropped for a profile with its own CLAUDE_CONFIG_DIR: it would run that account as someone else's.
+export function claudeAuthEnv(p: Profile, env: Record<string, string>, read: (p: Profile) => string | null): boolean {
+  if (!isClaudeCmd(p) || p.env?.CLAUDE_CODE_OAUTH_TOKEN) return false;
+  const tok = read(p);
+  if (tok) { env.CLAUDE_CODE_OAUTH_TOKEN = tok; return true; }
+  if (p.env?.CLAUDE_CONFIG_DIR) delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  return false;
+}
+export const readClaudeToken = (p: Profile): string | null => {
+  const n = claudeTokenName(p.id);
+  return n ? readSecretSync(n).value : null;
+};
 
 export function launchFor(p: Profile, cwd?: string, sock = SOCK): { args: string[]; env: Record<string, string> } {
   const bin = p.cmd.trim().split(/\s+/)[0].split('/').pop();
@@ -419,6 +436,8 @@ export class Hub extends EventEmitter {
   private confirmSeq = 0;
   private confirmFreeAt = 0;                       // no new box until then: one can't pop up right under the last keypress
 
+  claudeToken: (p: Profile) => string | null = readClaudeToken;   // tests replace it
+
   constructor(cfg: Config) {
     super();
     this.cfg = cfg;
@@ -621,6 +640,9 @@ export class Hub extends EventEmitter {
       TERM: 'xterm-256color',
     };
     delete env.CLAUDECODE; // don't let a parent Claude session leak into children
+    for (const k of Object.keys(env)) if (k.startsWith('COBAN_SECRET_')) delete env[k];   // env secret backend: coban's, not the agents'
+    // runAs: the wrapper gets its variables as argv (`env K=V`), which a process list shows: no token on that path.
+    if (!runAs) claudeAuthEnv(p, env, this.claudeToken);
     // Role layer: whose job it is and its role (roleOf; coban only carries the name). Never inherited from a coban that
     // itself runs inside a worker: absent here means absent for the worker too.
     delete env.COBAN_SAHIP; delete env.COBAN_ROL;
@@ -2022,7 +2044,10 @@ export class Hub extends EventEmitter {
 
   listen() {
     if (process.env.COBAN_NO_USAGE_FETCH !== '1' && !this.usagePoller) {
-      this.usagePoller = new UsagePoller({ profiles: () => { this.refreshConfig(); return this.cfg.profiles; } });
+      this.usagePoller = new UsagePoller({
+        profiles: () => { this.refreshConfig(); return this.cfg.profiles; },
+        longToken: async (p) => { const n = claudeTokenName(p.id); return !!n && await hasSecret(n); },
+      });
       this.usagePoller.start();
     }
     // Only this OS user may reach the socket and read the user token: private dir, 0600 socket and token file.
