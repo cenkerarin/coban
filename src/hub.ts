@@ -231,6 +231,8 @@ export function profilSec(o: { owner?: string; istenen?: string; kind: string; u
   const f = ilk ?? free(user.sonCare ?? []);
   return f ? { profileId: f.profileId } : { red: `${user.ad} için uygun hesap yok` };
 }
+// Env keys that look like secrets: never put on a runAs wrapper's argv (a process list shows it).
+const SECRET_KEY = /TOKEN|SECRET|KEY|PASSWORD/i;
 const FOR_WARN_MS = 10 * 60_000;   // a job without `for` this soon after a "[ad] …" message gets the orchestrator a warning
 
 const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı terminal uygulamasının ORKESTRATÖRÜsün (kimliğin: ${id}). Kullanıcı seninle bu panelde konuşuyor; diğer panellerde senin açtığın işçi agent'lar çalışıyor. İşin: isteği bağımsız parçalara bölmek, işçilere dağıtmak, izlemek, sonuçları birleştirip kullanıcıya raporlamak. Kod yazma işini işçilere bırak.
@@ -455,6 +457,7 @@ export class Hub extends EventEmitter {
 
   // Gate settings coban can't apply as written: told to the user once per distinct line (startup, config reload).
   private gateWarned = new Set<string>();
+  private runAsSecretWarned = new Set<string>();   // profile:key pairs already warned about (runAs argv)
   private warnGatePolicy() {
     for (const w of gatePolicyWarnings(this.cfg)) {
       if (this.gateWarned.has(w)) continue;
@@ -641,7 +644,8 @@ export class Hub extends EventEmitter {
     };
     delete env.CLAUDECODE; // don't let a parent Claude session leak into children
     for (const k of Object.keys(env)) if (k.startsWith('COBAN_SECRET_')) delete env[k];   // env secret backend: coban's, not the agents'
-    // runAs: the wrapper gets its variables as argv (`env K=V`), which a process list shows: no token on that path.
+    // runAs: the wrapper gets its other variables as argv (`env K=V`), which a process list shows: no Claude token on
+    // that path (that user keeps their own login).
     if (!runAs) claudeAuthEnv(p, env, this.claudeToken);
     // Role layer: whose job it is and its role (roleOf; coban only carries the name). Never inherited from a coban that
     // itself runs inside a worker: absent here means absent for the worker too.
@@ -654,12 +658,24 @@ export class Hub extends EventEmitter {
     if (runAs) {
       // Another OS user's worker: `<runAs> <cwd> env K=V… -- <cmd…>`. Only the allow-listed variables reach it (the
       // wrapper checks them again); coban's own environment goes neither to the worker nor to the wrapper beyond what
-      // starting a program needs. The pty starts in coban's home: the job's directory may be closed to coban.
-      const pass: Record<string, string> = { ...launch.env, ...(p.env ?? {}), COBAN_AGENT: id, COBAN_TOKEN: token, COBAN_SOCK: wsock };
+      // starting a program needs. argv is visible in a process list, so COBAN_TOKEN is not in it: it goes in the pty
+      // process's environment (sudoers `env_keep += COBAN_TOKEN` carries it to the wrapper), and secret-looking keys
+      // of the profile's env are dropped from argv with a warning. The pty starts in coban's home: the job's
+      // directory may be closed to coban.
+      const pass: Record<string, string> = {};
+      for (const [k, v] of Object.entries({ ...launch.env, ...(p.env ?? {}) })) {
+        if (!SECRET_KEY.test(k)) { pass[k] = v; continue; }
+        const w = `${p.id}:${k}`;
+        if (!this.runAsSecretWarned.has(w)) {
+          this.runAsSecretWarned.add(w);
+          try { this.post('coban', 'user', `runAs uyarısı: profil ${p.id} env'indeki ${k} sır gibi görünüyor; sarmalayıcının argv'sine konmadı (süreç listesinde görünürdü)`); } catch {}
+        }
+      }
+      Object.assign(pass, { COBAN_AGENT: id, COBAN_SOCK: wsock });
       if (o.for) pass.COBAN_SAHIP = o.for;
       if (rol) pass.COBAN_ROL = rol;
       cmd = [...runAs.split(/\s+/).map(q), q(cwd), 'env', ...Object.entries(pass).map(([k, v]) => q(`${k}=${v}`)), '--', cmd].join(' ');
-      procEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', TERM: 'xterm-256color', ...(process.env.LANG ? { LANG: process.env.LANG } : {}) };
+      procEnv = { PATH: process.env.PATH ?? '/usr/bin:/bin', TERM: 'xterm-256color', ...(process.env.LANG ? { LANG: process.env.LANG } : {}), COBAN_TOKEN: token };
       procCwd = os.homedir();
     } else if (o.role === 'worker') { ensureReportsDir(cwd); this.startHead.set(id, gitStart(cwd)); }
     const a = new Agent({ id, profile: p, role: o.role, task: o.task ?? '', cwd, cmd, env: procEnv, ...this.size, ...(procCwd ? { procCwd } : {}) });

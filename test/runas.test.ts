@@ -1,5 +1,5 @@
 // runAs (hub plan stage 2, C6): an owner with `runAs` gets their worker started through that wrapper
-// (`<runAs> <cwd> env K=V… -- <cmd…>`) with only the allow-listed environment, talks to coban over a separate worker
+// (`<runAs> <cwd> env K=V… -- <cmd…>`, COBAN_TOKEN in its environment, not argv) with only the allow-listed environment, talks to coban over a separate worker
 // socket that takes nothing but a runAs worker's own token and refuses USER_ONLY/PRIVILEGED methods, and coban never
 // runs git/verify as itself in that worker's directory.
 import { test, after } from 'node:test';
@@ -17,21 +17,21 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-runas-'));
 const ARGS = path.join(tmp, 'args.json');
 const WRAP = path.join(tmp, 'isci');
 // A stand-in for the real wrapper (sudo -u … hub-isci): logs its argv and its own env keys, then runs the command with
-// exactly the K=V it was handed (plus PATH, so `sh` is found).
+// exactly the K=V it was handed (plus PATH, so `sh` is found) and COBAN_TOKEN from its own environment (env_keep).
 fs.writeFileSync(WRAP, `#!${process.execPath}
 const fs = require('fs'), { spawnSync } = require('child_process');
 const a = process.argv.slice(2);
-fs.writeFileSync(${JSON.stringify(ARGS)}, JSON.stringify({ argv: a, envKeys: Object.keys(process.env) }));
+fs.writeFileSync(${JSON.stringify(ARGS)}, JSON.stringify({ argv: a, envKeys: Object.keys(process.env), token: process.env.COBAN_TOKEN }));
 const cwd = a[0], end = a.indexOf('--');
 if (a[1] !== 'env' || end < 0) process.exit(64);
-const env = { PATH: process.env.PATH };
+const env = { PATH: process.env.PATH, COBAN_TOKEN: process.env.COBAN_TOKEN };
 for (const kv of a.slice(2, end)) { const i = kv.indexOf('='); env[kv.slice(0, i)] = kv.slice(i + 1); }
 const r = spawnSync(a[end + 1], a.slice(end + 2), { cwd, env, stdio: 'inherit' });
 process.exit(r.status ?? 1);
 `, { mode: 0o755 });
 
 const WSOCK = path.join(tmp, 'w', 'isci.sock');
-const SHOW = `echo "A=[$COBAN_AGENT] K=[\${COBAN_SOCK##*/}] S=[$COBAN_SAHIP] R=[$COBAN_ROL] P=[$PROFIL_ENV] G=[$GIZLI]"; sleep 30`;
+const SHOW = `echo "T=[\${#COBAN_TOKEN}] A=[$COBAN_AGENT] K=[\${COBAN_SOCK##*/}] S=[$COBAN_SAHIP] R=[$COBAN_ROL] P=[$PROFIL_ENV] G=[$GIZLI]"; sleep 30`;
 const USERS: TelegramUser[] = [
   { ad: 'b', chatId: 222, rol: 'ortak', runAs: `${WRAP}` },
   { ad: 'c', chatId: 333 },
@@ -56,7 +56,7 @@ const until = async (f: () => boolean, ms = 6000) => {
 };
 const shown = async (h: Hub, id: string) => {
   let line = '';
-  await until(() => { line = h.get(id).screenText(20).split('\n').find((l) => l.startsWith('A=[')) ?? ''; return !!line; });
+  await until(() => { line = h.get(id).screenText(20).split('\n').find((l) => l.startsWith('T=[')) ?? ''; return !!line; });
   return line.trim();
 };
 const tokenOf = async (h: Hub, id: string) => ((await h.handle('user', 'agent_token', { id })) as any).token as string;
@@ -78,8 +78,10 @@ test("runAs'lı sahibin işçisi sarmalayıcıyla başlar, argümanlar sırayla"
   const h = newHub();
   const cwd = fs.mkdtempSync(path.join(tmp, 'cwd-'));
   const w = h.spawn({ profile: 'env', role: 'worker', for: 'b', task: '', cwd, name: 'r1' });
-  assert.match(await shown(h, w.id), /^A=\[r1\] K=\[isci\.sock\] S=\[b\] R=\[ortak\] P=\[p1\] G=\[\]$/);
-  const { argv } = JSON.parse(fs.readFileSync(ARGS, 'utf8'));
+  assert.match(await shown(h, w.id), /^T=\[[1-9]\d*\] A=\[r1\] K=\[isci\.sock\] S=\[b\] R=\[ortak\] P=\[p1\] G=\[\]$/);
+  const { argv, token } = JSON.parse(fs.readFileSync(ARGS, 'utf8'));
+  assert.equal(token, await tokenOf(h, w.id), 'COBAN_TOKEN sarmalayıcıya ortamdan gelir');
+  assert.ok(!JSON.stringify(argv).includes(token), "token argv'de yok");
   assert.equal(argv[0], cwd);
   assert.equal(argv[1], 'env');
   const end = argv.indexOf('--');
@@ -87,7 +89,7 @@ test("runAs'lı sahibin işçisi sarmalayıcıyla başlar, argümanlar sırayla"
   assert.deepEqual(argv.slice(end + 1, end + 3), ['sh', '-c']);
   assert.equal(argv[end + 3], SHOW);
   const keys = argv.slice(2, end).map((kv: string) => kv.slice(0, kv.indexOf('=')));
-  assert.deepEqual([...keys].sort(), ['COBAN_AGENT', 'COBAN_ROL', 'COBAN_SAHIP', 'COBAN_SOCK', 'COBAN_TOKEN', 'PROFIL_ENV']);
+  assert.deepEqual([...keys].sort(), ['COBAN_AGENT', 'COBAN_ROL', 'COBAN_SAHIP', 'COBAN_SOCK', 'PROFIL_ENV']);
   assert.ok(argv.includes(`COBAN_SOCK=${WSOCK}`));
   assert.equal((h.list().find((x) => x.id === w.id) as any).cwd, cwd);
 });
@@ -101,8 +103,32 @@ test('işçiye yalnız izin listesindeki ortam gider', async () => {
     const { argv, envKeys } = JSON.parse(fs.readFileSync(ARGS, 'utf8'));
     assert.ok(!JSON.stringify(argv).includes('x-gizli-deger'));
     assert.ok(!envKeys.includes('GIZLI'), "Çoban'ın ortamı sarmalayıcıya da gitmez");
-    assert.ok(!envKeys.includes('COBAN_TOKEN'));
+    assert.ok(envKeys.includes('COBAN_TOKEN'), "sarmalayıcının ortamında yalnız COBAN_TOKEN (sır) var");
   } finally { delete process.env.GIZLI; }
+});
+
+test("runAs: pty ortamında COBAN_TOKEN var, komut satırında yok; sır gibi profil anahtarları argv'ye konmaz, bir kez uyarılır", async () => {
+  const c = mk();
+  c.profiles.push({ id: 'sirli', title: 'sirli', cmd: `sh -c '${SHOW}'`, promptArg: '',
+    env: { PROFIL_ENV: 'p2', API_KEY: 'k-gizli', CLAUDE_CODE_OAUTH_TOKEN: 'o-gizli', DB_PASSWORD: 'p-gizli' } });
+  const h = new Hub(c); hubs.push(h);
+  const w = h.spawn({ profile: 'sirli', role: 'worker', for: 'b', task: '', cwd: tmp, name: 'r9' });
+  await shown(h, w.id);
+  const token = await tokenOf(h, w.id);
+  // The wrapper's argv is the runAs command line; its environment is the pty's procEnv (plus what sh itself sets).
+  const { argv, envKeys, token: wrapTok } = JSON.parse(fs.readFileSync(ARGS, 'utf8'));
+  assert.equal(wrapTok, token, 'procEnv → sarmalayıcının ortamında');
+  assert.ok(!argv.some((x: string) => x.startsWith('COBAN_TOKEN=')), "token runAs komut satırında yok");
+  const shOwn = new Set(['PWD', 'OLDPWD', 'SHLVL', '_', '__CF_USER_TEXT_ENCODING']);
+  assert.deepEqual(envKeys.filter((k: string) => !shOwn.has(k)).sort(),
+    ['COBAN_TOKEN', 'PATH', 'TERM', ...(process.env.LANG ? ['LANG'] : [])].sort(), 'procEnv: yalnız COBAN_TOKEN eklendi');
+  for (const v of ['k-gizli', 'o-gizli', 'p-gizli', token]) assert.ok(!JSON.stringify(argv).includes(v), v);
+  assert.ok(argv.includes('PROFIL_ENV=p2'));
+  const warns = () => h.log.filter((m) => m.from === 'coban' && /runAs uyarısı/.test(m.text)).length;
+  assert.equal(warns(), 3);
+  const w2 = h.spawn({ profile: 'sirli', role: 'worker', for: 'b', task: '', cwd: tmp, name: 'r10' });
+  await shown(h, w2.id);
+  assert.equal(warns(), 3, 'aynı anahtar için ikinci kez uyarılmaz');
 });
 
 test('işçi soketi: işçinin token\'ıyla post çalışır; dosya izni 0660', async () => {
