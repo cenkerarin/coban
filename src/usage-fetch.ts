@@ -34,6 +34,11 @@ export function whyMissing(platform: NodeJS.Platform = process.platform): string
   return platform === 'darwin' ? 'giriş yok / Keychain okunamadı' : 'giriş yok / .credentials.json okunamadı';
 }
 const WHY_EXPIRED = 'token süresi dolmuş; hesapta Claude Code çalışınca yenilenir';
+// A profile that runs on a `claude setup-token` token (CLAUDE_CODE_OAUTH_TOKEN): Claude Code no longer renews the stored
+// /login, and the long token is not used here — it is made for inference only (no profile scope) and Anthropic does not
+// document it for /api/oauth/usage. The account's numbers come from the local estimate instead; looked at again only
+// every interval (a fresh /login shows server numbers again), and never counted as a failure.
+export const WHY_LONG_TOKEN = 'kalıcı token: sunucu kullanımı yok, yerel tahmin';
 
 export type Exec = (file: string, args: string[]) => Promise<string>;
 export type FetchFn = (url: string, init: any) => Promise<Response>;
@@ -100,7 +105,8 @@ export async function fetchUsage(token: string, fetchFn: FetchFn, now = Date.now
 }
 
 export type PollState = { nextAt: number; fails: number; okAt: number | null; err?: string };
-type Opts = { profiles: () => Profile[]; fetch?: FetchFn; readToken?: (p: Profile, now: number) => Promise<TokenRead | string | null>; intervalMs?: number; maxBackoffMs?: number };
+type Opts = { profiles: () => Profile[]; fetch?: FetchFn; readToken?: (p: Profile, now: number) => Promise<TokenRead | string | null>; intervalMs?: number; maxBackoffMs?: number;
+  longToken?: (p: Profile) => Promise<boolean> };   // the profile runs on a setup-token token (secret claude-token-<id>)
 
 // Polls every Claude profile every few minutes; on an error it backs off (doubling, up to 30 min, at least what a
 // 429's retry-after asks) and the last good numbers stay in use, with their age. A missing or expired token is not
@@ -137,7 +143,11 @@ export class UsagePoller {
     try {
       const r = await (this.o.readToken ?? ((q, n) => readToken(q, n)))(p, now);
       let token: string | null = typeof r === 'string' ? r : r?.token ?? null;
-      if (!token) { this.noToken(p, k, s, now, r && typeof r === 'object' && 'why' in r && r.why === 'expired' ? WHY_EXPIRED : whyMissing()); return; }
+      if (!token) {
+        if (await this.o.longToken?.(p).catch(() => false)) { this.noToken(p, k, s, now, WHY_LONG_TOKEN, this.interval); return; }
+        this.noToken(p, k, s, now, r && typeof r === 'object' && 'why' in r && r.why === 'expired' ? WHY_EXPIRED : whyMissing());
+        return;
+      }
       try {
         const v = await fetchUsage(token, this.o.fetch ?? (globalThis.fetch as FetchFn), now);
         token = null;
@@ -153,8 +163,8 @@ export class UsagePoller {
   }
 
   // Keeps the HTTP failure count (its backoff resumes if the server still fails) but does not grow it.
-  private noToken(p: Profile, k: string, s: PollState, now: number, why: string) {
-    this.st.set(k, { nextAt: now + Math.min(NO_TOKEN_RECHECK_MS, this.interval), fails: s.fails, okAt: s.okAt, err: why });
+  private noToken(p: Profile, k: string, s: PollState, now: number, why: string, recheckMs = NO_TOKEN_RECHECK_MS) {
+    this.st.set(k, { nextAt: now + Math.min(recheckMs, this.interval), fails: s.fails, okAt: s.okAt, err: why });
     setFetched(p, null, why);
   }
 

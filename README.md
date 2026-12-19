@@ -83,6 +83,7 @@ coban approve <id> [yes|always|no]             answer it (always = the "Yes, and
 coban key <id> <keys...>                       enter esc up down tab y 1 2 ...
 coban export [--out file.md]                   history as a Markdown report (timeline, worker table, board decisions)
 coban usage                                    per-account usage, least spent first
+coban token set|ls|rm <profile>                long-lived Claude token per profile (see Accounts)
 coban doctor [--json]                          check Node, config, profile CLIs, Claude logins, socket, git (exit 1 on failure)
 coban merge <id> [--no-test] [--rm]            merge a worker's worktree branch into the current branch (undone on conflict / failing test)
 coban kill <id> [--done|--force] · coban log   every command takes --json
@@ -237,6 +238,31 @@ old). Otherwise it is `~35%? 2sa` — a token estimate against a `limit5h` you c
 that account from earlier fresh samples (kept in `~/.coban/usage-calib.json`), with the server data's age — or plain
 `? 2g` when there is nothing to base it on: the 5M default never turns into a percentage. Accounts are ordered by the tighter of the two windows,
 and the orchestrator is told to give new work to the least-spent account.
+
+### Long-lived Claude tokens (`coban token`)
+
+Claude logins (`/login`) expire and need a browser to renew. `claude setup-token` prints a one-year OAuth token
+instead; Coban keeps it per profile in the secret backend (see *Secrets* below) as `claude-token-<profile>`:
+
+```sh
+claude setup-token                 # once per account (interactive: sign in as that account in the browser)
+coban token set h1                 # paste it (not echoed), or: pbpaste | coban token set h1
+coban token ls                     # h1  var · 3 gün önce kuruldu   (never the value)
+coban token rm h1                  # back to the stored /login
+```
+
+A profile whose command is `claude` and that has such a token starts with `CLAUDE_CODE_OAUTH_TOKEN` in its
+environment only (never in argv), which Claude Code prefers over the stored `/login`. A token set in the profile's own
+`env` wins; without any, an inherited `CLAUDE_CODE_OAUTH_TOKEN` is dropped for a profile with its own
+`CLAUDE_CONFIG_DIR`, so one account never runs as another. `COBAN_SECRET_*` variables are never passed to agents.
+**runAs workers** (another OS user) get no token: their wrapper takes variables as argv, which a process list shows;
+they keep using that user's own login. `token set/rm` refuse to run inside an agent.
+
+The setup token is made for inference only, so Coban does not use it for the usage endpoint: while the account's
+`/login` is still valid the server numbers are fetched as before; once it lapses that account shows the local
+estimate (`kalıcı token: sunucu kullanımı yok, yerel tahmin`), checked again every 5 min, not counted as an error.
+`coban doctor` shows each token's age (warns after ~11 months) and, for a profile without one whose login has
+expired, suggests `claude setup-token` → `coban token set <profile>`.
 
 An account is `LİMİTLİ` (with which window and when it opens) when an agent showed a limit banner, its logs end in an
 unanswered limit error (`apiError: usage_limit_reached`), or the server reports ≥100% for 5 hours or the week.
