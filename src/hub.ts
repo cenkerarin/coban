@@ -1340,10 +1340,19 @@ export class Hub extends EventEmitter {
     const first = [...resets].sort((x, y) => x[1] - y[1])[0];
     if (!first) { fail(why + ' Hesapların sıfırlanma zamanı bilinmiyor: görevi beklet veya elle yeniden dağıt.'); return none(); }
     chain.resumed = true;
-    const t = setTimeout(() => { this.resumeTimers.delete(a.id); this.resume(a, chain, resets).catch((e) => this.handoffError(a, e)); },
-      Math.min(2 ** 31 - 1, first[1] - now + this.resumeSlackMs));
-    t.unref?.();
-    this.resumeTimers.set(a.id, t);
+    // A timer may fire a little before Date.now() reaches its due time (Node schedules from the loop's cached clock):
+    // resume() compares resets with Date.now(), so an early fire re-arms for the rest instead of resuming too soon.
+    const due = first[1] + this.resumeSlackMs;
+    const arm = () => {
+      const t = setTimeout(() => {
+        if (Date.now() < due) { arm(); return; }
+        this.resumeTimers.delete(a.id);
+        this.resume(a, chain, resets).catch((e) => this.handoffError(a, e));
+      }, Math.min(2 ** 31 - 1, Math.max(1, due - Date.now())));
+      t.unref?.();
+      this.resumeTimers.set(a.id, t);
+    };
+    arm();
     fail(why + ` İş bekliyor: ${when(first[1])} (en erken sıfırlanma, ${first[0]}) bir kez sürdürülecek. İptal: \`coban kill ${a.id}\`.`);
     return none();
   }
