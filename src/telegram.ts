@@ -12,6 +12,7 @@ import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
+import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
@@ -123,7 +124,8 @@ export class Bridge extends EventEmitter {
   // Listen to the hub and take updates (getUpdates, or the external source) until `signal` aborts. Never throws:
   // Telegram or the source being away only delays messages. Another getUpdates listener on the bot (409) ends it for
   // good once it outlasts pollLoop's retry window (CONFLICT_WAITS, ~2.5 min; a single 409 is retried silently): the
-  // bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError'.
+  // bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError', and
+  // 'sourceHealthy' once it works again after one.
   start(signal: AbortSignal) {
     this.attach();
     this.kick();
@@ -135,6 +137,7 @@ export class Bridge extends EventEmitter {
         now: this.now,
         onStale: (u, age) => this.onStale(u, age),
         onError: (e) => this.emit('sourceError', e),
+        onHealthy: () => this.emit('sourceHealthy'),
       });
       this.intake = run;
       return;
@@ -587,7 +590,10 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   const b = new Bridge(hub, { users, notifyDelay: cfg.notifyDelay ?? 20, ...(source ? { source } : {}), ...(deps.conflictWaits ? { conflictWaits: deps.conflictWaits } : {}) }, new TgApi(token, deps.fetchImpl ?? fetch));
   let warned = false;
   b.on('down', (e: Error) => { if (!warned) { warned = true; feed(`telegram'a ulaşılamıyor, arka planda tekrar deneniyor (${e.message})`); } });
-  b.on('sourceError', (e: Error) => feed(`telegram kaynağı: ${e.message}`));
+  // a failing source restarts again and again: one notice, a summary at most every 10 min, one line when fixed
+  const alarm = new SourceAlarm(feed);
+  b.on('sourceError', (e: Error) => alarm.error(e.message));
+  b.on('sourceHealthy', () => alarm.healthy());
   b.on('conflict', () => {
     const t = 'telegram: bot başka bir yerde dinleniyor (409) — köprü kapatıldı; öteki Çoban\'ı kapatıp yeniden başlat';
     feed(t);
@@ -596,7 +602,7 @@ export async function startTelegram(hub: StartHub, cfg: Config, deps: Deps = {})
   });
   const signal = deps.signal ?? new AbortController().signal;
   hub.bridge = b;
-  signal.addEventListener('abort', () => { if (hub.bridge === b) hub.bridge = null; }, { once: true });
+  signal.addEventListener('abort', () => { alarm.close(); if (hub.bridge === b) hub.bridge = null; }, { once: true });
   b.start(signal);
   return b;
 }
