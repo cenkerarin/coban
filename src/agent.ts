@@ -91,6 +91,26 @@ const BUSY = /esc to interrupt|esc to cancel|ctrl\+c to (interrupt|stop)|Working
 const QUIET_MS = 1500;
 const BUSY_HOLD_MS = 2500; // a spinner/"esc to interrupt" seen this recently still counts as working (redraw gaps)
 const RELEASE_MS = 3000;   // working → idle only after this much output silence (no flicker)
+// starting → idle ("hazır"): a CLI that just opened goes quiet between drawing its banner and taking input (Claude Code
+// loads MCP servers, checks for updates, may open a notice); 1.5 s of silence came too early, so the first prompt typed
+// in could land before the input box listened.
+const STARTUP_QUIET_MS = 3000;
+// Delivery check (deliver with onCheck): a submitted prompt shows up as a busy marker or as its own text on screen.
+// Nothing of it by DELIVERY_CHECK_MS while the agent sits idle: the CLI did not take it (a startup notice or dialog ate
+// the keys, the Enter only dismissed it). Undecided by DELIVERY_GIVEUP_MS (output churning, no marker): 'unknown'.
+export const DELIVERY = { CHECK_MS: 8000, GIVEUP_MS: 60_000, POLL_MS: 400 };
+export type DeliveryResult = 'seen' | 'unseen' | 'unknown';
+const PASTED = /\[Pastedtext#\d+/g;   // Claude Code folds a long paste into "[Pasted text #1 +12 lines]" (compacted form)
+// Whitespace and box glyphs out: a wrapped or boxed echo of the prompt still compares equal.
+const compact = (s: string) => s.replace(/[\s│┃║▌▐╭╮╰╯─━>❯›]+/g, '');
+export function deliveryNeedle(text: string): string { return compact(text).slice(0, 48); }
+function count(hay: string, needle: string | RegExp): number {
+  if (typeof needle !== 'string') return (hay.match(needle) ?? []).length;
+  if (!needle) return 0;
+  let n = 0;
+  for (let i = hay.indexOf(needle); i >= 0; i = hay.indexOf(needle, i + needle.length)) n++;
+  return n;
+}
 
 export class Agent extends EventEmitter {
   id: string;
@@ -172,7 +192,7 @@ export class Agent extends EventEmitter {
     // prompt and never pass through idle). Bare output without it is still startup noise.
     else if (BUSY.test(tail)) { this.lastBusy = Date.now(); next = 'working'; }
     else if (this.status === 'working' && Date.now() - this.lastBusy < BUSY_HOLD_MS) next = 'working';
-    else if (Date.now() - this.lastOutput < (this.status === 'working' ? RELEASE_MS : QUIET_MS)) next = this.status === 'starting' ? 'starting' : 'working';
+    else if (Date.now() - this.lastOutput < (this.status === 'working' ? RELEASE_MS : this.status === 'starting' ? STARTUP_QUIET_MS : QUIET_MS)) next = this.status === 'starting' ? 'starting' : 'working';
     else next = 'idle';
     this.error = next === 'error' ? err! : '';
     this.setStatus(next);
@@ -186,14 +206,48 @@ export class Agent extends EventEmitter {
     this.emit('status', s, prev);
   }
 
-  // Type a prompt into the agent and submit it.
-  deliver(text: string) {
+  // Type a prompt into the agent and submit it. onCheck: afterwards, watch whether the CLI really took it (see DELIVERY).
+  deliver(text: string, onCheck?: (r: DeliveryResult) => void) {
     if (this.exitCode !== null) return;
     const body = this.term.modes.bracketedPasteMode ? `\x1b[200~${text}\x1b[201~` : text.replace(/\s*\n\s*/g, ' ');
+    const probe = onCheck ? this.deliveryProbe(deliveryNeedle(text)) : null;
     this.proc.write(body);
-    setTimeout(() => this.proc.write('\r'), 250);
+    setTimeout(() => { if (this.exitCode === null) this.proc.write('\r'); }, 250);
     this.lastOutput = Date.now();
     this.setStatus('working');
+    if (onCheck && probe) this.watchDelivery(probe, onCheck);
+  }
+
+  // What the screen shows from one screen above the cursor down, counted now; later calls of the returned function count
+  // the same region again. The marker follows the line through scrollback trimming, so an old copy of the same text
+  // scrolling away can't hide a new one.
+  private deliveryProbe(needle: string) {
+    const marker = this.term.registerMarker(0);
+    const region = () => {
+      const buf = this.term.buffer.active;
+      const from = Math.max(0, (marker && marker.line >= 0 ? marker.line : buf.baseY) - this.term.rows);
+      const out: string[] = [];
+      for (let y = from; y < buf.length; y++) out.push(buf.getLine(y)?.translateToString(true) ?? '');
+      return compact(out.join('\n'));
+    };
+    const measure = () => { const r = region(); return { text: count(r, needle), pasted: count(r, PASTED) }; };
+    return { before: measure(), measure, dispose: () => marker?.dispose() };
+  }
+
+  private watchDelivery(p: NonNullable<ReturnType<Agent['deliveryProbe']>>, onCheck: (r: DeliveryResult) => void) {
+    const at = Date.now();
+    const done = (r: DeliveryResult) => { clearInterval(t); p.dispose(); onCheck(r); };
+    const t = setInterval(() => {
+      if (this.exitCode !== null) return done('unknown');
+      const now = p.measure();
+      if (this.lastBusy > at || BUSY.test(this.screenText(18)) || now.text > p.before.text || now.pasted > p.before.pasted) return done('seen');
+      // a question, a limit or an error on screen is a reaction of its own: not provably ignored, never typed again
+      if (this.status === 'blocked' || this.status === 'limited' || this.status === 'error') return done('unknown');
+      const age = Date.now() - at;
+      if (age >= DELIVERY.CHECK_MS && this.status === 'idle') return done('unseen');
+      if (age >= DELIVERY.GIVEUP_MS) return done('unknown');
+    }, DELIVERY.POLL_MS);
+    t.unref?.();
   }
 
   resize(cols: number, rows: number) {
