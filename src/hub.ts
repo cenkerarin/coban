@@ -6,7 +6,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
-import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type Msg, type Role, type Status } from './agent.ts';
+import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
@@ -1153,8 +1153,30 @@ export class Hub extends EventEmitter {
     const cut = pending.findIndex((m) => m.raw);
     pending = cut === 0 ? pending.slice(0, 1) : cut > 0 ? pending.slice(0, cut) : pending;
     for (const m of pending) m.delivered = true;
+    // a raw command (/clear, /model …) may print nothing recognisable: never checked, never typed twice
     if (pending[0].raw) { a.deliver(pending[0].text); return; }
-    a.deliver(pending.map((m) => `[coban mesajı · ${m.from} → ${m.to}] ${m.text}`).join('\n\n'));
+    a.deliver(pending.map((m) => `[coban mesajı · ${m.from} → ${m.to}] ${m.text}`).join('\n\n'), (r) => this.deliveryChecked(a, pending, r));
+  }
+
+  // The CLI showed nothing of a delivered batch (no busy marker, no echo) and sits idle: it never took the keys (seen
+  // live: the first message after a restart vanished under Claude Code's startup notice). Undo `delivered` and type it
+  // once more; a second miss is reported once, with ids only (the text may belong to another owner), and not retried.
+  private redelivered = new WeakSet<Msg>();
+  private deliveryChecked(a: Agent, msgs: Msg[], r: DeliveryResult) {
+    if (r !== 'unseen' || this.agents.get(a.id) !== a || a.exitCode !== null) return;
+    const mine = msgs.filter((m) => a.inbox.includes(m));   // moved by a handoff meanwhile: the new agent's business
+    const again = mine.filter((m) => !this.redelivered.has(m));
+    const lost = mine.filter((m) => this.redelivered.has(m));
+    if (again.length) {
+      for (const m of again) { this.redelivered.add(m); m.delivered = false; }
+      this.record({ ts: Date.now(), kind: 'event', id: a.id, text: `mesaj ekranda görünmedi, bir kez daha yazılıyor (#${again.map((m) => m.id).join(', #')})` });
+      const t = setTimeout(() => { if (this.agents.get(a.id) === a && a.status === 'idle') this.flushInbox(a); }, 1000);
+      t.unref?.();
+      this.emit('change');
+    }
+    if (lost.length) {
+      try { this.post('coban', 'user', `${a.id}: mesaj iki denemede de ekrana düşmedi, teslim edilemedi (#${lost.map((m) => `${m.id} ${m.from} → ${m.to}`).join(', #')}) — yeniden gönder.`); } catch {}
+    }
   }
 
   // Unread shared-box notes for `id` (own posts excluded). Works for 'user' too.
