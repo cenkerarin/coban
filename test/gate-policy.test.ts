@@ -299,3 +299,70 @@ test('normal gate (no approvers) to everyone with buttons, as before', async () 
   assert.equal(api.sent.length, 3);
   for (const s of api.sent) { assert.ok(s.buttons); assert.ok(!/\[normal\]/.test(s.text)); }
 });
+
+// ── owner of an unowned caller's gate: the config's single 'kurucu' user (never what the request says) ──
+const KUSERS: TelegramUser[] = [
+  { ad: 'cenker', chatId: 901, rol: 'kurucu' },
+  { ad: 'selin', chatId: 902, rol: 'member', runAs: WRAP },
+  { ad: 'deniz', chatId: 903, rol: 'member' },
+];
+const kurucuHub = (users: TelegramUser[]) => newHub({ telegram: { users }, gatePolicy: { kurucu: { danger: { ask: ['kurucu'] } }, member: { danger: { ask: ['kurucu'] } } } } as Partial<Config>);
+const orch = (h: Hub) => h.spawn({ profile: 'o', role: 'orchestrator', task: 't', cwd: tmp, name: 'orkestra' });
+const unowned = (h: Hub, name: string) => h.spawn({ profile: 'o', role: 'worker', task: 't', cwd: tmp, name });
+
+test("tek kurucu: orkestratörün ve sahipsiz işçinin gate'i ona atanır; claim owner ve history sahip dolu", async () => {
+  const { h } = kurucuHub(KUSERS);
+  const o = orch(h), w = unowned(h, 'k1');
+  for (const id of [o.id, w.id]) {
+    const title = `yayın-${id}-${Date.now()}`;
+    const { seq } = await h.handle(id, 'gate_request', { title, class: 'danger', run: ['deploy', 'api'] }) as any;
+    const g = h.gates.get(seq)!;
+    assert.equal(g.owner, 'cenker');
+    assert.equal(g.rol, 'kurucu');
+    assert.deepEqual(g.approvers, ['kurucu']);
+    await h.handle('user', 'gate_decide', { seq, decision: 'yes', by: 'telegram:cenker' });
+    const c = await h.handle('anon', 'gate_claim', { seq, cls: 'danger', runSha: runSha(['deploy', 'api']) }) as any;
+    assert.equal(c.owner, 'cenker');
+    assert.equal(c.rol, 'kurucu');
+    const mine = readHistory(300).filter((e) => (e as any).gate === seq && e.id === id && (e.text.includes(title) || /claim/.test(e.text)) && e.ts >= g.at);
+    assert.ok(mine.length >= 3, JSON.stringify(mine));
+    for (const e of mine as any[]) assert.equal(e.sahip, "cenker", JSON.stringify(e));
+  }
+});
+
+test("iki kurucu ya da hiç: sahipsiz kalır (defaultRole); runAs işçisi kendi sahibini korur; anon sahipsiz", async () => {
+  const two = kurucuHub([...KUSERS, { ad: 'ayse', chatId: 904, rol: 'kurucu' }]).h;
+  const s2 = (await two.handle(orch(two).id, 'gate_request', { title: 'x' }) as any).seq;
+  assert.equal(two.gates.get(s2)!.owner, undefined);
+  assert.equal(two.gates.get(s2)!.rol, 'admin');
+  const none = kurucuHub(KUSERS.slice(1)).h;
+  const s0 = (await none.handle(orch(none).id, 'gate_request', { title: 'x' }) as any).seq;
+  assert.equal(none.gates.get(s0)!.owner, undefined);
+  // a kurucu with runAs is not used (its command would run as them)
+  const ra = kurucuHub([{ ...KUSERS[0], runAs: WRAP }, ...KUSERS.slice(1)]).h;
+  const sr = (await ra.handle(orch(ra).id, 'gate_request', { title: 'x' }) as any).seq;
+  assert.equal(ra.gates.get(sr)!.owner, undefined);
+
+  const { h } = kurucuHub(KUSERS);
+  const sw = worker(h, 'selin', 's1');
+  const r = await h.handleWorker(await tokenOf(h, sw.id), 'gate_request', { title: 'y', class: 'danger', run: ['a'] }) as any;
+  assert.equal(h.gates.get(r.seq)!.owner, 'selin');
+  assert.equal(h.gates.get(r.seq)!.rol, 'member');
+  const dw = worker(h, 'deniz', 'd1');
+  assert.equal(h.gates.get((await h.handle(dw.id, 'gate_request', { title: 'z' }) as any).seq)!.owner, 'deniz');
+  const an = await h.handle('anon', 'gate_request', { title: 'w' }) as any;
+  assert.equal(h.gates.get(an.seq)!.owner, undefined);
+});
+
+test("istek metnindeki [ad] öneki ve owner alanı sahibi belirlemez", async () => {
+  const { h } = kurucuHub(KUSERS);
+  const o = orch(h);
+  const s = (await h.handle(o.id, 'gate_request', { title: '[deniz] üretime yayın', detail: '[selin] isteği', owner: 'deniz', sahip: 'selin' }) as any).seq;
+  assert.equal(h.gates.get(s)!.owner, 'cenker');
+  const none = kurucuHub(KUSERS.slice(1)).h;
+  const s0 = (await none.handle(orch(none).id, 'gate_request', { title: '[deniz] yayın', owner: 'deniz' }) as any).seq;
+  assert.equal(none.gates.get(s0)!.owner, undefined);
+  const dw = worker(h, 'deniz', 'd2');
+  const sd = (await h.handle(dw.id, 'gate_request', { title: '[cenker] x' }) as any).seq;
+  assert.equal(h.gates.get(sd)!.owner, 'deniz');
+});

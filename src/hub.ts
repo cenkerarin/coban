@@ -1673,7 +1673,7 @@ export class Hub extends EventEmitter {
   // ── gates (`coban gate`): an external tool asks the human before an irreversible step ──
   // class: one of gateClasses (default 'normal'); run: the exact argv the decision is about (frozen, shown verbatim,
   // never with a secret in it). The gate's owner and role are the caller's (its job's owner and that owner's role;
-  // no owner → defaultRole), never what the request says. gatePolicy decides: approved at once ('auto', by
+  // no owner → the single 'kurucu' user, see gateOwner; still none → defaultRole), never what the request says. gatePolicy decides: approved at once ('auto', by
   // 'policy:<rol>', told to the gateNotify roles), or who may decide.
   openGate(from: string, title: unknown, detail: unknown, o: { class?: unknown; run?: unknown } = {}): number { return this.requestGate(from, title, detail, o).seq; }
 
@@ -1685,7 +1685,7 @@ export class Hub extends EventEmitter {
     const cls = o.class === undefined || o.class === null || o.class === '' ? 'normal' : String(o.class);
     if (!gateClasses(this.cfg).includes(cls)) throw new Error(`gate: bilinmeyen gate sınıfı ${JSON.stringify(cls).slice(0, 40)} (var olanlar: ${gateClasses(this.cfg).join(', ')})`);
     const run = o.run === undefined || o.run === null ? undefined : checkRun(o.run);
-    const owner = this.agents.get(from)?.owner;
+    const owner = this.gateOwnerOf(from);
     // A runAs owner's worker can't run the approved command with other rights itself: coban does (gateRun), so a gate
     // with a command is opened only when there is an executor to run it.
     if (run && runAsOf(this.cfg, owner) && !gateRunOf(this.cfg)) throw new Error('gate: bu kullanıcının onaylı komutu için yürütücü yok (config gateRun)');
@@ -1715,6 +1715,18 @@ export class Hub extends EventEmitter {
     this.emit('gate', { kind: 'open', seq, from, title: t });
     this.emit('change');
     return { seq };
+  }
+
+  // A gate's owner: the caller's job's owner (a runAs worker: always its own owner). A caller with no owner (the
+  // orchestrator, an unowned worker, the local CLI) → the config's one 'kurucu' telegram user, if there is exactly one
+  // and it has no runAs (its gate's command would otherwise run as that user via gateRun); none or several → no owner,
+  // as before. An unauthenticated socket caller ('anon') never gets one. The owner is NEVER derived from what the
+  // request says (a '[ad]' prefix, title or detail): only from who is calling and the config.
+  private gateOwnerOf(from: string): string | undefined {
+    const own = this.agents.get(from)?.owner;
+    if (own || from === 'anon') return own;
+    const kurucu = telegramUsers(this.cfg).filter((u) => u.rol === 'kurucu');
+    return kurucu.length === 1 && !runAsOf(this.cfg, kurucu[0].ad) ? kurucu[0].ad : undefined;
   }
 
   // One line to every bridge user whose role is in `roles` (none, no bridge: nothing).
