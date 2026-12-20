@@ -9,10 +9,14 @@
 // line saying so, never the content. A message older than maxAgeSec is acked, not handled, and onStale is told.
 // So is a button press (callback_query) on a message sent before this loop started: the numbers in button data
 // (gate #, plan #) start again with each process, so an old press could otherwise decide a new, unrelated item.
-// The command runs without a shell, with coban's environment. When it exits it is started again after
-// min(60, 2^(n-1)) s (n = exits in a row; an update handled resets it). Its stderr is redacted and passed to onError,
+// The command runs without a shell, with coban's environment (HOME filled in from the user database when coban itself
+// was started without one: tools like the aws CLI find their config through it). When it exits it is started again
+// after min(60, 2^(n-1)) s (n = exits in a row; an update handled, or healthyMs of running without stderr, resets it).
+// After any error, onHealthy is called once the source is seen working again (an update handled, or healthyMs up
+// with no stderr): callers use it to say "fixed" instead of repeating every error (see SourceAlarm). Its stderr is redacted and passed to onError,
 // at most 10 lines a minute (the rest are counted). pause() stops it (SIGTERM) until resume(); abort ends the loop.
 import { spawn as nodeSpawn, type ChildProcess } from 'node:child_process';
+import os from 'node:os';
 import { redact } from './redact.ts';
 import { parseUpdate, type TgUpdate } from './telegram-api.ts';
 
@@ -22,11 +26,24 @@ const SEEN = 2000;                   // update_ids remembered for duplicates
 const STDERR_PER_MIN = 10;
 const MAX_STDERR = 300;              // chars of one stderr line passed on
 const KILL_AFTER = 5000;
+const HEALTHY_MS = 60_000;           // running this long without stderr counts as working again
+export const MAX_BACKOFF_SEC = 60;
+export const backoffSec = (fails: number) => Math.min(MAX_BACKOFF_SEC, 2 ** Math.max(0, fails - 1));
+
+// The command's environment: coban's own, with HOME always set (a service manager may start coban without it).
+export function sourceEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  if (env.HOME) return env;
+  let home = '';
+  try { home = os.userInfo().homedir; } catch {}
+  return home ? { ...env, HOME: home } : env;
+}
 
 export type SourceOpts = {
   maxAgeSec: number;
   onStale?: (u: TgUpdate, ageSec: number) => unknown;
   onError?: (e: Error, fails: number) => void;
+  onHealthy?: () => void;
+  healthyMs?: number;
   spawn?: typeof nodeSpawn;
   now?: () => number;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -55,7 +72,15 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
   let gen = 0;                                   // which child a line belongs to: a stopped one's lines are not handled
   let wake: (() => void) | null = null;          // resume() while paused
   const startSec = Math.floor(now() / 1000);
-  const err = (m: string) => { try { opts.onError?.(new Error(m), fails); } catch {} };
+  const healthyMs = opts.healthyMs ?? HEALTHY_MS;
+  let troubled = false;                          // an error since the source was last seen working
+  const err = (m: string) => { troubled = true; try { opts.onError?.(new Error(m), fails); } catch {} };
+  const healthy = () => {
+    fails = 0;
+    if (!troubled) return;
+    troubled = false;
+    try { opts.onHealthy?.(); } catch {}
+  };
 
   const stop = (c: ChildProcess | null) => {
     if (!c || c.exitCode !== null || c.signalCode !== null) return;
@@ -86,7 +111,7 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
     if (!isObj(up) || !Number.isSafeInteger(up.update_id)) { ack(a); return err('kaynak: ayrıştırılamayan güncelleme atıldı'); }
     let u: TgUpdate;
     try { u = parseUpdate(up); } catch { ack(a); return err('kaynak: ayrıştırılamayan güncelleme atıldı'); }
-    fails = 0;
+    healthy();
     if (seen.has(u.id)) return ack(a);
     remember(u.id);
     const stale = async (date: unknown) => {
@@ -109,12 +134,20 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
     const g = ++gen;
     let c: ChildProcess;
     try {
-      c = spawn(cmd[0], cmd.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], env: process.env, shell: false });
+      c = spawn(cmd[0], cmd.slice(1), { stdio: ['pipe', 'pipe', 'pipe'], env: sourceEnv(), shell: false });
     } catch (e: any) {
       err(`kaynak başlatılamadı: ${redact(String(e?.code ?? e?.message ?? e)).slice(0, MAX_STDERR)}`);
       return resolve();
     }
     child = c;
+    // up healthyMs with no stderr: working (restarted on each stderr line, cleared on exit)
+    let upTimer: ReturnType<typeof setTimeout> | null = null;
+    const armUp = () => {
+      if (upTimer) clearTimeout(upTimer);
+      upTimer = setTimeout(() => { upTimer = null; if (child === c && g === gen) healthy(); }, healthyMs);
+      upTimer.unref?.();
+    };
+    armUp();
     c.stdin?.on('error', () => {});
     let chain = Promise.resolve();
     // stdout: lines, a line over MAX_LINE skipped up to its end
@@ -154,6 +187,7 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
         const l = ebuf.slice(0, i).trim();
         ebuf = ebuf.slice(i + 1);
         if (!l) continue;
+        armUp();
         if (now() - windowAt >= 60_000) { flushDropped(); windowAt = now(); inWindow = 0; }
         if (inWindow >= STDERR_PER_MIN) { dropped++; continue; }
         inWindow++;
@@ -164,6 +198,7 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
     const finish = (why: string | null) => {
       if (done) return;
       done = true;
+      if (upTimer) { clearTimeout(upTimer); upTimer = null; }
       if (child === c) child = null;
       void chain.then(() => { flushDropped(); resolve(); });
       if (why) lastExit = why;
@@ -187,8 +222,8 @@ export function sourceLoop(cmd: string[], onUpdate: (u: TgUpdate) => unknown, si
       if (signal.aborted) break;
       if (stoppedByPause) continue;
       fails++;
-      err(`kaynak komutu bitti (${lastExit}); ${Math.min(60, 2 ** (fails - 1))} sn sonra yeniden başlıyor`);
-      await sleep(Math.min(60, 2 ** (fails - 1)) * 1000, signal);
+      err(`kaynak komutu bitti (${lastExit}); ${backoffSec(fails)} sn sonra yeniden başlıyor`);
+      await sleep(backoffSec(fails) * 1000, signal);
     }
   })();
 

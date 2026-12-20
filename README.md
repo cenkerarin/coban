@@ -630,7 +630,7 @@ the machine was off; coban doesn't know or care where.
 ```
 
 `cmd` is an argv: a non-empty list of strings whose first item is an absolute path. It runs without a shell, with
-coban's environment. `maxAgeSec` is 60–86400 (default 900). A bad `source` refuses the whole config. Without `source`
+coban's environment (HOME is filled in from the user database if coban was started without one). `maxAgeSec` is 60–86400 (default 900). A bad `source` refuses the whole config. Without `source`
 nothing changes: the bridge polls as before and drops what was sent while it was closed.
 
 **Line protocol.** One JSON object per line, both ways:
@@ -651,8 +651,11 @@ command and comes again: delivery is **at least once**. Updates are handled one 
 - *Unusable lines:* not JSON, no `update`, or longer than 1 MB: dropped (and acked if they carry an `ack`), with one
   line in the log that never contains the content.
 
-If the command exits, coban starts it again after `min(60, 2^(n-1))` seconds (`n` = exits in a row; a handled update
-resets it). Its stderr is redacted and logged, at most 10 lines a minute. On shutdown it gets `SIGTERM`, then `SIGKILL`
+If the command exits, coban starts it again after `min(60, 2^(n-1))` seconds (`n` = exits in a row; a handled update,
+or a minute of running without stderr, resets it). Its stderr is redacted and logged, at most 10 lines a minute. A
+source that keeps failing is not repeated to you line by line: the first trouble gives one notice, while it lasts at
+most one `hâlâ başarısız (N kez)` summary every 10 minutes, and once it works again one
+`✓ telegram kaynağı yeniden çalışıyor`. On shutdown it gets `SIGTERM`, then `SIGKILL`
 after 5 s.
 
 **Webhooks.** Only one consumer can read a bot's updates. If the updates reach your command through a Telegram

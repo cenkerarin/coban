@@ -257,3 +257,55 @@ test('pauseIntake without a source: the poll stops and starts again', async () =
   assert.notEqual(offsets[1], -1, 'after a pause nothing sent meanwhile is skipped');
   ac.abort();
 });
+
+test('backoff grows to 60 s and stays there', async () => {
+  const { backoffSec } = await import('../src/update-source.ts');
+  assert.deepEqual([1, 2, 3, 4, 5, 6, 7, 8, 20].map(backoffSec), [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+});
+
+test('the command gets HOME even when coban has none', async () => {
+  const { sourceEnv } = await import('../src/update-source.ts');
+  const env = sourceEnv({ PATH: '/bin', AWS_PROFILE: 'p' });
+  assert.equal(env.HOME, os.userInfo().homedir);
+  assert.equal(env.AWS_PROFILE, 'p');
+  assert.equal(sourceEnv({ HOME: '/h' }).HOME, '/h');
+  const s = scenario({ lines: [] });
+  const probe = path.join(s.dir, 'env.mjs');
+  fs.writeFileSync(probe, `require('node:fs').writeFileSync(${JSON.stringify(path.join(s.dir, 'home'))}, String(process.env.HOME));`.replace("require('node:fs')", "(await import('node:fs'))"));
+  const old = process.env.HOME;
+  delete process.env.HOME;
+  const ac = new AbortController();
+  try {
+    const run = sourceLoop([process.execPath, probe], () => {}, ac.signal, { maxAgeSec: 900, now: () => NOW, sleep: async () => { ac.abort(); } });
+    await run;
+  } finally { process.env.HOME = old; }
+  assert.equal(fs.readFileSync(path.join(s.dir, 'home'), 'utf8'), os.userInfo().homedir);
+});
+
+test('onHealthy: once after errors, when an update is handled or the command stays up without stderr', async () => {
+  const s = scenario({ stderr: ['aws SQS işlemi başarısız'], lines: [line('a', msg(1))] });
+  const ac = new AbortController();
+  const ev: string[] = [];
+  const run = sourceLoop(s.cmd, () => {}, ac.signal, { maxAgeSec: 900, now: () => NOW, onError: (e) => { ev.push(e.message); }, onHealthy: () => { ev.push('ok'); } });
+  await until(() => ev.includes('ok'), 5000, 20);
+  await sleep(100);
+  assert.deepEqual(ev, ['kaynak: aws SQS işlemi başarısız', 'ok']);
+  ac.abort(); await run;
+
+  const s2 = scenario({ stderr: ['geçici'] });
+  const ac2 = new AbortController();
+  let ok = 0;
+  const run2 = sourceLoop(s2.cmd, () => {}, ac2.signal, { maxAgeSec: 900, now: () => NOW, healthyMs: 300, onHealthy: () => { ok++; } });
+  await until(() => ok === 1, 5000, 20);
+  await sleep(500);
+  assert.equal(ok, 1, 'only once per trouble');
+  ac2.abort(); await run2;
+
+  const s3 = scenario({ lines: [] });
+  const ac3 = new AbortController();
+  let ok3 = 0;
+  const run3 = sourceLoop(s3.cmd, () => {}, ac3.signal, { maxAgeSec: 900, now: () => NOW, healthyMs: 100, onHealthy: () => { ok3++; } });
+  await sleep(400);
+  assert.equal(ok3, 0, 'no trouble, nothing to report');
+  ac3.abort(); await run3;
+});
