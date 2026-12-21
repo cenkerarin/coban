@@ -364,8 +364,9 @@ export class Tui {
       if (e.kind === 'set') this.event(e.from, '◇', GOLD, `plan önerdi: ${e.title} · ${e.n} iş`, PLAN_HINT);
       else this.event('user', e.kind === 'approved' ? '◆' : '✗', e.kind === 'approved' ? MARK : DIM, `plan ${e.kind === 'approved' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
     });
-    hub.on('gate', (e: { kind: 'open' | 'yes' | 'no'; seq: number; from: string; title: string }) => {
+    hub.on('gate', (e: { kind: 'open' | 'yes' | 'no'; seq: number; from: string; title: string; by?: string }) => {
       if (e.kind === 'open') this.event(e.from, '⛔', GATE_RED, `gate #${e.seq}: ${e.title}`, GATE_HINT);
+      else if (e.kind === 'yes' && e.by?.startsWith('policy:')) this.event(e.from, '✔', MARK, `gate #${e.seq} otomatik onaylandı (${e.by}): ${e.title}`);
       else this.event('user', e.kind === 'yes' ? '◆' : '✗', e.kind === 'yes' ? MARK : DIM, `gate #${e.seq} ${e.kind === 'yes' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
     });
   }

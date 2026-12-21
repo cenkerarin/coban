@@ -10,7 +10,7 @@ import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryRe
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
-import { appendHistory, readHistory, type HistoryEntry } from './history.ts';
+import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitStart, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
@@ -1665,6 +1665,19 @@ export class Hub extends EventEmitter {
 
   // Who is calling: an agent's token → its id; anything else (none, stale, guessed, a stated name) → 'anon'.
   // Never 'user': that one is reserved for in-process calls from the TUI.
+  // `coban post --as <ad>` (or COBAN_FROM): a script with no agent token (anon) names itself, so its message reads
+  // '💬 brifing: …', not '💬 anon: …'. A label only, no rights: an agent's own name is its token and `as` is ignored;
+  // and it may not be a name that means someone else (coban, user, all, a running agent, a linked person).
+  private postFrom(caller: string, as: unknown): string {
+    if (caller !== 'anon' || as === undefined || as === null || as === '') return caller;
+    const ad = String(as);
+    if (!/^[a-z0-9][a-z0-9._-]{0,23}$/.test(ad)) throw new Error(`post --as: geçersiz ad ${JSON.stringify(ad).slice(0, 40)} (küçük harf/rakam . _ -, en çok 24)`);
+    const taken = ['coban', 'user', 'all', 'anon', 'mac'].includes(ad) || ad.startsWith('user:') || this.agents.has(ad) || ad === this.orchestratorId
+      || telegramUsers(this.cfg).some((u) => u.ad === ad);
+    if (taken) throw new Error(`post --as: '${ad}' başka birinin adı; başka bir ad seç`);
+    return ad;
+  }
+
   callerFor(token: unknown): string {
     if (typeof token !== 'string' || !token) return 'anon';
     return this.tokens.get(token) ?? 'anon';
@@ -1699,6 +1712,8 @@ export class Hub extends EventEmitter {
   // 'policy:<rol>', told to the gateNotify roles), or who may decide.
   openGate(from: string, title: unknown, detail: unknown, o: { class?: unknown; run?: unknown } = {}): number { return this.requestGate(from, title, detail, o).seq; }
 
+  private keepGateSeq = false;   // listen(): every gate number opened is written down (history.ts saveGateSeq)
+
   requestGate(from: string, title: unknown, detail: unknown, o: { class?: unknown; run?: unknown } = {}): { seq: number; decision?: 'yes'; by?: string } {
     const flat = (x: unknown, n: number) => String(x ?? '').replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\p{Cf}]/gu, '').slice(0, n);
     const t = flat(title, 200).replace(/\s+/g, ' ').trim();
@@ -1719,6 +1734,7 @@ export class Hub extends EventEmitter {
     // which would include the owner themself).
     if (run && runAsOf(this.cfg, owner) && !rule.auto && !rule.approvers?.length) throw new Error(`gate: ${cls} sınıfında onaylayan rol tanımlı değil (gatePolicy); bu kullanıcının komutlu gate'i açılamaz`);
     const seq = this.gates.open(from, t, flat(detail, 20_000), { cls, run, owner, rol, approvers: rule.auto ? undefined : rule.approvers });
+    if (this.keepGateSeq) saveGateSeq(seq);
     this.noteActivity();
     this.cancelQuiesce('gate');
     const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
@@ -1727,7 +1743,8 @@ export class Hub extends EventEmitter {
       const by = `policy:${rol}`;
       this.gates.decide(seq, 'yes', by);
       this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} onaylandı (otomatik): ${t}`, by, ...tag });
-      this.notifyRoles(this.cfg.gateNotify, `🛠 [${owner ?? '-'} · ${from} · g${seq}] ${run ? runLine(run) : t} · otomatik onay`);
+      // Nothing waits for anyone here: the line says so first (not a gate to decide, unlike the ⛔ of an open one).
+      this.notifyRoles(this.cfg.gateNotify, `✔ otomatik onaylandı · [${owner ?? '-'} · ${from} · g${seq}] ${run ? runLine(run) : t}`);
       this.emit('gate', { kind: 'yes', seq, from, title: t, by });
       this.startGateRun(seq);
       this.emit('change');
@@ -1775,8 +1792,16 @@ export class Hub extends EventEmitter {
       this.record({ ts: Date.now(), kind: 'event', id: d?.from ?? caller, text: `gate #${Number.isSafeInteger(seq) ? seq : '?'} claim reddedildi: ${e.message}`, by: caller, ...(d ? this.gateTag(d) : {}) });
       throw e;
     }
-    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} claim edildi (${caller})`, by: g.by, ...this.gateTag(g) });
+    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} claim edildi (${this.gateActor(caller, g)})`, by: g.by, ...this.gateTag(g) });
     return { ...(g.owner ? { owner: g.owner } : {}), ...(g.rol ? { rol: g.rol } : {}), ...(g.by ? { by: g.by } : {}), agent: g.from, decidedAt: g.decidedAt };
+  }
+
+  // Who used a gate, for its feed line: an agent by its name; an unauthenticated tool ('anon': the usual claimer, an
+  // executor outside coban) by whose gate it is — its owner and role ('cenker · kurucu'), not the word anon.
+  private gateActor(caller: string, g: Gate): string {
+    if (caller !== 'anon') return caller;
+    const owner = g.owner ?? this.gateOwnerOf(g.from), rol = g.rol ?? roleOf(this.cfg, owner);
+    return `${owner ?? 'sahipsiz'}${rol ? ` · ${rol}` : ''}`;
   }
 
   reportGate(caller: string, p: any): { ok: true } {
@@ -1788,7 +1813,7 @@ export class Hub extends EventEmitter {
     const ms = Number(p.ms);
     const dur = p.ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ` ${fmtDuration(ms)}` : '';
     const line = `${this.gateHead(g)} ${g.run ? runLine(g.run) : oneLine(g.title, 200)} · ${p.ok ? '✓' : '✗'}${dur}${undo ? ` · geri al: ${undo}` : ''}`;
-    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} sonucu (${caller}): ${p.ok ? '✓' : '✗'}${dur}${summary ? ` · ${summary}` : ''}${undo ? ` · geri al: ${undo}` : ''}`, by: g.by, ...this.gateTag(g) });
+    this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} sonucu (${this.gateActor(caller, g)}): ${p.ok ? '✓' : '✗'}${dur}${summary ? ` · ${summary}` : ''}${undo ? ` · geri al: ${undo}` : ''}`, by: g.by, ...this.gateTag(g) });
     this.notifyGate(g.owner, line);
     return { ok: true };
   }
@@ -2001,7 +2026,7 @@ export class Hub extends EventEmitter {
         return { id: a.id, ...(this.jobs.get(a.id)?.worktree ? { worktree: this.jobs.get(a.id)!.worktree, branch: this.jobs.get(a.id)!.branch } : {}) };
       }
       case 'send':
-      case 'post': return { ok: true, id: this.post(caller, p.to, p.text).id };
+      case 'post': return { ok: true, id: this.post(this.postFrom(caller, p.as), p.to, p.text).id };
       case 'read': {
         if (this.crossOwner(caller, p.id)) throw new Error(`${p.id}: başka sahibin işi (runAs yalıtımı)`);
         const a = this.get(p.id);
@@ -2118,6 +2143,9 @@ export class Hub extends EventEmitter {
   private usagePoller: UsagePoller | null = null;
 
   listen() {
+    // The real hub (the one with a socket) keeps gate numbers across restarts; an in-process test hub starts at 1.
+    this.gates.resume(loadGateSeq());
+    this.keepGateSeq = true;
     if (process.env.COBAN_NO_USAGE_FETCH !== '1' && !this.usagePoller) {
       this.usagePoller = new UsagePoller({
         profiles: () => { this.refreshConfig(); return this.cfg.profiles; },
@@ -2134,6 +2162,7 @@ export class Hub extends EventEmitter {
     try { fs.unlinkSync(SOCK.replace(/\.sock$/, '') + '.token'); } catch {}   // user token file of an earlier version
     this.server = net.createServer((sock) => {
       let buf = '';
+      sock.setEncoding('utf8');   // decoded across chunks: a character split between two reads stays whole (no '��')
       sock.on('data', async (d) => {
         buf += d;
         if (buf.length > MAX_LINE && buf.indexOf('\n') < 0) { sock.destroy(); return; }
@@ -2225,6 +2254,7 @@ export class Hub extends EventEmitter {
     try { if (fs.lstatSync(file).isSocket()) fs.unlinkSync(file); } catch {}
     const server = net.createServer((sock) => {
       let buf = '';
+      sock.setEncoding('utf8');   // decoded across chunks: a character split between two reads stays whole (no '��')
       sock.on('data', async (d) => {
         buf += d;
         if (buf.length > MAX_LINE && buf.indexOf('\n') < 0) { sock.destroy(); return; }

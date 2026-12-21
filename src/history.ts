@@ -36,3 +36,28 @@ export function readHistory(limit = 50, file = historyPath()): HistoryEntry[] {
   }
   return out.slice(-Math.max(1, limit));
 }
+
+// The last gate number handed out, kept across restarts: a small file next to the history, written on every gate
+// opened. Missing or unreadable (first start after an upgrade) → the largest `gate` in the history (and its rotated
+// copy); never lower than either.
+export const gateSeqPath = (file = historyPath()) => path.join(path.dirname(file), 'gate-seq');
+
+export function loadGateSeq(file = historyPath()): number {
+  let n = 0;
+  try { const v = Number(fs.readFileSync(gateSeqPath(file), 'utf8').trim()); if (Number.isSafeInteger(v) && v > 0) n = v; } catch {}
+  for (const f of [file, file + '.1']) {
+    let raw = '';
+    try { raw = fs.readFileSync(f, 'utf8'); } catch { continue; }
+    for (const m of raw.matchAll(/"gate":(\d{1,15})[,}]/g)) n = Math.max(n, Number(m[1]));
+  }
+  return n;
+}
+
+export function saveGateSeq(n: number, file = historyPath()) {
+  try {
+    const p = gateSeqPath(file), tmp = `${p}.${process.pid}.tmp`;
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(tmp, `${n}\n`);
+    fs.renameSync(tmp, p);
+  } catch {} // like the history: never breaks the hub
+}

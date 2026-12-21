@@ -41,7 +41,13 @@ export function runGate(g: GateRun, seq: number, run: readonly string[], sock: s
   return new Promise((resolve) => {
     const env = { PATH: process.env.PATH || SAFE_PATH, HOME: os.homedir(), LANG: process.env.LANG || 'C.UTF-8', COBAN_SOCK: sock };
     let buf = Buffer.alloc(0), done = false, killed = false;
-    const keep = (c: Buffer) => { buf = Buffer.concat([buf, c]); if (buf.length > READ_OUT) buf = buf.subarray(buf.length - READ_OUT); };
+    const keep = (c: Buffer) => {
+      buf = Buffer.concat([buf, c]);
+      if (buf.length <= READ_OUT) return;
+      let i = buf.length - READ_OUT;
+      while (i < buf.length && (buf[i] & 0xc0) === 0x80) i++;   // start on a character, not inside one ('�')
+      buf = buf.subarray(i);
+    };
     const finish = (code: number | null, extra = '') => {
       if (done) return;
       done = true;

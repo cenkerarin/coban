@@ -32,6 +32,14 @@ export function parseUpdate(u: any): TgUpdate {
 // per bot, so the bridge stops instead of fighting it. The message is scrubbed of the token like every other error.
 export class TgConflict extends Error {}
 
+// The first `max` UTF-16 units of s, never ending in half of a surrogate pair: an emoji (💤) cut in two would go out
+// as a lone surrogate, which Telegram shows as '�'.
+export function cutText(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const c = s.charCodeAt(max - 1);
+  return s.slice(0, c >= 0xd800 && c <= 0xdbff ? max - 1 : max);
+}
+
 export class TgApi {
   private token: string;
   private fetchImpl: typeof fetch;
@@ -77,7 +85,7 @@ export class TgApi {
     for (const row of buttons ?? []) for (const b of row) {
       if (Buffer.byteLength(b.data, 'utf8') > MAX_DATA) throw new Error(`telegram: buton verisi ${MAX_DATA} baytı aşıyor`);
     }
-    const body: any = { chat_id: chatId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true } };
+    const body: any = { chat_id: chatId, text: cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true } };
     if (buttons?.length) body.reply_markup = { inline_keyboard: buttons.map((r) => r.map((b) => ({ text: b.text, callback_data: b.data }))) };
     const m = await this.call<{ message_id: number }>('sendMessage', body);
     return m.message_id;
@@ -85,11 +93,11 @@ export class TgApi {
 
   // Replaces the text and, since no reply_markup is given, removes the buttons.
   async edit(chatId: number, messageId: number, text: string, clearButtons = true): Promise<void> {
-    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: text.slice(0, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
+    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
   }
 
   async answer(callbackId: string, text?: string): Promise<void> {
-    await this.call('answerCallbackQuery', { callback_query_id: callbackId, ...(text ? { text: text.slice(0, 200) } : {}) });
+    await this.call('answerCallbackQuery', { callback_query_id: callbackId, ...(text ? { text: cutText(text, 200) } : {}) });
   }
 }
 

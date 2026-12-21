@@ -7,6 +7,7 @@ import { appendProfile, CONFIG_PATH, loadConfig, nextAccount, ruleRegex, saveRul
 import { repoMap, snippets } from './context.ts';
 import { allUsage, fmtAge, fmtEta, fmtTokens, pctLabel, renderCost, shownPct5h, type AccountUsage } from './usage.ts';
 import { readHistory } from './history.ts';
+import { gateDecisionLine, gateOpenedLine } from './gate.ts';
 
 const HELP = `coban — çok hesaplı agent orkestratörü
 
@@ -47,6 +48,8 @@ Agent'ların içinden (veya başka bir terminalden):
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
   coban post user:<ad> "<mesaj>"      yalnız o kişiye (arayüz + onun Telegram'ı); user = herkes
+  coban post ... --as <ad>            agent'sız bir betikten: 'anon' yerine bu adla görünür (ör. --as brifing; ya da COBAN_FROM=<ad>);
+                                      agent içinden yok sayılır (kimlik token'dır)
   coban wait [id...] [--timeout sn]   biri durunca / mesaj gelince döner
   coban read <id> [--lines n] [--scrollback] [--raw]
   coban approvals                     izin bekleyen agent'lar ve soruları
@@ -93,6 +96,7 @@ function call(method: string, params: object): Promise<any> {
   return new Promise((resolve, reject) => {
     const s = net.connect(SOCK);
     let buf = '';
+    s.setEncoding('utf8');   // the reply may arrive in several chunks: decode across them, never per chunk
     // `caller` is ignored by this hub (identity = token); it only keeps an older coban still running mid-upgrade working.
     if (!token() && NEEDS_CONFIRM.has(method) && process.stderr.isTTY) console.error('coban: arayüzde onay bekleniyor (y onayla · n reddet)…');
     s.on('connect', () => s.write(JSON.stringify({ token: token(), caller: process.env.COBAN_AGENT || 'user', method, params }) + '\n'));
@@ -233,7 +237,8 @@ async function main() {
       return print(r, () => r.queued ? `kuyrukta: ${r.id} (bekliyor: ${after!.join(', ')})` : `açıldı: ${r.id}${r.worktree ? `  worktree=${r.worktree} dal=${r.branch}` : ''}`);
     }
     case 'send': case 'post': {
-      const r = await call('post', { to: pos[0], text: pos.slice(1).join(' ') + snippets(ctx, process.cwd()) });
+      const as = typeof flags.as === 'string' ? flags.as : process.env.COBAN_FROM || undefined;
+      const r = await call('post', { to: pos[0], text: pos.slice(1).join(' ') + snippets(ctx, process.cwd()), ...(as ? { as } : {}) });
       return print(r, () => `gönderildi → ${pos[0]}`);
     }
     case 'wait': {
@@ -413,7 +418,7 @@ async function main() {
       } else if (flags['run-json'] !== undefined) { console.error('coban gate: --run-json değer ister'); process.exit(64); }
       const opened = await call('gate_request', { title, detail, ...(cls ? { class: cls } : {}), ...(run ? { run } : {}) });
       const seq = opened.seq;
-      if (process.stderr.isTTY) console.error(`coban: gate #${seq} açıldı, kullanıcının kararı bekleniyor (arayüzde ^b g)…`);
+      if (process.stderr.isTTY) console.error(gateOpenedLine(opened));
       const end = limit === undefined ? Infinity : Date.now() + Math.max(0, limit) * 1000;
       let decision = opened.decision ?? 'pending', by: string | undefined = opened.by;
       const withdraw = () => call('gate_cancel', { seq }).catch(() => {});
@@ -432,7 +437,7 @@ async function main() {
       }
       if (decision === 'pending') await withdraw();   // nobody waits on it any more: a later yes must not count
       const ran = !result ? '' : result.pending ? '\nyürütülüyor (sonuç henüz yok)' : `\nçalıştırıldı: ${result.code === null ? 'öldürüldü/başlatılamadı' : `çıkış ${result.code}`}${result.out ? `\n${result.out.trimEnd()}` : ''}`;
-      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}), ...(result ? { result } : {}) }, () => `gate #${seq}: ${decision === 'yes' ? 'onaylandı' : decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}${ran}`);
+      print({ seq, decision, ...(by ? { by } : {}), ...(run ? { run } : {}), ...(result ? { result } : {}) }, () => `${gateDecisionLine(seq, decision, by)}${ran}`);
       process.exit(decision === 'yes' ? 0 : decision === 'no' ? 1 : 2);
     }
     case 'gates': {

@@ -99,7 +99,7 @@ test('admin rolünde auto sınıf hemen yes, by policy:admin, notify rolüne kay
   assert.equal(h.gates.get(r.seq), undefined, 'not pending');
   assert.equal(h.gates.decided(r.seq)!.by, 'policy:admin');
   assert.deepEqual(sent.map((s) => s.ad), ['alice'], 'only notify roles hear it');
-  assert.equal(sent[0].text, `🛠 [alice · a1 · g${r.seq}] deploy web --yes · otomatik onay`);
+  assert.equal(sent[0].text, `✔ otomatik onaylandı · [alice · a1 · g${r.seq}] deploy web --yes`);
 });
 
 test("auto yalnız gateAutoAllowed sınıflarında; listede olmayan sınıfta ask'a düşer ve config uyarısı", async () => {
