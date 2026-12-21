@@ -12,6 +12,7 @@ import path from 'node:path';
 import { Hub } from '../src/hub.ts';
 import { Gates, runLine, runSha } from '../src/gate.ts';
 import { Bridge, type BridgeHub } from '../src/telegram.ts';
+import { esc } from '../src/tgformat.ts';
 import { gatePolicyWarnings, type Config, type TelegramUser } from '../src/config.ts';
 import { readHistory } from '../src/history.ts';
 import type { TgApi, TgButton, TgUpdate } from '../src/telegram-api.ts';
@@ -261,7 +262,7 @@ test("Telegram metni run'ı birebir gösterir; member'a düğme gitmez", async (
   const toA = api.sent.filter((s) => s.chatId === A), toB = api.sent.filter((s) => s.chatId === B), toC = api.sent.filter((s) => s.chatId === C);
   assert.equal(toA.length, 1);
   assert.match(toA[0].text, /\[prod\]/);
-  assert.ok(toA[0].text.includes(`Çalışacak komut:\n${runLine(run)}`), toA[0].text);
+  assert.ok(toA[0].text.includes(`Çalışacak komut:\n<pre>${esc(runLine(run))}</pre>`), toA[0].text);
   assert.ok(toA[0].buttons?.flat().some((x) => x.data === 'g:5:yes'), 'approver gets buttons');
   assert.equal(toB.length, 1, 'owner is told');
   assert.equal(toB[0].buttons, undefined, 'no buttons for the owner');
@@ -283,13 +284,14 @@ test("Telegram metni run'ı birebir gösterir; member'a düğme gitmez", async (
   assert.equal(last.buttons, undefined);
 });
 
-test('a title cannot mask the command (redaction runs over the whole text)', async () => {
+test('a title cannot mask the command (each part is redacted on its own; the command comes first)', async () => {
   const { hub, api, b } = tg();
   const run = ['deploy', 'web'];
   hub.gateList = [{ seq: 12, from: 'w', title: '-----BEGIN X-----', detail: 'ayrıntı', cls: 'prod', run, owner: 'bob', approvers: ['admin'] }];
   hub.emit('change'); await b.flush();
   const m = api.sent.find((s) => s.chatId === A)!;
-  assert.ok(m.text.includes(`Çalışacak komut:\n${runLine(run)}`), m.text);
+  assert.ok(m.text.includes(`Çalışacak komut:\n<pre>${esc(runLine(run))}</pre>`), m.text);
+  assert.ok(!m.text.includes('BEGIN X'), 'the title itself is still masked');
 });
 
 test('normal gate (no approvers) to everyone with buttons, as before', async () => {

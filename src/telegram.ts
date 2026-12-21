@@ -5,12 +5,14 @@
 // are edited to say who did. Inbound: everything goes through hub.handle('user', …) but only for the methods in
 // PHONE_ALLOWED (never rule_add/rule_rm/agent_token, never "always": those widen permissions and stay at the Mac).
 // Only a private chat whose id is the sender's own and is in the list is listened to. Answers to a command go to who
-// asked; what concerns everyone goes to all. Every text sent is redacted and cut at 1500 chars (a gate at 4000).
+// asked; what concerns everyone goes to all. Every text sent is redacted and cut at 1500 chars (a gate at 4000, a
+// message to the user at 12000), then rendered as HTML (src/tgformat.ts: bold title, folded rest, split over 4000).
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
@@ -49,6 +51,8 @@ type Group = Map<number, number>;                 // chat id → telegram messag
 type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
 
 const MAX_OUT = 1500;
+const NOTIFY_MAX = 12_000;                        // a message to the user (brifing, orchestrator): folded, split if need be
+type Sent = { text: string; plain: string; html: boolean };
 const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
 const GATE_MAX = 4000;                            // a gate's text: its command must never be cut (Telegram takes 4096)
@@ -77,7 +81,7 @@ export class Bridge extends EventEmitter {
   private sent = new Set<string>();                 // g:<seq>, p:<seq>, m:<msg id>, l:<agent>, d:<agent>
   private sentPrompts = new Map<string, number>();  // a:<agent>:<key> → last time it was on screen
   private firstSeen = new Map<string, number>();    // a:<agent>:<key> → first time it was seen (notifyDelay)
-  private texts = new Map<string, string>();        // "<chat>:<message id>" → the text sent (to append the decision)
+  private texts = new Map<string, Sent>();          // "<chat>:<message id>" → the text sent (to append the decision)
   private gateMsg = new Map<number, Group>();       // gate seq → its copies
   private planMsg = new Map<number, Group>();
   private approvalMsg = new Map<string, Group>();   // a:<agent>:<hash of prompt key> → its copies
@@ -219,7 +223,9 @@ export class Bridge extends EventEmitter {
         to = [u];
       }
       this.sent.add(`m:${m.id}`);
-      void this.say(`💬 ${m.from}: ${m.text}`, undefined, to);
+      // the title is coban's (who wrote); the sender's text is the body, escaped, with the small markup (src/tgformat.ts)
+      const body = m.from === 'user' || m.from === 'coban' ? String(m.text ?? '') : unquoteAgent(String(m.text ?? ''));
+      void this.say({ title: `💬 ${m.from}`, body, markup: true }, undefined, to, NOTIFY_MAX);
     });
   }
 
@@ -309,21 +315,23 @@ export class Bridge extends EventEmitter {
   // `to` given). The command is shown in full (a gate's run is ≤ 3500 chars); only the detail is cut to fit.
   private async sendGate(g: GateView, to?: TelegramUser[]): Promise<Group> {
     const badge = g.cls && g.cls !== 'normal' ? ` [${g.cls}]` : '';
-    const cmd = g.run?.length ? `\nÇalışacak komut:\n${runLine(g.run)}` : '';
-    // the command before anything the requester wrote: a title can't reach it (say, a PEM start redaction masks to the end)
-    const head = `⛔ gate #${g.seq} · ${g.from}${badge}${cmd}${cmd ? '\n\n' : '\n'}${g.title}`;
-    const room = Math.min(1000, GATE_MAX - head.length - 200);
-    const detail = g.detail.trim() && room > 0 ? `\n\n${cutText(g.detail.trim(), room)}` : '';
+    // the command (<pre>) before anything the requester wrote: a title can't reach it (say, a PEM start redaction masks
+    // to the end: each part is redacted on its own); the requester's detail is folded.
+    const pre = g.run?.length ? runLine(g.run) : undefined;
+    const title = `⛔ gate #${g.seq} · ${g.from}${badge}`;
+    const room = Math.min(1000, GATE_MAX - title.length - (pre?.length ?? 0) - g.title.length - 200);
+    const detail = g.detail.trim() && room > 0 ? cutText(g.detail.trim(), room) : undefined;
+    const doc = (extra = ''): TgDoc => ({ title, ...(pre ? { preLabel: 'Çalışacak komut:', pre } : {}), body: g.title + extra, ...(detail ? { detail } : {}) });
     const buttons = [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]];
-    if (!g.approvers) return this.say(head + detail, buttons, to, GATE_MAX);
+    if (!g.approvers) return this.say(doc(), buttons, to, GATE_MAX);
     const rolOf = (u: TelegramUser) => (typeof u.rol === 'string' && TG_ROL_RE.test(u.rol) ? u.rol : undefined);
     const may = (u: TelegramUser) => { const r = rolOf(u); return !!r && g.approvers!.includes(r); };
     const names = this.cfg.users.filter(may).map((u) => u.ad);
-    const wait = `\n\n${names.length ? names.join(', ') : 'onaylayabilen kimse yok;'} onayı bekleniyor`;
+    const wait = `\n${names.length ? names.join(', ') : 'onaylayabilen kimse yok;'} onayı bekleniyor`;
     const ids: Group = new Map();
     for (const u of [...(to ?? this.cfg.users)]) {
       if (!may(u) && !to && u.ad !== g.owner) continue;
-      const id = may(u) ? await this.sendTo(u, head + detail, buttons, true, GATE_MAX) : await this.sendTo(u, head + wait + detail, undefined, true, GATE_MAX);
+      const id = may(u) ? await this.sendTo(u, doc(), buttons, true, GATE_MAX) : await this.sendTo(u, doc(wait), undefined, true, GATE_MAX);
       if (id !== null) ids.set(u.chatId, id);
     }
     return ids;
@@ -332,13 +340,16 @@ export class Bridge extends EventEmitter {
   private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
     let sum: string;
     try { sum = planSummary(pl as any, pl.warnings ?? []); } catch { sum = pl.title; }
-    return this.say(`📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}\n${sum}`, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]], to);
+    return this.say({ title: `📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}`, body: sum }, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]], to);
   }
 
   private sendApproval(a: { id: string; title: string; prompt: Prompt | null }, to?: TelegramUser[]) {
     const p = a.prompt!;
     const h = keyHash(p.key);
-    const txt = `🔐 ${a.id} (${a.title}) izin istiyor\n${p.title}\n${p.body.join('\n')}\n${p.question}`.replace(/\n{2,}/g, '\n');
+    // the question stays in sight: a long prompt body is folded instead of pushing it below the fold
+    const body = p.body.join('\n').replace(/\n{2,}/g, '\n').trim();
+    const long = body.split('\n').length > 8;
+    const txt: TgDoc = { title: `🔐 ${a.id} (${a.title}) izin istiyor`, body: [p.title, long ? '' : body, p.question].filter((x) => x.trim()).join('\n'), ...(long ? { detail: body } : {}) };
     const yes = p.options.findIndex((o) => /^(yes|evet|trust|allow|approve|continue|proceed|accept|run|izin ver|İzin ver|devam)\b/i.test(o.label) && !/always|auto mode|bypass|yes,? and/i.test(o.label));
     const no = p.options.findIndex((o) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(o.label));
     const buttons: TgButton[][] = p.kind === 'yn' || yes >= 0 || no >= 0
@@ -348,7 +359,7 @@ export class Bridge extends EventEmitter {
   }
 
   // To every user (or `to`), one after the other; one chat failing never stops the rest. Returns the copies sent.
-  private async say(text: string, buttons?: TgButton[][], to: readonly TelegramUser[] = this.cfg.users, max = MAX_OUT): Promise<Group> {
+  private async say(text: string | TgDoc, buttons?: TgButton[][], to: readonly TelegramUser[] = this.cfg.users, max = MAX_OUT): Promise<Group> {
     const ids: Group = new Map();
     for (const u of [...to]) { const id = await this.sendTo(u, text, buttons, true, max); if (id !== null) ids.set(u.chatId, id); }
     return ids;
@@ -356,12 +367,25 @@ export class Bridge extends EventEmitter {
 
   // Everything that goes to a phone passes here: redacted, cut, failures swallowed (null). A chat refusing for good
   // is reported to the others once (until it takes a message again); the report itself never triggers another.
-  async sendTo(u: TelegramUser, text: string, buttons?: TgButton[][], warn = true, max = MAX_OUT): Promise<number | null> {
-    const t = clip(redact(text), max);
+  // Sent as HTML, one message or (over Telegram's limit) several with the buttons on the last, whose id is returned.
+  // Telegram refusing the HTML (400 can't parse entities) gets the same message as plain text: nothing is lost.
+  async sendTo(u: TelegramUser, text: string | TgDoc, buttons?: TgButton[][], warn = true, max = MAX_OUT): Promise<number | null> {
+    const d = docOf(text);
+    const doc: TgDoc = { ...d, title: redact(d.title) };
+    for (const k of ['pre', 'body', 'detail'] as const) if (d[k] !== undefined) doc[k] = redact(d[k]!);
     try {
-      const id = await this.api.send(u.chatId, t, buttons);
+      const chunks = renderTg(doc, { max });
+      let id = 0, last: Sent = { text: '', plain: '', html: true };
+      for (const [i, c] of chunks.entries()) {
+        const b = i === chunks.length - 1 ? buttons : undefined;
+        try { id = await this.api.send(u.chatId, c.html, b, true); last = { text: c.html, plain: c.plain, html: true }; }
+        catch (e: any) {
+          if (!PARSE_ERR.test(String(e?.message ?? e))) throw e;
+          id = await this.api.send(u.chatId, c.plain, b); last = { text: c.plain, plain: c.plain, html: false };
+        }
+      }
       this.unreachable.delete(u.chatId);
-      this.texts.set(`${u.chatId}:${id}`, t);
+      this.texts.set(`${u.chatId}:${id}`, last);
       if (this.texts.size > 300 * Math.max(1, this.cfg.users.length)) this.texts.delete(this.texts.keys().next().value!);
       return id;
     } catch (e: any) {
@@ -383,7 +407,11 @@ export class Bridge extends EventEmitter {
     const orig = this.texts.get(k);
     if (orig === undefined) return;
     this.texts.delete(k);
-    try { await this.api.edit(chatId, messageId, `${orig}\n— ${tail}`, true); } catch {}
+    try {
+      if (!orig.html) return await this.api.edit(chatId, messageId, `${orig.plain}\n— ${tail}`, true);
+      try { await this.api.edit(chatId, messageId, `${orig.text}\n— ${esc(tail)}`, true, true); }
+      catch (e: any) { if (PARSE_ERR.test(String(e?.message ?? e))) await this.api.edit(chatId, messageId, `${orig.plain}\n— ${tail}`, true); }
+    } catch {}
   }
 
   // A notice is over: every copy says how. `by` = the user who decided from the phone (absent = the Mac).
@@ -572,7 +600,7 @@ function tokenProblem(why: 'missing' | 'perms' | 'invalid-name', env: NodeJS.Pro
 
 type Deps = { exec?: Exec; env?: NodeJS.ProcessEnv; fetchImpl?: typeof fetch; signal?: AbortSignal; conflictWaits?: readonly number[] };
 // bridge/notifier: the hub's (hub.ts); startTelegram sets bridge while it runs, so notices without a desktop go to it.
-type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown; bridge?: { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string): Promise<unknown> } | null; notifier?: (title: string, text: string) => void };
+type StartHub = BridgeHub & { post(from: string, to: string, text: string): unknown; bridge?: { readonly users: readonly TelegramUser[]; sendTo(u: TelegramUser, text: string | TgDoc): Promise<unknown> } | null; notifier?: (title: string, text: string) => void };
 
 // Starts the bridge when the config has at least one user and the Keychain has the token; else null. Without a
 // `telegram` block it does nothing at all (no Keychain read, no network). Problems become one line in the feed.

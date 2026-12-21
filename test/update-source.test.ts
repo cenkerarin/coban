@@ -199,7 +199,7 @@ test('bridge with a source: no getUpdates; stale answer only to a known chat; ol
     assert.ok(!hub.calls.includes('gate_decide'), 'a button from before the start never decides gate #1');
     const stale = sent.filter((m) => /önceki mesajın işlenmedi/.test(m.text));
     assert.deepEqual(stale.map((m) => m.chatId), [7]);
-    assert.match(stale[0].text, /^⏳ 10 dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz\.$/);
+    assert.match(stale[0].text, /^<b>⏳ 10 dk önceki mesajın işlenmedi; gerekiyorsa yeniden yaz\.<\/b>$/);
     assert.equal(b.lastUserActivityAt, NOW);
     assert.equal(polls(), 0);
   } finally { ac.abort(); }

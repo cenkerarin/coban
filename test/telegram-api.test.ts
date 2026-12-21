@@ -34,6 +34,17 @@ test('edit clears inline keyboard explicitly', async () => {
   assert.equal(calls[0].body.reply_markup.inline_keyboard.length, 0);
 });
 
+test('html: parse_mode=HTML, text not cut (the renderer keeps it within the limit); plain has no parse_mode', async () => {
+  const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: { message_id: 1 } } }));
+  const api = new TgApi(TOKEN, f);
+  await api.send(5, '<b>t</b>', undefined, true);
+  await api.edit(5, 1, '<b>t</b>\n— ok', true, true);
+  await api.send(5, 'düz');
+  assert.equal(calls[0].body.parse_mode, 'HTML');
+  assert.equal(calls[1].body.parse_mode, 'HTML');
+  assert.equal(calls[2].body.parse_mode, undefined);
+});
+
 test('callback_data over 64 bytes throws', async () => {
   const { f, calls } = fakeFetch(() => ({ json: { ok: true, result: { message_id: 1 } } }));
   const api = new TgApi(TOKEN, f);
