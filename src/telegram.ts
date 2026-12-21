@@ -10,7 +10,7 @@ import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
-import { pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
@@ -52,7 +52,7 @@ const MAX_OUT = 1500;
 const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
 const GATE_MAX = 4000;                            // a gate's text: its command must never be cut (Telegram takes 4096)
-const clip = (s: string, max = MAX_OUT) => (s.length > max ? s.slice(0, max - 1) + '…' : s);
+const clip = (s: string, max = MAX_OUT) => (s.length > max ? cutText(s, max - 1) + '…' : s);
 const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id>\n/ ile başlamayan mesaj orkestratöre gider.';
 const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
 // Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
@@ -313,7 +313,7 @@ export class Bridge extends EventEmitter {
     // the command before anything the requester wrote: a title can't reach it (say, a PEM start redaction masks to the end)
     const head = `⛔ gate #${g.seq} · ${g.from}${badge}${cmd}${cmd ? '\n\n' : '\n'}${g.title}`;
     const room = Math.min(1000, GATE_MAX - head.length - 200);
-    const detail = g.detail.trim() && room > 0 ? `\n\n${g.detail.trim().slice(0, room)}` : '';
+    const detail = g.detail.trim() && room > 0 ? `\n\n${cutText(g.detail.trim(), room)}` : '';
     const buttons = [[{ text: '✅ Onayla', data: `g:${g.seq}:yes` }, { text: '❌ Reddet', data: `g:${g.seq}:no` }]];
     if (!g.approvers) return this.say(head + detail, buttons, to, GATE_MAX);
     const rolOf = (u: TelegramUser) => (typeof u.rol === 'string' && TG_ROL_RE.test(u.rol) ? u.rol : undefined);
@@ -343,7 +343,7 @@ export class Bridge extends EventEmitter {
     const no = p.options.findIndex((o) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(o.label));
     const buttons: TgButton[][] = p.kind === 'yn' || yes >= 0 || no >= 0
       ? [[{ text: '✅ Evet', data: `a:${a.id}:${h}:yes` }, { text: '❌ Hayır', data: `a:${a.id}:${h}:no` }]]
-      : [p.options.map((o, i) => ({ text: clip(o.label).slice(0, 60), data: `a:${a.id}:${h}:${i}` })).filter((_, i) => !/always|auto mode|bypass|yes,? and/i.test(p.options[i].label))];
+      : [p.options.map((o, i) => ({ text: cutText(clip(o.label), 60), data: `a:${a.id}:${h}:${i}` })).filter((_, i) => !/always|auto mode|bypass|yes,? and/i.test(p.options[i].label))];
     return this.say(txt, buttons, to);
   }
 

@@ -27,6 +27,19 @@ export function runSha(run: readonly string[]): string {
   return createHash('sha256').update(JSON.stringify(run)).digest('hex');
 }
 
+// `coban gate`'s lines (stderr when opened, stdout when settled): an automatic yes ('policy:<rol>') says so plainly,
+// never "waiting for the user".
+export function gateOpenedLine(r: { seq: number; decision?: string; by?: string }): string {
+  return r.decision === 'yes'
+    ? `coban: ✔ gate #${r.seq} otomatik onaylandı${r.by ? ` (${r.by})` : ''} — kullanıcı onayı gerekmiyor`
+    : `coban: ⛔ gate #${r.seq} açıldı, kullanıcının kararı bekleniyor (arayüzde ^b g)…`;
+}
+
+export function gateDecisionLine(seq: number, decision: string, by?: string): string {
+  if (decision === 'yes') return by?.startsWith('policy:') ? `gate #${seq}: ✔ otomatik onaylandı (${by})` : `gate #${seq}: onaylandı`;
+  return `gate #${seq}: ${decision === 'no' ? 'reddedildi' : 'zaman aşımı (karar yok)'}`;
+}
+
 const KEEP_DECIDED = 500;
 
 export class Gates {
@@ -45,6 +58,11 @@ export class Gates {
     this.open_.push(g);
     return g.seq;
   }
+
+  // Numbers continue after `n` (the last one an earlier hub handed out): a restart never reuses a gate number, which
+  // other tools bind to (claims, the gateRun executor's source identity uretim.<owner>.g<seq>).
+  resume(n: number): void { if (Number.isSafeInteger(n) && n > this.seq) this.seq = n; }
+  get lastSeq(): number { return this.seq; }
 
   list(): Gate[] { return this.open_.map((g) => ({ ...g })); }
 
