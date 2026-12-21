@@ -201,11 +201,23 @@ while coban is open (messages sent while it was closed are dropped, never replay
    prompts.
 
 **To the phone** (each event once; text is redacted (JWTs, PEM keys, `sk-`/`ghp_`/`xox?-` tokens, long base64) and cut
-at 1500 characters):
+at 1500 characters — a gate at 4000, a message to you at 12000, split into several messages past Telegram's limit):
 - `⛔` gate opened, with ✅ Onayla / ❌ Reddet;
 - `🔐` worker waiting for permission (after `notifyDelay`, like the macOS notice), with Evet / Hayır (never "always");
 - `📋` plan waiting, with Onayla / Reddet;
 - info without buttons: worker done, stuck, usage limit, and messages to you (`coban post user`).
+
+Every message has a **bold title line written by coban** (`💬 brifing`, `⛔ gate #12 · w1`, `🔐 w1 … izin istiyor`), then
+the body as plain lines; past 12 lines the rest folds into an expandable quote (unless the text has its own
+`--- ayrıntı`: then that is the fold). All text anyone sent is HTML-escaped,
+so nothing in it can become markup or pass for coban's title (Telegram `parse_mode=HTML`; if Telegram ever refuses the
+HTML the same message goes out as plain text). In `coban post` text (agents, scripts with `--as`) two lines mean
+something on the phone, nothing else does:
+
+```
+## Sabah brifingi      → bold heading (as the first line: joins the title, "💬 brifing · Sabah brifingi")
+--- ayrıntı            → everything after it goes into the folded quote
+```
 
 Everything goes to every linked person. After a decision the decider's message is edited to `— ✅ onaylandı (telefon)
 14:32`, the others' to `— ✅ <name> onayladı 14:32` (from the Mac: `(Mac)` everywhere). A button for a question that

@@ -50,6 +50,8 @@ Agent'ların içinden (veya başka bir terminalden):
   coban post user:<ad> "<mesaj>"      yalnız o kişiye (arayüz + onun Telegram'ı); user = herkes
   coban post ... --as <ad>            agent'sız bir betikten: 'anon' yerine bu adla görünür (ör. --as brifing; ya da COBAN_FROM=<ad>);
                                       agent içinden yok sayılır (kimlik token'dır)
+                                      Telegram'da: '## Başlık' satırı → kalın başlık; '--- ayrıntı' satırından sonrası → açılır
+                                      alıntı (yoksa 12 satırdan fazlası kendiliğinden katlanır); başka her şey düz metin (HTML işlemez)
   coban wait [id...] [--timeout sn]   biri durunca / mesaj gelince döner
   coban read <id> [--lines n] [--scrollback] [--raw]
   coban approvals                     izin bekleyen agent'lar ve soruları

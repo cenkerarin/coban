@@ -1,5 +1,5 @@
 // Minimal Telegram Bot API client for the phone bridge (src/telegram.ts): long-polling only (no webhook, no open port),
-// plain-text messages with inline buttons. The token lives in the request URL and nowhere else: every error coban
+// messages (plain or parse_mode=HTML, see src/tgformat.ts) with inline buttons. The token lives in the request URL and nowhere else: every error coban
 // raises from here is scrubbed of it, and a network error's original object (whose cause may carry the URL) is dropped.
 
 export type TgButton = { text: string; data: string };
@@ -81,19 +81,20 @@ export class TgApi {
     return (Array.isArray(raw) ? raw : []).map(parseUpdate);
   }
 
-  async send(chatId: number, text: string, buttons?: TgButton[][]): Promise<number> {
+  // html: text is parse_mode=HTML, already within the limit with its tags closed (src/tgformat.ts): never cut here.
+  async send(chatId: number, text: string, buttons?: TgButton[][], html = false): Promise<number> {
     for (const row of buttons ?? []) for (const b of row) {
       if (Buffer.byteLength(b.data, 'utf8') > MAX_DATA) throw new Error(`telegram: buton verisi ${MAX_DATA} baytı aşıyor`);
     }
-    const body: any = { chat_id: chatId, text: cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true } };
+    const body: any = { chat_id: chatId, text: html ? text : cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(html ? { parse_mode: 'HTML' } : {}) };
     if (buttons?.length) body.reply_markup = { inline_keyboard: buttons.map((r) => r.map((b) => ({ text: b.text, callback_data: b.data }))) };
     const m = await this.call<{ message_id: number }>('sendMessage', body);
     return m.message_id;
   }
 
   // Replaces the text and, since no reply_markup is given, removes the buttons.
-  async edit(chatId: number, messageId: number, text: string, clearButtons = true): Promise<void> {
-    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
+  async edit(chatId: number, messageId: number, text: string, clearButtons = true, html = false): Promise<void> {
+    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: html ? text : cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(html ? { parse_mode: 'HTML' } : {}), ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
   }
 
   async answer(callbackId: string, text?: string): Promise<void> {

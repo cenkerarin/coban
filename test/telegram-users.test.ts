@@ -162,7 +162,7 @@ test('/durum answered only to who asked; /dur told to everyone', async () => {
   assert.match(api.sent[0].text, /w1/);
   await b.onUpdate(msg(S, '/dur w1'));
   assert.deepEqual(hub.calls.at(-1), ['user', 'kill', { id: 'w1', by: 'telegram:selin' }]);
-  const stop = api.sent.filter((s) => s.text === "🛑 selin w1'i durdurdu");
+  const stop = api.sent.filter((s) => s.text === "<b>🛑 selin w1'i durdurdu</b>");
   assert.deepEqual(stop.map((s) => s.chatId).sort(), [C, S]);
 });
 
