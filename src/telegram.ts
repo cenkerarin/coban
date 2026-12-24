@@ -22,7 +22,7 @@ import { TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type T
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
-export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
+export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show', 'retro_karar']);
 
 export function phoneAllowed(method: string, p: any): boolean {
   if (!PHONE_ALLOWED.has(method)) return false;
@@ -40,7 +40,12 @@ export type BridgeHub = EventEmitter & {
   list?(): { id: string; role: string; status: string; task?: string }[];
   record?(e: HistoryEntry): void;
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
+  retroBekleyen?(): RetroView[];   // weekly review proposals waiting for a decision (src/retro.ts)
 };
+// A retro proposal as the phone shows it. kural/config are only shown (decided at the Mac: they widen permissions or
+// touch gatePolicy); talimat/skill get buttons.
+type RetroView = { hafta: string; n: number; tur: string; baslik: string; gerekce: string; icerik: string; ad?: string; anahtar?: string };
+const RETRO_MAC = new Set(['kural', 'config']);
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
 // conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
 export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[] };
@@ -84,6 +89,7 @@ export class Bridge extends EventEmitter {
   private texts = new Map<string, Sent>();          // "<chat>:<message id>" → the text sent (to append the decision)
   private gateMsg = new Map<number, Group>();       // gate seq → its copies
   private planMsg = new Map<number, Group>();
+  private retroMsg = new Map<string, Group>();      // r:<hafta>:<n> → its copies
   private approvalMsg = new Map<string, Group>();   // a:<agent>:<hash of prompt key> → its copies
   // Decided from the phone (g:<seq>, p:<seq>, a:<agent>:<hash>) → by whom. Set before the hub is called, so a second
   // press of the same thing — the other user at the same moment — is answered "no longer valid — <who> approved".
@@ -204,6 +210,11 @@ export class Bridge extends EventEmitter {
       }
       this.kick();
     });
+    on('retro', (e: any) => {
+      const k = `r:${e?.hafta}:${e?.n}`;
+      if (e?.kind === 'karar' && this.retroMsg.has(k) && !this.decided.has(k)) void this.close(this.retroMsg, k, e.karar === 'evet');
+      this.kick();
+    });
     on('gate', (e: any) => {
       if (this.gateMsg.has(e?.seq) && !this.decided.has(`g:${e.seq}`)) {
         if (e.kind === 'yes' || e.kind === 'no') void this.close(this.gateMsg, e.seq, e.kind === 'yes');
@@ -272,6 +283,13 @@ export class Bridge extends EventEmitter {
       this.sent.add(`p:${pl.seq}`);
       const ids = await this.sendPlan(pl); if (!ids.size) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, ids);
     }
+    for (const r of this.hub.retroBekleyen?.() ?? []) {
+      const k = `r:${r.hafta}:${r.n}`;
+      if (this.sent.has(k)) continue;
+      this.sent.add(k);
+      const ids = await this.sendRetro(r);
+      if (!ids.size) this.sent.delete(k); else this.retroMsg.set(k, ids);
+    }
     const live = new Set<string>(), liveD = new Set<string>();
     for (const a of this.hub.approvals()) {
       if (!a.prompt) continue;
@@ -335,6 +353,13 @@ export class Bridge extends EventEmitter {
       if (id !== null) ids.set(u.chatId, id);
     }
     return ids;
+  }
+
+  private sendRetro(r: RetroView, to?: TelegramUser[]) {
+    const ek = r.tur === 'skill' && r.ad ? ` [${r.ad}]` : r.tur === 'config' && r.anahtar ? ` [${r.anahtar}]` : '';
+    const mac = RETRO_MAC.has(r.tur);
+    const body = `${r.tur}${ek}: ${r.baslik}\n${r.gerekce}\n\n${r.icerik}${mac ? `\n\n(${r.tur} önerisi yalnız Mac'ten: coban retro karar ${r.n} evet|hayir)` : ''}`;
+    return this.say({ title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body }, mac ? undefined : [[{ text: '✅ Onayla', data: `r:${r.hafta}:${r.n}:ok` }, { text: '❌ Reddet', data: `r:${r.hafta}:${r.n}:no` }]], to);
   }
 
   private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
@@ -497,6 +522,13 @@ export class Bridge extends EventEmitter {
         if (this.decided.has(dk) || this.hub.plan?.seq !== seq) return stale(dk);
         return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
       }
+      if (parts[0] === 'r' && parts.length === 4 && (parts[3] === 'ok' || parts[3] === 'no')) {
+        const hafta = parts[1], n = Number(parts[2]), dk = `r:${hafta}:${n}`;
+        const r = this.hub.retroBekleyen?.().find((x) => x.hafta === hafta && x.n === n);
+        if (this.decided.has(dk) || !r) return stale(dk);
+        if (RETRO_MAC.has(r.tur)) return this.reply(cb.id, `${r.tur} önerisi yalnız Mac'ten`);
+        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }));
+      }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
         const dk = `a:${id}:${hash}`;
@@ -556,11 +588,13 @@ export class Bridge extends EventEmitter {
           const items = (ap.approvals ?? []).filter((a: any) => a.prompt);
           const gates = gs.gates ?? [];
           const pl = this.hub.plan;
-          if (!items.length && !gates.length && !pl) { await answer('bekleyen onay yok'); return; }
+          const retro = this.hub.retroBekleyen?.() ?? [];
+          if (!items.length && !gates.length && !pl && !retro.length) { await answer('bekleyen onay yok'); return; }
           // the asker's fresh copy joins that notice's copies: a decision edits it like the others
           const join = <K>(map: Map<K, Group>, key: K, ids: Group) => { for (const [c, id] of ids) { const g = map.get(key) ?? new Map(); g.set(c, id); map.set(key, g); } };
           for (const g of gates) join(this.gateMsg, g.seq, await this.sendGate(g, [user]));
           if (pl) join(this.planMsg, pl.seq, await this.sendPlan(pl, [user]));
+          for (const r of retro) join(this.retroMsg, `r:${r.hafta}:${r.n}`, await this.sendRetro(r, [user]));
           for (const a of items) join(this.approvalMsg, `a:${a.id}:${keyHash(a.prompt.key)}`, await this.sendApproval(a, [user]));
           return;
         }

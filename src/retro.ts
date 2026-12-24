@@ -1,0 +1,364 @@
+// Weekly review (docs/specs/2026-12-24-olay-kaydi-design.md §8): a pure summary of the event log (retroOzet) goes to
+// the orchestrator with a fixed instruction (retroTalimat); its proposals come back (`coban retro oner`), are checked
+// (oneriDogrula) and kept in STATE_DIR/retro/<hafta>.json; the user decides each one (`coban retro karar`), and only an
+// approved one is applied (uygula): kural → config rules (Mac only), talimat → STATE_DIR/orkestra-notlari.md (read into
+// the next orchestrator's brief), skill → a file only (K7: retro.skillDizini unset → STATE_DIR/retro/skill-<ad>.md),
+// config → never applied, only shown as the change to make. Rejected ones are kept and go into next week's summary.
+// Task texts never enter the summary: only a problem task's id and the first 80 characters of its (already cut) text.
+import fs from 'node:fs';
+import path from 'node:path';
+import { loadConfig, retroAyar, ruleRegex, saveRules, STATE_DIR, type ApprovalRule, type Config } from './config.ts';
+import { gorevKatla, IS_RE, type OlayGirdi, type OlayV1 } from './olay.ts';
+import { redact } from './redact.ts';
+
+export const retroDir = () => process.env.COBAN_RETRO_DIR || path.join(STATE_DIR, 'retro');
+export const notlarYolu = () => process.env.COBAN_ORKESTRA_NOTLARI || path.join(STATE_DIR, 'orkestra-notlari.md');
+export const NOTLAR_MAX = 8 * 1024;      // over this the summary asks for a "simplify the notes" proposal
+export const ONERI_MAX = 5;
+export const ONERI_BAYT = 4 * 1024;      // one proposal, as JSON
+export const ONERI_TURLERI = ['kural', 'talimat', 'skill', 'config'] as const;
+export type OneriTur = (typeof ONERI_TURLERI)[number];
+export const CONFIG_ANAHTARLARI = ['verifyTries', 'notifyDelay', 'gatePolicy'] as const;
+// Decided only at the Mac: a rule widens permissions, a config change may touch gatePolicy (§8.1, §8.2).
+export const YALNIZ_MAC: readonly OneriTur[] = ['kural', 'config'];
+
+// ── ISO weeks (UTC) ──
+const GUN = 86_400_000;
+const pazartesi = (ts: number) => { const d = new Date(ts); const t = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate()); return t - ((new Date(t).getUTCDay() + 6) % 7) * GUN; };
+const ilkHafta = (yil: number) => pazartesi(Date.UTC(yil, 0, 4));
+export const HAFTA_RE = /^(\d{4})-W(\d{2})$/;
+export function haftaOf(ts: number): string {
+  const yil = new Date(pazartesi(ts) + 3 * GUN).getUTCFullYear();   // the week's Thursday decides its year
+  const w = 1 + Math.round((pazartesi(ts) - ilkHafta(yil)) / (7 * GUN));
+  return `${yil}-W${String(w).padStart(2, '0')}`;
+}
+// [from, to] in ms of an ISO week ('2026-W52'), Monday 00:00 UTC to Sunday 23:59:59.999.
+export function haftaAralik(hafta: string): { from: number; to: number } {
+  const m = HAFTA_RE.exec(hafta);
+  if (!m) throw new Error(`hafta biçimi: 2026-W52 (verilen: ${JSON.stringify(hafta)})`);
+  const from = ilkHafta(Number(m[1])) + (Number(m[2]) - 1) * 7 * GUN;
+  if (Number(m[2]) < 1 || haftaOf(from) !== hafta) throw new Error(`böyle bir hafta yok: ${hafta}`);
+  return { from, to: from + 7 * GUN - 1 };
+}
+export const gecenHafta = (now = Date.now()) => haftaOf(now - 7 * GUN);
+export const oncekiHafta = (hafta: string) => haftaOf(haftaAralik(hafta).from - GUN);
+
+// ── summary ──
+type Dagilim = Record<string, number>;
+export type RetroOzet = {
+  hafta?: string; from: number; to: number;
+  gorev: { toplam: number; biten: number; sonuc: Dagilim; ortMs?: number; enUzunMs?: number };
+  verify: { gorev: number; deneme: Dagilim; kalanKomutlar: { komut: string; kez: number }[] };
+  devir: { toplam: number; neden: Dagilim; sonuc: Dagilim };
+  gate: { toplam: number; karar: Dagilim; medyanMs?: number; enUzunMs?: number; sinif: Record<string, { n: number; medyanMs?: number; enUzunMs?: number }> };
+  onay: { elle: number; kural: number; adaylar: { soru: string; kez: number }[] };
+  maliyet: { usd?: number; token: number; profil: Record<string, { n: number; token: number; usd?: number }>; model: Record<string, { n: number; token: number; usd?: number }> };
+  pr: { acik: number; birlesti: number; geriAlindi: number };
+  sorunlu: { is: string; sonuc?: string; verifySon?: string; geriAlindi?: boolean; gorev?: string }[];
+  gecenHaftaReddedilen: { tur: string; baslik: string }[];
+};
+
+const medyan = (xs: number[]) => { if (!xs.length) return undefined; const s = [...xs].sort((a, b) => a - b); const m = s.length >> 1; return s.length % 2 ? s[m] : Math.round((s[m - 1] + s[m]) / 2); };
+const say = (d: Dagilim, k: string | undefined) => { if (k) d[k] = (d[k] ?? 0) + 1; };
+const tek = (s: string, max: number) => { const t = redact(s).replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ').replace(/\s+/g, ' ').trim(); return [...t].length > max ? [...t].slice(0, max - 1).join('') + '…' : t; };
+const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+const SORUNLU = new Set(['oldurildu', 'coktu', 'devredilemedi']);
+
+// Pure: the events of [from, to] → the week's numbers. Tasks are folded with gorevKatla (a takeover chain is one task).
+export function retroOzet(olaylar: OlayV1[], aralik: { from: number; to: number; hafta?: string }, o: { reddedilen?: { tur: string; baslik: string }[] } = {}): RetroOzet {
+  const ev = olaylar.filter((e) => e.ts >= aralik.from && e.ts <= aralik.to);
+  const gorevler = gorevKatla(ev).filter((g) => g.basladi !== undefined || g.bitti !== undefined);
+  const katli = new Map(gorevler.map((g) => [g.is, g]));
+  const sure = gorevler.map((g) => g.ms).filter((x): x is number => typeof x === 'number');
+  const z: RetroOzet = {
+    ...(aralik.hafta ? { hafta: aralik.hafta } : {}), from: aralik.from, to: aralik.to,
+    gorev: { toplam: gorevler.length, biten: gorevler.filter((g) => g.sonuc).length, sonuc: {},
+      ...(sure.length ? { ortMs: Math.round(sure.reduce((a, b) => a + b, 0) / sure.length), enUzunMs: Math.max(...sure) } : {}) },
+    verify: { gorev: 0, deneme: {}, kalanKomutlar: [] },
+    devir: { toplam: 0, neden: {}, sonuc: {} },
+    gate: { toplam: 0, karar: {}, sinif: {} },
+    onay: { elle: 0, kural: 0, adaylar: [] },
+    maliyet: { token: 0, profil: {}, model: {} },
+    pr: { acik: 0, birlesti: 0, geriAlindi: 0 },
+    sorunlu: [],
+    gecenHaftaReddedilen: (o.reddedilen ?? []).slice(0, 10).map((r) => ({ tur: r.tur, baslik: tek(r.baslik, 120) })),
+  };
+  for (const g of gorevler) {
+    say(z.gorev.sonuc, g.sonuc ?? 'acik');
+    if (g.verifyDeneme) { z.verify.gorev++; say(z.verify.deneme, g.verifyDeneme >= 3 ? '3+' : String(g.verifyDeneme)); }
+    if (g.pr?.durum === 'acik') z.pr.acik++;
+    if (g.birlesti.length || g.pr?.durum === 'birlesti') z.pr.birlesti++;
+    if (g.geriAlindi.length) z.pr.geriAlindi++;
+    const kotuVerify = g.verifySon === 'vazgecti' || (g.sonuc && g.verifySon === 'kaldi');
+    if ((g.sonuc && SORUNLU.has(g.sonuc)) || kotuVerify || g.geriAlindi.length)
+      z.sorunlu.push({ is: g.is, ...(g.sonuc ? { sonuc: g.sonuc } : {}), ...(g.verifySon ? { verifySon: g.verifySon } : {}),
+        ...(g.geriAlindi.length ? { geriAlindi: true } : {}), ...(g.gorev ? { gorev: tek(g.gorev, 80) } : {}) });
+  }
+  z.sorunlu = z.sorunlu.slice(0, 10);
+  const kalan: Dagilim = {}, soru: Dagilim = {};
+  const gateCls = new Map<number, string>(), bekleme: { cls: string; ms: number }[] = [];
+  for (const e of ev) {
+    switch (e.t) {
+      case 'verify': if (e.sonuc === 'kaldi' && typeof e.is === 'string') say(kalan, katli.get(e.is)?.verify ? tek(katli.get(e.is)!.verify!, 200) : undefined); break;
+      case 'devir': z.devir.toplam++; say(z.devir.neden, typeof e.neden === 'string' ? e.neden : '?'); say(z.devir.sonuc, typeof e.sonuc === 'string' ? e.sonuc : '?'); break;
+      case 'gate.acildi': z.gate.toplam++; if (typeof e.gate === 'number') gateCls.set(e.gate, typeof e.cls === 'string' ? e.cls : 'normal'); break;
+      case 'gate.karar':
+        say(z.gate.karar, typeof e.karar === 'string' ? e.karar : '?');
+        if (typeof e.beklemeMs === 'number') bekleme.push({ cls: (typeof e.gate === 'number' && gateCls.get(e.gate)) || 'normal', ms: e.beklemeMs });
+        break;
+      case 'onay':
+        if (String(e.by ?? '').startsWith('kural:')) z.onay.kural++;
+        else { z.onay.elle++; say(soru, typeof e.soru === 'string' ? e.soru : undefined); }
+        break;
+      case 'maliyet': {
+        const tok = num(e.in) + num(e.out) + num(e.cacheWrite) + num(e.cacheRead);
+        z.maliyet.token += tok;
+        if (typeof e.usd === 'number') z.maliyet.usd = (z.maliyet.usd ?? 0) + e.usd;
+        for (const [map, k] of [[z.maliyet.profil, e.profile], [z.maliyet.model, e.model]] as const) {
+          if (typeof k !== 'string' || !k) continue;
+          const r = (map[k] ??= { n: 0, token: 0 });
+          r.n++; r.token += tok;
+          if (typeof e.usd === 'number') r.usd = (r.usd ?? 0) + e.usd;
+        }
+        break;
+      }
+    }
+  }
+  z.verify.kalanKomutlar = Object.entries(kalan).sort((a, b) => b[1] - a[1]).slice(0, 5).map(([komut, kez]) => ({ komut, kez }));
+  z.onay.adaylar = Object.entries(soru).filter(([, k]) => k >= 2).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([s, kez]) => ({ soru: s, kez }));
+  const ms = bekleme.map((b) => b.ms);
+  if (ms.length) { z.gate.medyanMs = medyan(ms); z.gate.enUzunMs = Math.max(...ms); }
+  for (const cls of new Set(bekleme.map((b) => b.cls))) {
+    const xs = bekleme.filter((b) => b.cls === cls).map((b) => b.ms);
+    z.gate.sinif[cls] = { n: xs.length, medyanMs: medyan(xs), enUzunMs: Math.max(...xs) };
+  }
+  if (z.maliyet.usd !== undefined) z.maliyet.usd = Math.round(z.maliyet.usd * 100) / 100;
+  return z;
+}
+
+const dk = (ms?: number) => (ms === undefined ? '-' : ms < 60_000 ? `${Math.round(ms / 1000)}sn` : `${Math.round(ms / 60_000)}dk`);
+const dag = (d: Dagilim) => Object.entries(d).map(([k, v]) => `${k} ${v}`).join(', ') || '-';
+
+// The summary as a few lines for a human (`coban retro`).
+export function ozetMetin(z: RetroOzet): string {
+  return [
+    `retro ${z.hafta ?? ''} · ${new Date(z.from).toISOString().slice(0, 10)} – ${new Date(z.to).toISOString().slice(0, 10)}`.trim(),
+    `görev: ${z.gorev.toplam} (${dag(z.gorev.sonuc)}) · ort ${dk(z.gorev.ortMs)} · en uzun ${dk(z.gorev.enUzunMs)}`,
+    `verify: ${z.verify.gorev} görevde, deneme ${dag(z.verify.deneme)}${z.verify.kalanKomutlar.length ? ` · en çok kalan: ${z.verify.kalanKomutlar.map((k) => `${k.komut} ×${k.kez}`).join('; ')}` : ''}`,
+    `devir: ${z.devir.toplam} (${dag(z.devir.neden)}) · gate: ${z.gate.toplam} (${dag(z.gate.karar)}) medyan ${dk(z.gate.medyanMs)} en uzun ${dk(z.gate.enUzunMs)}`,
+    `izin: elle ${z.onay.elle}, kuralla ${z.onay.kural}${z.onay.adaylar.length ? ` · kural adayı ${z.onay.adaylar.length}` : ''}`,
+    `maliyet: ${z.maliyet.usd !== undefined ? `$${z.maliyet.usd} · ` : ''}${z.maliyet.token} token · PR: açık ${z.pr.acik}, birleşen ${z.pr.birlesti}, geri alınan ${z.pr.geriAlindi}`,
+    ...(z.sorunlu.length ? [`sorunlu: ${z.sorunlu.map((s) => `${s.is.slice(-6)} ${s.sonuc ?? s.verifySon ?? ''}${s.geriAlindi ? ' geri-alındı' : ''}`).join(' · ')}`] : []),
+  ].join('\n');
+}
+
+// The fixed instruction the orchestrator gets with the summary (§8.1.3).
+export function retroTalimat(z: RetroOzet, o: { hafta: string; notlarBayt?: number }): string {
+  return [
+    `[coban retro · ${o.hafta}] Haftalık özet (olay kaydından; görev metinleri yok, yalnız sorunlu görevlerin ilk 80 karakteri):`,
+    JSON.stringify(z),
+    '',
+    `Bu özete bakarak en fazla ${ONERI_MAX} öneri yap. Her biri bir JSON nesnesi: {"tur","baslik","gerekce","icerik","kanit":[is…]}.`,
+    'tur: "kural" (izin kuralı; icerik = komut metniyle tam eşleşecek regex, isteğe bağlı "cwd"/"profile"), "talimat" (orkestratöre kalıcı not; icerik = not metni),',
+    '"skill" (skill dosyası; "ad": küçük harf-tire, icerik = SKILL.md metni), "config" ("anahtar": verifyTries|notifyDelay|gatePolicy, icerik = önerilen değer ve neden).',
+    `Her öneri en fazla ${ONERI_BAYT / 1024} KB; kanit yalnız özetteki is kimlikleri. Elle cevaplanan aynı izin sorusu (onay.adaylar) kural adayıdır.`,
+    ...(z.gecenHaftaReddedilen.length ? ['Geçen hafta reddedilen öneriler (gecenHaftaReddedilen) tekrar önerilmesin.'] : []),
+    ...((o.notlarBayt ?? 0) > NOTLAR_MAX ? [`orkestra-notlari.md ${Math.round((o.notlarBayt ?? 0) / 1024)} KB (sınır ${NOTLAR_MAX / 1024} KB): önerilerden biri notları sadeleştiren bir "talimat" olsun.`] : []),
+    `Öneri yoksa bir şey gönderme. Varsa diziyi bir dosyaya yaz ve gönder: coban retro oner <dosya.json> --hafta ${o.hafta}`,
+    'Kullanıcı her öneriyi tek tek onaylar ya da reddeder; sen hiçbirini kendin uygulama.',
+  ].join('\n');
+}
+
+// ── proposals ──
+export type RetroOneri = {
+  n: number; tur: OneriTur; baslik: string; gerekce: string; icerik: string; kanit: string[];
+  ad?: string; anahtar?: string; cwd?: string; profile?: string;   // skill / config / kural extras
+  ts: number; karar?: 'evet' | 'hayir'; by?: string; kararTs?: number; hedef?: string; duzenlendi?: boolean;
+};
+export type RetroDosya = { v: 1; hafta: string; oneriler: RetroOneri[] };
+export type OneriGirdi = Omit<RetroOneri, 'n' | 'ts' | 'karar' | 'by' | 'kararTs' | 'hedef' | 'duzenlendi'>;
+
+const AD_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+const TR: Record<string, string> = { ç: 'c', ğ: 'g', ı: 'i', ö: 'o', ş: 's', ü: 'u' };
+const slug = (s: string) => s.toLocaleLowerCase('tr').replace(/[çğıöşü]/g, (c) => TR[c]).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40).replace(/-+$/, '');
+const temiz = (s: string, cokSatir: boolean) => (cokSatir ? s.replace(/\r\n?/g, '\n').replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029]/g, '') : s.replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ').replace(/\s+/g, ' ')).trim();
+
+function metinAlan(x: Record<string, unknown>, k: string, max: number, cokSatir: boolean, n: number): string {
+  const v = x[k];
+  if (typeof v !== 'string' || !temiz(v, cokSatir)) throw new Error(`öneri ${n}: "${k}" boş olmayan metin olmalı`);
+  const t = temiz(v, cokSatir);
+  if (t.length > max) throw new Error(`öneri ${n}: "${k}" en fazla ${max} karakter`);
+  return t;
+}
+
+// One proposal checked and normalized (§8.1.4): shape, ≤ 4 KB, a rule's regex compiles, a skill has a plain name,
+// a config proposal names an allowed key. Throws with what is wrong.
+export function oneriTek(raw: unknown, n = 1): OneriGirdi {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error(`öneri ${n}: JSON nesnesi olmalı`);
+  const x = raw as Record<string, unknown>;
+  if (Buffer.byteLength(JSON.stringify(x)) > ONERI_BAYT) throw new Error(`öneri ${n}: ${ONERI_BAYT / 1024} KB'tan büyük`);
+  if (!ONERI_TURLERI.includes(x.tur as OneriTur)) throw new Error(`öneri ${n}: tur ${JSON.stringify(x.tur)} geçersiz (${ONERI_TURLERI.join('|')})`);
+  const tur = x.tur as OneriTur;
+  const kanit = x.kanit === undefined ? [] : x.kanit;
+  if (!Array.isArray(kanit) || kanit.length > 20 || !kanit.every((k) => typeof k === 'string' && IS_RE.test(k))) throw new Error(`öneri ${n}: kanit en fazla 20 görev kimliği (is) dizisi olmalı`);
+  const o: OneriGirdi = {
+    tur, baslik: redact(metinAlan(x, 'baslik', 200, false, n)), gerekce: redact(metinAlan(x, 'gerekce', 1500, true, n)),
+    icerik: metinAlan(x, 'icerik', 3500, true, n), kanit: [...new Set(kanit as string[])],
+  };
+  if (tur === 'kural') {
+    try { ruleRegex(o.icerik); } catch (e: any) { throw new Error(`öneri ${n}: kural regex'i derlenmiyor: ${e.message}`); }
+    if (o.icerik.includes('\n')) throw new Error(`öneri ${n}: kural regex'i tek satır olmalı`);
+    for (const k of ['cwd', 'profile'] as const) if (x[k] !== undefined) {
+      if (typeof x[k] !== 'string' || !(x[k] as string).trim() || (x[k] as string).length > 500) throw new Error(`öneri ${n}: ${k} metin olmalı`);
+      o[k] = (x[k] as string).trim();
+    }
+  } else o.icerik = redact(o.icerik);
+  if (tur === 'skill') {
+    const ad = typeof x.ad === 'string' ? x.ad.trim() : slug(o.baslik);
+    if (!AD_RE.test(ad)) throw new Error(`öneri ${n}: skill "ad" küçük harf, rakam ve tire olmalı (en fazla 40)`);
+    o.ad = ad;
+  }
+  if (tur === 'config') {
+    if (!CONFIG_ANAHTARLARI.includes(x.anahtar as any)) throw new Error(`öneri ${n}: config "anahtar" ${CONFIG_ANAHTARLARI.join('|')} olmalı`);
+    o.anahtar = x.anahtar as string;
+  }
+  return o;
+}
+
+// A proposal list: an array, or {oneriler: [...]} (optionally with hafta). At most ONERI_MAX; all checked before any is kept.
+export function oneriDogrula(json: unknown): { oneriler: OneriGirdi[]; hafta?: string } {
+  const liste = Array.isArray(json) ? json : json && typeof json === 'object' && Array.isArray((json as any).oneriler) ? (json as any).oneriler : undefined;
+  if (!liste) throw new Error('öneriler bir JSON dizisi (ya da {"oneriler": [...]}) olmalı');
+  if (!liste.length) throw new Error('öneri yok');
+  if (liste.length > ONERI_MAX) throw new Error(`en fazla ${ONERI_MAX} öneri (${liste.length} geldi)`);
+  const hafta = !Array.isArray(json) && typeof (json as any).hafta === 'string' ? (json as any).hafta : undefined;
+  if (hafta !== undefined) haftaAralik(hafta);
+  return { oneriler: liste.map((x: unknown, i: number) => oneriTek(x, i + 1)), ...(hafta ? { hafta } : {}) };
+}
+
+// ── storage ──
+const dosya = (hafta: string, dir = retroDir()) => path.join(dir, `${hafta}.json`);
+function yazAtomik(file: string, text: string) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, text, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+export function retroOku(hafta: string, dir = retroDir()): RetroDosya | undefined {
+  try {
+    const d = JSON.parse(fs.readFileSync(dosya(hafta, dir), 'utf8'));
+    return d && Array.isArray(d.oneriler) ? { v: 1, hafta, oneriler: d.oneriler } : undefined;
+  } catch { return undefined; }
+}
+export function retroHaftalari(dir = retroDir()): string[] {
+  try { return fs.readdirSync(dir).map((f) => /^(\d{4}-W\d{2})\.json$/.exec(f)?.[1]).filter((x): x is string => !!x).sort(); } catch { return []; }
+}
+export type Bekleyen = RetroOneri & { hafta: string };
+// Undecided proposals, oldest week first.
+export function bekleyenler(dir = retroDir()): Bekleyen[] {
+  return retroHaftalari(dir).flatMap((h) => (retroOku(h, dir)?.oneriler ?? []).filter((x) => !x.karar).map((x) => ({ ...x, hafta: h })));
+}
+export const reddedilenler = (hafta: string, dir = retroDir()) => (retroOku(hafta, dir)?.oneriler ?? []).filter((x) => x.karar === 'hayir').map((x) => ({ tur: x.tur, baslik: x.baslik }));
+
+type Yazici = { olay?: (e: OlayGirdi) => void; dir?: string; now?: number };
+
+// `retro oner`: checked proposals for a week. Undecided ones from an earlier send are replaced; decided ones stay;
+// numbers keep counting. Writes retro.oneri to the event log.
+export function retroOner(json: unknown, o: Yazici & { hafta?: string; by?: string } = {}): { hafta: string; eklenen: number[]; silinen: number } {
+  const { oneriler, hafta: jh } = oneriDogrula(json);
+  const hafta = o.hafta ?? jh ?? gecenHafta(o.now);
+  haftaAralik(hafta);
+  const now = o.now ?? Date.now();
+  const eski = retroOku(hafta, o.dir)?.oneriler ?? [];
+  const kalan = eski.filter((x) => x.karar);
+  let n = eski.reduce((m, x) => Math.max(m, x.n), 0);
+  const yeni = oneriler.map((x) => ({ ...x, n: ++n, ts: now }) as RetroOneri);
+  yazAtomik(dosya(hafta, o.dir), JSON.stringify({ v: 1, hafta, oneriler: [...kalan, ...yeni] }, null, 1) + '\n');
+  o.olay?.({ t: 'retro.oneri', ts: now, hafta, oneri: yeni.map((x) => x.n), ...(o.by ? { id: o.by } : {}) });
+  return { hafta, eklenen: yeni.map((x) => x.n), silinen: eski.length - kalan.length };
+}
+
+export type Uygulama = { hedef: string; komut?: string };
+export type UygulaOpts = { cfg?: Config; dir?: string; notlar?: string; now?: number; kuralEkle?: (r: ApprovalRule) => number };
+
+// An approved proposal goes where §8.2 says. Returns where (hedef) and, for config, the change to make by hand.
+export function uygula(x: RetroOneri, hafta: string, o: UygulaOpts = {}): Uygulama {
+  const kaynak = `retro:${hafta}#${x.n}`;
+  const now = o.now ?? Date.now();
+  switch (x.tur) {
+    case 'kural': {
+      const r: ApprovalRule = { match: x.icerik, ...(x.cwd ? { cwd: x.cwd } : {}), ...(x.profile ? { profile: x.profile } : {}) };
+      ruleRegex(r.match);
+      const no = o.kuralEkle ? o.kuralEkle(r) : (() => { const rules = [...(loadConfig().rules ?? []), r]; saveRules(rules); return rules.length; })();
+      return { hedef: `rules#${no} (${kaynak})` };
+    }
+    case 'talimat': {
+      const file = o.notlar ?? notlarYolu();
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      const bas = fs.existsSync(file) && fs.statSync(file).size > 0 ? '\n' : '';
+      fs.appendFileSync(file, `${bas}## ${new Date(now).toISOString().slice(0, 10)} · ${kaynak} — ${x.baslik}\n\n${x.icerik.trim()}\n`, { mode: 0o600 });
+      return { hedef: file };
+    }
+    case 'skill': {
+      const sd = retroAyar(o.cfg).skillDizini;
+      if (sd) {   // a configured skill directory: never overwrite someone's existing skill
+        const file = path.join(sd, x.ad!, 'SKILL.md');
+        if (fs.existsSync(file)) throw new Error(`${file} zaten var; üzerine yazılmaz (adı değiştirip yeniden öner)`);
+        fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+        fs.writeFileSync(file, x.icerik.trim() + '\n', { mode: 0o600, flag: 'wx' });
+        return { hedef: file };
+      }
+      const file = path.join(o.dir ?? retroDir(), `skill-${x.ad}.md`);   // K7: a file only; the user moves it
+      yazAtomik(file, `<!-- ${kaynak} — ${x.baslik} -->\n${x.icerik.trim()}\n`);
+      return { hedef: file, komut: `skill dosyası: ${file} (kullandığın skill dizinine kendin taşı)` };
+    }
+    case 'config':   // never applied: gatePolicy is a security field (§8.2)
+      return { hedef: dosya(hafta, o.dir), komut: `config.json → "${x.anahtar}": ${x.icerik}  (elle uygula; coban config'i kendisi değiştirmez)` };
+  }
+}
+
+// `retro karar`: one proposal approved (optionally with edited content) or rejected, by `by`. kural/config only from
+// the Mac. The decision is written to the week's file and as retro.karar to the event log.
+export function retroKarar(p: { hafta?: string; n: number; karar: 'evet' | 'hayir'; by: string; icerik?: string }, o: Yazici & UygulaOpts = {}): { hafta: string; oneri: RetroOneri; uygulama?: Uygulama } {
+  if (p.karar !== 'evet' && p.karar !== 'hayir') throw new Error('karar: evet | hayir');
+  const hafta = p.hafta ?? bekleyenler(o.dir).find((x) => x.n === p.n)?.hafta;
+  if (!hafta) throw new Error(`bekleyen öneri yok: #${p.n}`);
+  const d = retroOku(hafta, o.dir);
+  const i = d?.oneriler.findIndex((x) => x.n === p.n) ?? -1;
+  if (!d || i < 0) throw new Error(`böyle bir öneri yok: ${hafta} #${p.n}`);
+  let x = d.oneriler[i];
+  if (x.karar) throw new Error(`${hafta} #${p.n} zaten karara bağlandı (${x.karar}, ${x.by ?? '?'})`);
+  if (p.by.startsWith('telegram:') && YALNIZ_MAC.includes(x.tur)) throw new Error(`${x.tur} önerisi yalnız Mac'ten onaylanır/reddedilir (coban retro karar ${p.n})`);
+  let uygulama: Uygulama | undefined;
+  const now = o.now ?? Date.now();
+  if (p.karar === 'evet') {
+    if (p.icerik !== undefined && p.icerik !== x.icerik) {
+      const { n, ts, karar, by, kararTs, hedef, duzenlendi, ...girdi } = x;
+      x = { ...x, ...oneriTek({ ...girdi, icerik: p.icerik }, x.n), duzenlendi: true };
+    }
+    uygulama = uygula(x, hafta, { ...o, now });
+  }
+  x = { ...x, karar: p.karar, by: p.by, kararTs: now, ...(uygulama ? { hedef: uygulama.hedef } : {}) };
+  d.oneriler[i] = x;
+  yazAtomik(dosya(hafta, o.dir), JSON.stringify(d, null, 1) + '\n');
+  o.olay?.({ t: 'retro.karar', ts: now, hafta, oneri: x.n, karar: p.karar, by: p.by, ...(uygulama ? { hedef: x.tur === 'talimat' ? 'orkestra-notlari.md' : uygulama.hedef.startsWith('/') ? path.basename(uygulama.hedef) : uygulama.hedef } : {}) });
+  return { hafta, oneri: x, ...(uygulama ? { uygulama } : {}) };
+}
+
+// The approved notes for the orchestrator's brief (§8.2): at most NOTLAR_MAX bytes from the end of the file (the
+// newest), '' when there are none.
+export function orkestraNotlari(file = notlarYolu()): string {
+  let t = '';
+  try { t = fs.readFileSync(file, 'utf8'); } catch { return ''; }
+  const b = Buffer.from(t);
+  if (b.length > NOTLAR_MAX) t = '…\n' + b.subarray(b.length - NOTLAR_MAX).toString('utf8').replace(/^[^\n]*\n/, '');
+  return t.trim();
+}
+export const notlarBayt = (file = notlarYolu()) => { try { return fs.statSync(file).size; } catch { return 0; } };
+
+// One line per proposal for the CLI / phone.
+export function oneriSatir(x: RetroOneri & { hafta?: string }): string {
+  const durum = x.karar ? (x.karar === 'evet' ? `✔ onaylandı (${x.by ?? '?'})` : `✗ reddedildi (${x.by ?? '?'})`) : 'bekliyor';
+  const ek = x.tur === 'skill' ? ` [${x.ad}]` : x.tur === 'config' ? ` [${x.anahtar}]` : '';
+  return `#${x.n} ${x.tur}${ek}: ${x.baslik} · ${durum}`;
+}
