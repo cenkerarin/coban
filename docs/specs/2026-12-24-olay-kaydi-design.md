@@ -222,16 +222,16 @@ Tekrar oynatma için gereken: `repo` + `basSha` (checkout), `gorev`, `verify` (b
 - `eval cikar`: sabit tohumla deterministik; etiket kuralları; hariç tutmalar.
 - **Kabul:** bir hafta gerçek kullanımdan sonra `coban olay export --ozet` her görev için başlangıç/bitiş/sonuç/maliyet/verify deneme sayısını gösterir; `coban retro` en az bir öneri üretir, onaylanan `talimat` `orkestra-notlari.md`'ye yazılır ve yeni orkestratör onu görür; `coban eval cikar --n 30` 30 satırlık, hiçbirinde `‹gizli›` olmayan bir set üretir.
 
-## 12. Açık kararlar (kullanıcıya)
+## 12. Kararlar (Cenker, 2026-12-24)
 
-- **K1:** Görev metni varsayılanı `kirp` (500 karakter) mı, yoksa eval'ı doğrudan mümkün kılan `tam` mı? (Öneri: `kirp`; araştırma makinesinde `tam` açılır.)
-- **K2:** Saklama: varsayılan sonsuz mu, yoksa ör. 12 ay mı?
-- **K3:** İkinci kullanıcının (`for` sahibi) görevleri eval setine varsayılan olarak girmesin mi (öneri: girmesin, `--sahip` ile açıkça)? `olay.haric`'e baştan biri yazılacak mı?
-- **K4:** `session.json` ile sonraki oturuma taşınan iş aynı `is`'i sürdürsün mü (Pending'e `is` eklenir) yoksa yeni görev mi sayılsın?
-- **K5:** `coban olay tara --gh` ağ çağrısı yapar; varsayılan kapalı kalsın mı?
-- **K6:** Mevcut `history.jsonl`'dan bir kerelik içe aktarma (yaklaşım C, eksik alanlarla `v:0` satırları) yapılsın mı, yoksa veri bugünden itibaren mi birikmeye başlasın?
-- **K7:** Retro `skill` önerileri için hedef dizin (`retro.skillDizini`) hangi skill sistemine işaret edecek, yoksa öneriler yalnız dosya olarak mı kalsın?
-- **K8:** İşçinin kendi PR'ını `olay pr --durum acik` ile kaydetmesine izin verilsin mi, yoksa yalnız orkestratör/kullanıcı mı?
+- **K1:** Görev metni varsayılanı `kirp` (500 karakter); `tam` yalnız açıkça açılır.
+- **K2:** Saklama varsayılanı 12 ay; daha eski aylık dosyalar döndürmede silinir (`olay.saklamaAy`, varsayılan 12).
+- **K3:** İkinci kullanıcının (`for` sahibi) görevleri eval setine varsayılan olarak **girer**; dışlamak için `olay.haric` / `--sahip` kullanılır. `olay.haric` baştan boş.
+- **K4:** `session.json` ile sonraki oturuma taşınan iş aynı `is`'i sürdürür (Pending'e `is` eklenir).
+- **K5:** `coban olay tara --gh` varsayılan **açık** (`gh` yoksa ya da ağ hatasında sessizce yalnız git taraması).
+- **K6:** Mevcut `history.jsonl`'dan bir kerelik içe aktarma yapılır (`v:0` satırları, eksik alanlarla).
+- **K7:** Kullanıcı emin değil → varsayılan korunur: `retro.skillDizini` tanımsız, `skill` önerileri yalnız `STATE_DIR/retro/skill-<ad>.md` olarak kalır. Sonra açılabilir.
+- **K8:** İşçi kendi PR'ını `olay pr --durum acik` ile kaydedebilir (yalnız kendi `is`'i için).
 
 ## 13. Claude'un kararları (bu belgede)
 
