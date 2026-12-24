@@ -89,6 +89,24 @@ export function liveDialog(screen: string): boolean {
   return liveDialogAt(screen.split('\n').map((l) => l.replace(/\s+$/, ''))) >= 0;
 }
 
+// An empty-or-typed input box waiting at the very bottom of the screen, by shape (any CLI that draws it this way): a
+// rule, the ❯/> line (typed text, wrapped indented lines), a rule, then at most STATUS_LINES status-bar lines. A rounded
+// box (╭─╮ │ > │ ╰─╯) counts too. Nothing but chrome may sit under it, so a splash or login screen never matches.
+const BOX_RULE = /^\s*[╭╰]?[─━═]{10,}[╮╯]?\s*$/;
+const BOX_CONTENT = 6;
+export function inputBoxReady(screen: string): boolean {
+  const L = screen.split('\n');
+  let i = L.length - 1;
+  while (i >= 0 && !L[i].trim()) i--;
+  for (let s = 0; i >= 0 && !BOX_RULE.test(L[i]); i--) if (L[i].trim() && ++s > STATUS_LINES) return false;
+  const bottom = i;
+  let top = bottom - 1;
+  while (top >= 0 && bottom - top <= BOX_CONTENT && !BOX_RULE.test(L[top])) top--;
+  if (top < 0 || bottom - top < 2 || !BOX_RULE.test(L[top])) return false;
+  const body = L.slice(top + 1, bottom).map((l) => l.replace(/^\s*[│┃]/, '').replace(/[│┃]\s*$/, ''));
+  return /^\s?[❯>›]/.test(body[0]) && body.slice(1).every((l) => !l.trim() || /^\s/.test(l));
+}
+
 // A permission question (as opposed to the CLI's other choice dialogs, e.g. "Teach auto mode about your
 // environment?"): standing approval rules only ever answer these, and the phone labels the rest as a choice.
 export function isPermission(p: Prompt): boolean {
