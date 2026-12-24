@@ -39,6 +39,8 @@ export type Config = {
   gateClaimMaxAgeMs?: number;    // gate_claim: how old a yes may be (default 15 min)
   gateRun?: { cmd: string[]; cwd: string; timeoutMs?: number };   // executor for a runAs owner's approved command: `<cmd…> <seq> -- <run…>` in cwd (absolute, fixed), clean env, no shell (default timeout 30 min)
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
+  olay?: OlayConfig;             // structured event log (src/olay.ts); see olayAyar for defaults
+  retro?: RetroConfig;           // weekly review (`coban retro`); see retroAyar
   profiles: Profile[];
 };
 
@@ -106,6 +108,70 @@ export function runAsOf(cfg: Config, owner?: string): string | undefined {
   if (!owner) return undefined;
   const r = telegramUsers(cfg).find((u) => u.ad === owner)?.runAs;
   return typeof r === 'string' && r.trim() ? r.trim() : undefined;
+}
+
+// Event log settings (docs/specs/2026-12-24-olay-kaydi-design.md §5.1, §7.2, §12). kapali: write nothing.
+// gorevMetni: how a task text is kept ('kirp' first 500 chars, default; 'tam' full text in a side file; 'yok' none).
+// maske: extra regex sources masked in task texts (a project's own personal-data patterns). haric: owners whose task
+// text is never written (counts still are). saklamaAy: month files older than this are deleted (default 12, 0 = never).
+export type OlayConfig = { kapali?: boolean; gorevMetni?: 'kirp' | 'tam' | 'yok'; maske?: string[]; haric?: string[]; saklamaAy?: number };
+// retro.gun: weekday the hub reminds about `coban retro` (never runs it); absent = no reminder. skillDizini: where
+// approved skill proposals are written (absent = they stay under STATE_DIR/retro, K7).
+export type RetroConfig = { gun?: RetroGun; skillDizini?: string };
+export const RETRO_GUNLER = ['pzt', 'sal', 'car', 'per', 'cum', 'cmt', 'paz'] as const;
+export type RetroGun = (typeof RETRO_GUNLER)[number];
+export const OLAY_SAKLA_AY = 12;
+const GOREV_KIPLERI = ['kirp', 'tam', 'yok'] as const;
+
+const maskeOk = (m: unknown): m is string => {
+  if (typeof m !== 'string' || !m.trim() || m.length > 500) return false;
+  try { new RegExp(m, 'g'); return true; } catch { return false; }
+};
+
+// The checked event log settings, defaults filled in; anything invalid is ignored (olayUyarilari says what).
+export function olayAyar(cfg?: Config): Required<Omit<OlayConfig, 'maske' | 'haric'>> & { maske: string[]; haric: string[] } {
+  const o = (cfg?.olay && typeof cfg.olay === 'object' ? cfg.olay : {}) as Record<string, unknown>;
+  const s = o.saklamaAy;
+  return {
+    kapali: o.kapali === true,
+    gorevMetni: GOREV_KIPLERI.includes(o.gorevMetni as any) ? (o.gorevMetni as OlayConfig['gorevMetni'] & string) : 'kirp',
+    maske: Array.isArray(o.maske) ? o.maske.filter(maskeOk) : [],
+    haric: Array.isArray(o.haric) ? o.haric.filter((h): h is string => typeof h === 'string' && TG_AD_RE.test(h)) : [],
+    saklamaAy: Number.isSafeInteger(s) && (s as number) >= 0 ? (s as number) : OLAY_SAKLA_AY,
+  };
+}
+
+// The checked retro settings; invalid values ignored.
+export function retroAyar(cfg?: Config): { gun?: RetroGun; skillDizini?: string } {
+  const r = (cfg?.retro && typeof cfg.retro === 'object' ? cfg.retro : {}) as Record<string, unknown>;
+  const out: { gun?: RetroGun; skillDizini?: string } = {};
+  if (RETRO_GUNLER.includes(r.gun as any)) out.gun = r.gun as RetroGun;
+  if (typeof r.skillDizini === 'string' && path.isAbsolute(expand(r.skillDizini))) out.skillDizini = expand(r.skillDizini);
+  return out;
+}
+
+// Problems in the olay / retro settings, one line each (like gatePolicyWarnings).
+export function olayUyarilari(cfg: Config): string[] {
+  const out: string[] = [];
+  const o = cfg?.olay as unknown, r = cfg?.retro as unknown;
+  if (o !== undefined && (o === null || typeof o !== 'object' || Array.isArray(o))) out.push('olay: nesne olmalı; varsayılanlar kullanılıyor');
+  else if (o) {
+    const x = o as Record<string, unknown>;
+    if (x.kapali !== undefined && typeof x.kapali !== 'boolean') out.push('olay.kapali: true/false olmalı');
+    if (x.gorevMetni !== undefined && !GOREV_KIPLERI.includes(x.gorevMetni as any)) out.push(`olay.gorevMetni: ${JSON.stringify(x.gorevMetni)} geçersiz (kirp|tam|yok); 'kirp' kullanılıyor`);
+    if (x.maske !== undefined && !Array.isArray(x.maske)) out.push('olay.maske: regex dizisi olmalı');
+    else for (const m of (x.maske as unknown[] | undefined) ?? []) if (!maskeOk(m)) out.push(`olay.maske: ${JSON.stringify(m)} derlenemedi ya da boş/çok uzun; yok sayıldı`);
+    if (x.haric !== undefined && !Array.isArray(x.haric)) out.push('olay.haric: ad dizisi olmalı');
+    else for (const h of (x.haric as unknown[] | undefined) ?? []) if (typeof h !== 'string' || !TG_AD_RE.test(h)) out.push(`olay.haric: geçersiz ad ${JSON.stringify(h)} yok sayıldı`);
+    if (x.saklamaAy !== undefined && !(Number.isSafeInteger(x.saklamaAy) && (x.saklamaAy as number) >= 0)) out.push(`olay.saklamaAy: 0 ya da pozitif tam sayı olmalı; ${OLAY_SAKLA_AY} kullanılıyor`);
+  }
+  if (r !== undefined && (r === null || typeof r !== 'object' || Array.isArray(r))) out.push('retro: nesne olmalı');
+  else if (r) {
+    const x = r as Record<string, unknown>;
+    if (x.gun !== undefined && !RETRO_GUNLER.includes(x.gun as any)) out.push(`retro.gun: ${JSON.stringify(x.gun)} geçersiz (${RETRO_GUNLER.join('|')})`);
+    if (x.skillDizini !== undefined && !(typeof x.skillDizini === 'string' && path.isAbsolute(expand(x.skillDizini)))) out.push('retro.skillDizini: mutlak yol (ya da ~/…) olmalı; yok sayıldı');
+  }
+  return out;
 }
 
 // telegram.source: updates come from an external command instead of getUpdates (src/update-source.ts). cmd: argv,
