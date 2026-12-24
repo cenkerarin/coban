@@ -13,7 +13,7 @@ import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
-import { appendOlay, gorevMetni, newIs, type OlayGirdi } from './olay.ts';
+import { appendOlay, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
@@ -65,7 +65,10 @@ export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'rea
 const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
 // RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
 // The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option']);
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar']);
+// Added-later events (olay_ekle): the user or the orchestrator; a worker only its own task's PR as open (K8), checked in
+// Hub.olayEkle. Not in PRIVILEGED for that exception, but a tokenless caller still needs the human's yes in the TUI.
+const OLAY_EKLE_MAX = 500;
 // Agent-authored message text, made safe to paste into another agent: NFKC + no invisible format characters (so
 // "[\u200bcoban" can't slip past), "[coban" defused, and every line after the first quoted with "  » " so nothing in
 // it starts a line of its own (coban's framing "[coban mesajı · from → to]" always starts a line).
@@ -105,7 +108,7 @@ export function describeRequest(method: string, p: any): string[] {
     spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'task'],
     approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'done', 'force', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
     rule_add: ['match', 'cwd', 'profile'], rule_rm: ['n'], agent_token: ['id'],
-    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'],
+    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'], olay_ekle: ['olaylar'],
   };
   for (const k of fields[method] ?? Object.keys(p ?? {})) if (p?.[k] !== undefined) out.push(`${k}: ${v(p[k])}`);
   if (method === 'agent_token') out.push('(bu agent adına komut çalıştırma yetkisi verir)');
@@ -120,7 +123,7 @@ const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 // directory (the files there belong to that user and could make coban's own identity run their code).
 // What the worker socket serves (anything else is refused there): messaging and reading, each narrowed to the caller's
 // own owner in Hub.handleWorker.
-const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage']);
+const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage', 'olay', 'olay_ekle']);
 export const RUNAS_RED = 'bu kullanıcının işinde Çoban kendi kimliğiyle komut çalıştırmaz (runAs)';
 // A gate's command (gate_request run): a non-empty argv of plain strings, at most 4 KB as JSON, that the human can read
 // exactly as it will run: no control or invisible/bidi characters, nothing redaction would mask (a secret in argv
@@ -270,6 +273,7 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
   coban kill <id> [--done|--force] [--rm-worktree]  (bitmemiş işe kuyrukta bağlı iş varsa biri şart: --done = bitti say, bağımlılar başlar; --force = bağımlılar bekler; --done önceden kapatılmış id'yi de kurtarır)
   coban post user "<mesaj>"  ·  coban post user:<ad> "<mesaj>" (yalnız o kişiye)
+  coban olay pr <id> --url <url> [--durum acik|birlesti|kapandi]   PR açtırdığında (ya da PR birleşince/kapanınca) yaz: PR görevin kaydına bağlanır
 
 Profiller: ${profiles.map((p) => `${p.id} (${p.title}${p.model ? ', ' + p.model : ''})`).join(', ')}.
 
@@ -1673,6 +1677,41 @@ export class Hub extends EventEmitter {
   // appendOlay keeps only the type's known fields and never throws (like the history, it must not break the hub).
   olay(e: OlayGirdi) { try { appendOlay({ ...e, ...this.tagOf(e as { id?: string; sahip?: string; rol?: string }) }, { cfg: this.cfg }); } catch {} }
   private isOf(id: string): string | undefined { return this.jobs.get(id)?.is; }
+
+  // `coban olay export` over the socket (§7.4): the user on the Mac and the orchestrator see every owner (`p.sahip`
+  // narrows); the phone (by telegram:<ad>) only that person's rows; any other agent only its own owner's rows (no
+  // owner: the rows without one); a runAs worker (worker socket) gets `zorla` = its owner. At most the last 20000.
+  private olayOku(caller: string, by: string, p: any, zorla?: string): OlayV1[] {
+    let sahip: string | null | undefined = typeof p.sahip === 'string' && p.sahip ? p.sahip : undefined;
+    if (zorla !== undefined) sahip = zorla;
+    else if (caller === 'user' && by.startsWith('telegram:')) sahip = by.slice('telegram:'.length);
+    else if (!this.privileged(caller)) sahip = this.agents.get(caller)?.owner ?? null;
+    const from = typeof p.from === 'number' || typeof p.from === 'string' ? p.from : undefined;
+    const to = typeof p.to === 'number' || typeof p.to === 'string' ? p.to : undefined;
+    const rows = readOlay({ from, to, sahip: sahip ?? undefined, uyar: () => {} });
+    return (sahip === null ? rows.filter((e) => !e.sahip) : rows).slice(-20000);
+  }
+
+  // olay_ekle (§5.6.2): pr / geri_alindi / birlesti events about a task, by its is or one of its agent ids. All are
+  // checked before any is written; one already in the log (olayAnahtar) is skipped. The task's id/owner/role come from
+  // its start event, `by` is the caller. A worker (K8) may add only `pr` with durum acik, only for its own task.
+  olayEkle(caller: string, p: any, by: string): { eklendi: number; atlandi: number } {
+    const priv = this.privileged(caller);
+    if (!priv && !this.agents.has(caller)) throw new Error('olay_ekle yalnız kullanıcıdan, orkestratörden ya da işçinin kendi işi için');
+    const liste: unknown[] = Array.isArray(p.olaylar) ? p.olaylar : [p];
+    if (!liste.length || liste.length > OLAY_EKLE_MAX) throw new Error(`olay_ekle: 1–${OLAY_EKLE_MAX} olay`);
+    const { hazir, atlandi } = sonradanHazirla(liste, readOlay({ uyar: () => {} }), {
+      by,
+      canli: (ref) => {   // a live job: by its agent id, or its is
+        if (IS_RE.test(ref)) { const j = [...this.jobs].find(([, x]) => x.is === ref); return j ? { is: ref, id: j[0] } : undefined; }
+        const is = this.isOf(ref);
+        return is ? { is, id: ref } : undefined;
+      },
+      izin: (e, is) => { if (!priv && (e.t !== 'pr' || e.durum !== 'acik' || is !== this.isOf(caller))) throw new Error('işçi yalnız kendi işinin PR\'ını (--durum acik) ekleyebilir'); },
+    });
+    for (const e of hazir) this.olay(e);
+    return { eklendi: hazir.length, atlandi };
+  }
   private planIdOf = new Map<string, { plan: string; dugum: string }>();   // node id → approved plan's id + node (gorev.basladi)
   private blockedAt = new WeakMap<Agent, number>();                   // when it went blocked (onay.beklemeMs)
   private msgCount = new Map<string, { in: number; out: number }>();   // task id → messages it got / sent
@@ -2132,7 +2171,7 @@ export class Hub extends EventEmitter {
 
   async handle(caller: string, method: string, p: any): Promise<unknown> {
     // Outside CLI (or an agent that dropped its token): user rights only with the human's yes in the TUI.
-    if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method)) && this.confirmUI) {
+    if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method) || method === 'olay_ekle') && this.confirmUI) {
       // deciding on a plan: show the plan actually pending (not whatever the request says about it) and bind the yes to
       // it, so a plan swapped in while the box is open is not approved by the yes given for the old one
       let shown = p;
@@ -2164,6 +2203,9 @@ export class Hub extends EventEmitter {
       }
       case 'cost': return this.costSummary();
       case 'history': return { history: readHistory(p.limit ?? 50) };
+      case 'olay': return { olaylar: this.olayOku(caller, by, p) };
+      case 'olay_ekle': return this.olayEkle(caller, p, by);
+      case 'olay_ice_aktar': return historyIceAktar({ cfg: this.cfg });   // user only (K6, once)
       case 'spawn': {
         // Redundant with PRIVILEGED today, but --worktree/--verify run git/shell as coban: keep the check next to them.
         if ((p.worktree || p.verify) && !this.privileged(caller)) throw new Error('--worktree/--verify yalnız kullanıcıdan veya orkestratörden');
@@ -2387,6 +2429,7 @@ export class Hub extends EventEmitter {
         return { messages: this.log.filter(mineMsg).slice(-(Number(p.limit) || 30)) };
       }
       case 'history': return { history: readHistory(5000).filter((e) => e.sahip === owner).slice(-(Number(p.limit) || 50)) };
+      case 'olay': return { olaylar: this.olayOku(caller, 'mac', p, owner) };
       case 'approvals': return { approvals: this.approvals().filter((a) => mine(a.id)) };
       case 'gates': return { gates: this.gates.list().filter((g) => this.gateOwner.get(g.seq) === owner) };
       case 'gate_request': {

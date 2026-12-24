@@ -73,6 +73,15 @@ Agent'ların içinden (veya başka bir terminalden):
   coban log [--limit n]
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
   coban export [--out dosya.md]         geçmişi Markdown rapora çevirir (zaman çizelgesi, işçi tablosu, kararlar)
+  coban olay export [--from 2026-12-01] [--to …] [--sahip ad] [--tur gorev.*,gate.*] [--gorev-metni yok|kirp] [--ozet]
+                                      yapılandırılmış olay kaydı (~/.coban/olay/) stdout'a JSONL; --ozet: görev başına tek satır
+                                      (görev metni kayda redakte/kırpılmış girer; görev metnine kullanıcı verisi yapıştırmayın)
+  coban olay pr <id|is> --url <url> [--durum acik|birlesti|kapandi] [--merge-sha sha] [--no n] [--dal d]
+                                      görevin PR'ını kaydeder (işçi yalnız kendi işi için, --durum acik)
+  coban olay geri-al <id|is> --sha <revert-sha> [--hedef <sha>]   görevin işi geri alındı
+  coban olay tara [--repo dizin] [--gun 30] [--no-gh]
+                                      repo'nun git geçmişinden görev dallarının birleşme/geri almalarını, gh varsa PR'larını ekler
+  coban olay ice-aktar                (yalnız kullanıcı) history.jsonl'ı bir kez olay kaydına aktarır (v:0: maliyet ve gate satırları)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
@@ -92,7 +101,7 @@ const inAgent = () => 'COBAN_TOKEN' in process.env || 'COBAN_AGENT' in process.e
 // The hub knows callers by token only: an agent's own COBAN_TOKEN. A human's terminal has none; its privileged
 // requests (spawn/approve/key/kill/rule) wait for a "y" in the coban window.
 const token = () => process.env.COBAN_TOKEN ?? '';
-const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide']);
+const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide', 'olay_ekle', 'olay_ice_aktar']);
 
 function call(method: string, params: object): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -114,7 +123,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail', 'ozet', 'no-gh'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -351,6 +360,7 @@ async function main() {
       if (typeof flags.out === 'string') { fs.writeFileSync(flags.out, md); console.log(`rapor yazıldı: ${flags.out}`); } else process.stdout.write(md);
       return;
     }
+    case 'olay': return olayCmd(pos, flags, print);
     case 'usage': {
       // Works without a running coban too (then 'limited' is unknown → false).
       const r = await call('usage', {}).catch(() => ({ usage: allUsage(loadConfig()) }));
@@ -490,6 +500,82 @@ async function main() {
     case 'map': console.log(repoMap(process.cwd(), pos[0] ?? '')); return;
     case 'help': case '-h': case '--help': console.log(HELP); return;
     default: console.error(HELP); process.exit(2);
+  }
+}
+
+const NO_HUB = /coban çalışmıyor/;
+
+// `coban olay …` (docs/specs/2026-12-24-olay-kaydi-design.md §5.6, §10). Reading: inside an agent always through the
+// hub (it narrows to the caller's owner); from the user's terminal straight from the log, hub or not. Writing: through
+// the hub (olay_ekle: one writer, its permission checks); only from the user's terminal with no hub running, straight
+// to the log.
+async function olayCmd(pos: string[], flags: Record<string, string | true>, print: (r: unknown, text: () => string) => void) {
+  const { appendOlay, gorevKatla, GOREV_KIRP, historyIceAktar, readOlay, sonradanHazirla } = await import('./olay.ts');
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const oku = async (q: { from?: string; to?: string; sahip?: string }): Promise<any[]> =>
+    inAgent() ? (await call('olay', q)).olaylar : readOlay({ ...q, uyar: (m) => console.error(m) });
+  const ekle = async (olaylar: object[]): Promise<{ eklendi: number; atlandi: number }> => {
+    try { return await call('olay_ekle', { olaylar }); } catch (e: any) {
+      if (inAgent() || !NO_HUB.test(e.message)) throw e;
+      const cfg = loadConfig();
+      const { hazir, atlandi } = sonradanHazirla(olaylar, readOlay({ uyar: () => {} }), { by: 'mac' });
+      let eklendi = 0;
+      for (const x of hazir) if (appendOlay(x, { cfg })) eklendi++;
+      return { eklendi, atlandi };
+    }
+  };
+  const sonuc = (r: { eklendi: number; atlandi: number }) => `eklendi: ${r.eklendi}${r.atlandi ? ` · zaten kayıtlı: ${r.atlandi}` : ''}`;
+  const ref = pos[1] ?? process.env.COBAN_AGENT;
+  switch (pos[0]) {
+    case 'export': {
+      const tur = str(flags.tur)?.split(',').map((x) => x.trim()).filter(Boolean) ?? [];
+      const turUyar = (t: string) => !tur.length || tur.some((p) => (p.endsWith('*') ? t.startsWith(p.slice(0, -1)) : t === p));
+      const metin = str(flags['gorev-metni']);
+      if (metin !== undefined && metin !== 'yok' && metin !== 'kirp') { console.error('--gorev-metni yok|kirp'); process.exit(2); }
+      let rows = (await oku({ from: str(flags.from), to: str(flags.to), sahip: str(flags.sahip) })).filter((e) => turUyar(String(e.t)));
+      if (metin) rows = rows.map((e) => {
+        if (typeof e.gorev !== 'string') return e;
+        if (metin === 'yok') { const { gorev: _, ...rest } = e; return rest; }
+        const cp = Array.from(e.gorev as string);
+        return cp.length > GOREV_KIRP ? { ...e, gorev: cp.slice(0, GOREV_KIRP).join('') + '…' } : e;
+      });
+      const out = flags.ozet ? gorevKatla(rows) : rows;
+      for (const r of out) process.stdout.write(JSON.stringify(r) + '\n');
+      return;
+    }
+    case 'pr': {
+      if (!ref || typeof flags.url !== 'string') { console.error('kullanım: coban olay pr <id|is> --url <url> [--durum acik|birlesti|kapandi] [--merge-sha sha] [--no n] [--dal d]'); process.exit(2); }
+      const no = flags.no === undefined ? undefined : Number(flags.no);
+      const r = await ekle([{ t: 'pr', ...(/^[0-9A-Z]{26}$/.test(ref) ? { is: ref } : { id: ref }), url: flags.url, durum: str(flags.durum) ?? 'acik',
+        ...(str(flags['merge-sha']) ? { mergeSha: flags['merge-sha'] } : {}), ...(no !== undefined ? { no } : {}), ...(str(flags.dal) ? { dal: flags.dal } : {}) }]);
+      return print(r, () => sonuc(r));
+    }
+    case 'geri-al': {
+      if (!pos[1] || typeof flags.sha !== 'string') { console.error('kullanım: coban olay geri-al <id|is> --sha <revert-sha> [--hedef <sha>]'); process.exit(2); }
+      const r = await ekle([{ t: 'geri_alindi', ...(/^[0-9A-Z]{26}$/.test(pos[1]) ? { is: pos[1] } : { id: pos[1] }), sha: flags.sha, ...(str(flags.hedef) ? { hedefSha: flags.hedef } : {}) }]);
+      return print(r, () => sonuc(r));
+    }
+    case 'tara': {
+      const { taraGh, taraGit } = await import('./olay-tara.ts');
+      const repo = path.resolve(str(flags.repo) ?? process.cwd());
+      const gun = flags.gun === undefined ? 30 : Number(flags.gun);
+      if (!(Number.isFinite(gun) && gun > 0)) { console.error('--gun pozitif bir sayı olmalı'); process.exit(2); }
+      const mevcut = await oku({});
+      const git = taraGit(repo, mevcut, { gun });
+      const gh = flags['no-gh'] ? [] : taraGh(repo, [...mevcut, ...git as any[]], { gun });   // K5: on by default, silent without gh
+      const hepsi = [...git, ...gh];
+      const r = hepsi.length ? await ekle(hepsi) : { eklendi: 0, atlandi: 0 };
+      return print({ ...r, git: git.length, gh: gh.length }, () => (hepsi.length ? sonuc(r) : 'yeni olay yok'));
+    }
+    case 'ice-aktar': {
+      let r: { eklendi: number; okunan: number };
+      try { r = await call('olay_ice_aktar', {}); } catch (e: any) {
+        if (inAgent() || !NO_HUB.test(e.message)) throw e;
+        r = historyIceAktar({ cfg: loadConfig() });
+      }
+      return print(r, () => `history: ${r.okunan} satır okundu, ${r.eklendi} olay eklendi (v:0)`);
+    }
+    default: console.error('kullanım: coban olay export|pr|geri-al|tara|ice-aktar (coban help)'); process.exit(2);
   }
 }
 
