@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { STATE_DIR } from './config.ts';
+import { IS_RE } from './olay.ts';
 
 // Unfinished work of the running session, kept on disk so a new session can say what the last one left behind
 // (coban quit, crashed or was killed -9). The hub rewrites it whenever its workers/queue change (Hub.saveSession), never
@@ -16,6 +17,7 @@ export type Pending = {
   branch?: string;
   for?: string;            // owner (`--for`)
   after?: string[];        // set: still in the queue, never started (waiting for these)
+  is?: string;             // task id (src/olay.ts): a job restarted under the same name next session keeps it (K4)
 };
 export type SessionFile = { v: 1; pid: number; at: number; live: Pending[]; carried: Pending[] };
 
@@ -31,6 +33,7 @@ function valid(x: any): Pending | null {
   if (str(x.branch)) p.branch = x.branch;
   if (str(x.for)) p.for = x.for;
   if (Array.isArray(x.after)) p.after = x.after.filter(str);
+  if (str(x.is) && IS_RE.test(x.is)) p.is = x.is;
   return p;
 }
 

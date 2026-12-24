@@ -14,11 +14,13 @@ export type Job = {
   verifyState?: 'running' | 'pass' | 'fail' | 'gaveup';
   verifyTries: number;
   passedFp?: string;       // workFingerprint of the cwd when verify last passed
+  is?: string;             // task id (src/olay.ts newIs): every event of this task carries it; a takeover worker keeps it
 };
 
 // A spawn waiting for other agents (`--after`).
 // profile absent: an owner's job whose account the hub picks when it starts (profilSec); for: the job's owner.
-export type Queued = { id: string; after: string[]; spawn: { profile?: string; task?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string } };
+// is: the task id given at enqueue time; the worker started from the queue keeps it.
+export type Queued = { id: string; after: string[]; is?: string; spawn: { profile?: string; task?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string } };
 
 function git(cwd: string, ...args: string[]): string {
   try {
@@ -152,6 +154,11 @@ export function gitStart(cwd: string): string | null {
   try { return repoAt(cwd)?.head ?? null; } catch { return null; }
 }
 
+// Top directory of the repo around `cwd` (files only), null outside git. For the event log's repo/alt fields.
+export function gitTop(cwd: string): string | null {
+  try { return repoAt(cwd)?.top ?? null; } catch { return null; }
+}
+
 // Reads a regular file of at most `max` bytes (same guards as smallFile), as a Buffer.
 function boundedFile(p: string, max: number): Buffer {
   const fd = fs.openSync(p, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
@@ -185,10 +192,46 @@ export async function handoffGit(cwd: string, since: string | null | undefined, 
   if (r.ref?.startsWith('refs/heads/')) out.branch = r.ref.slice(11);
   else if (r.head && !r.ref) out.detached = r.head.slice(0, 12);
   if (!r.head) return out;
+  const head = r.head;
+  await safeGit(r, true, o, async (run, index) => {
+    const sinceOk = !!since && SHA.test(since);
+    const [commits, status, diffstat] = await Promise.all([
+      !sinceOk ? undefined : since === head ? [] : run(['log', '--no-show-signature', '--no-decorate', '--no-color', `--format=%h %s`, `-n`, String(MAX_COMMITS + 1), `${since}..${head}`, '--']),
+      index ? run(['status', '--short', '--ignore-submodules=all', '--untracked-files=normal']) : undefined,
+      index ? run(['diff', '--stat=120', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-color', head, '--']) : undefined,
+    ]);
+    if (commits) out.commits = commits;
+    if (status) out.status = status;
+    if (diffstat) out.diffstat = diffstat;
+  });
+  return out;
+}
+
+// End of a task for the event log (gorev.bitti): the repo's HEAD now and how many commits it is past `since` (the
+// task's start). Same sandbox as handoffGit; whatever can't be established is left out. Not a repo → {}.
+export async function gitSonuc(cwd: string, since: string | null | undefined, o: { timeoutMs?: number; git?: string } = {}): Promise<{ sonSha?: string; commitSayisi?: number }> {
+  let r: ReturnType<typeof repoAt>;
+  try { r = repoAt(cwd); } catch { return {}; }
+  if (!r?.head) return {};
+  const head = r.head, out: { sonSha?: string; commitSayisi?: number } = { sonSha: head };
+  if (!since || !SHA.test(since)) return out;
+  if (since === head) return { ...out, commitSayisi: 0 };
+  await safeGit(r, false, o, async (run) => {
+    const n = (await run(['rev-list', '--count', `${since}..${head}`, '--']))?.[0];
+    if (n && /^\d+$/.test(n)) out.commitSayisi = Number(n);
+  });
+  return out;
+}
+
+// git never sees the repo's own git dir: it runs on a private copy holding only HEAD (the commit), a copy of the index
+// (withIndex) and a fixed config, with the repo's objects read through GIT_OBJECT_DIRECTORY and its files as the work
+// tree. See handoffGit for what that rules out. Each call is time-limited; a failed call resolves undefined.
+async function safeGit(r: NonNullable<ReturnType<typeof repoAt>>, withIndex: boolean, o: { timeoutMs?: number; git?: string },
+  work: (run: (args: string[]) => Promise<string[] | undefined>, index: boolean) => Promise<void>): Promise<void> {
   let tmp = '';
   try {
     const objects = path.join(r.common, 'objects');
-    if (!fs.statSync(objects).isDirectory()) return out;
+    if (!fs.statSync(objects).isDirectory()) return;
     tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-git-'));
     fs.writeFileSync(path.join(tmp, 'config'), '[core]\n\trepositoryformatversion = 0\n\tbare = false\n');
     fs.writeFileSync(path.join(tmp, 'HEAD'), r.head + '\n');
@@ -196,7 +239,7 @@ export async function handoffGit(cwd: string, since: string | null | undefined, 
     fs.mkdirSync(path.join(tmp, 'info'));
     try { fs.writeFileSync(path.join(tmp, 'info', 'exclude'), boundedFile(path.join(r.common, 'info', 'exclude'), 64 << 10)); } catch {}
     let index = false;
-    try {
+    if (withIndex) try {
       const b = boundedFile(path.join(r.gitDir, 'index'), MAX_INDEX);
       if (b.subarray(0, 4).toString('latin1') === 'DIRC') { fs.writeFileSync(path.join(tmp, 'index'), b); index = true; }
     } catch {}
@@ -210,21 +253,12 @@ export async function handoffGit(cwd: string, since: string | null | undefined, 
       '-c', 'log.showSignature=false', '-c', 'protocol.allow=never', '-c', 'status.submoduleSummary=false',
       '-c', 'diff.ignoreSubmodules=all', '-c', 'submodule.recurse=false', '-c', 'core.quotePath=true', '-c', 'color.ui=false'];
     const run = (args: string[]) => new Promise<string[] | undefined>((resolve) => {
-      execFile(o.git ?? 'git', [...base, ...args], { cwd: r!.top, env, timeout: o.timeoutMs ?? 3000, killSignal: 'SIGKILL', maxBuffer: 1 << 20, encoding: 'utf8' },
+      execFile(o.git ?? 'git', [...base, ...args], { cwd: r.top, env, timeout: o.timeoutMs ?? 3000, killSignal: 'SIGKILL', maxBuffer: 1 << 20, encoding: 'utf8' },
         (err, so) => resolve(err ? undefined : so.split('\n').map((l) => l.replace(/\s+$/, '')).filter(Boolean)));
     });
-    const sinceOk = !!since && SHA.test(since);
-    const [commits, status, diffstat] = await Promise.all([
-      !sinceOk ? undefined : since === r.head ? [] : run(['log', '--no-show-signature', '--no-decorate', '--no-color', `--format=%h %s`, `-n`, String(MAX_COMMITS + 1), `${since}..${r.head}`, '--']),
-      index ? run(['status', '--short', '--ignore-submodules=all', '--untracked-files=normal']) : undefined,
-      index ? run(['diff', '--stat=120', '--no-ext-diff', '--no-textconv', '--ignore-submodules=all', '--no-color', r.head, '--']) : undefined,
-    ]);
-    if (commits) out.commits = commits;
-    if (status) out.status = status;
-    if (diffstat) out.diffstat = diffstat;
+    await work(run, index);
   } catch {}
   finally { if (tmp) { try { fs.rmSync(tmp, { recursive: true, force: true }); } catch {} } }
-  return out;
 }
 
 // Config `verifyAllow`: when set, a verify command must fully match one of these regexes; unset keeps the old behaviour.
