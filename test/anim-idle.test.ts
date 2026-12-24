@@ -36,6 +36,15 @@ test('same animation + a spinner status line with a frozen counter: stays workin
   assert.deepEqual([...await watch(a, 6000)], ['working']);
 });
 
+test('spinner line pushed above the last 18 lines by a long task list under it: stays working', async () => {
+  const hub = mk(anim('an4', 'spinlist'));
+  const a = hub.spawn({ profile: 'an4', role: 'orchestrator', cwd: os.tmpdir() });
+  await until(() => a.status === 'idle', 10000);
+  hub.post('user', a.id, 'LISTELI-IS');
+  await until(() => a.screenText(60).includes('Puttering') && !a.screenText(18).includes('Puttering'), 8000);
+  assert.deepEqual([...await watch(a, 6000)], ['working']);
+});
+
 test('animation without an input box: never idle', async () => {
   const hub = mk(anim('an3', 'nobox'));
   const a = hub.spawn({ profile: 'an3', role: 'orchestrator', cwd: os.tmpdir() });

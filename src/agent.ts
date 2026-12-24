@@ -100,7 +100,8 @@ const STARTUP_QUIET_MS = 3000;
 // "Quiet" also when output never stops but nothing meaningful changes: a decoration animation (glyphs moving over the
 // conversation, a startup effect) keeps writing while the input box waits. Then what counts is the screen's letters and
 // digits (glyphs, punctuation and spacing out) staying the same for the same wait, and only while an input box sits at
-// the bottom (an animated login or splash screen has none) and no spinner status line is above it: a working CLI may
+// the bottom (an animated login or splash screen has none) and no spinner status line is anywhere on the visible screen
+// (a long task list can push it far above the box): a working CLI may
 // show no "esc to interrupt" at all, only "✳ Puttering… (9m 46s · ↓ 21.7k tokens)" with a counter that can stall.
 const SIGNIFICANT = /[^\p{L}\p{N}]+/gu;
 const ACTIVITY = /^\s*[^\p{L}\p{N}\s]\s*\p{Lu}\p{Ll}+(?:…|\.\.\.)|\(\s*(?:\d+h\s*)?(?:\d+m\s*)?\d+s\b|[↓↑]\s*[\d.,]+k?\s*tokens/mu;
@@ -135,7 +136,7 @@ export class Agent extends EventEmitter {
   startedAt = Date.now();
   lastOutput = Date.now();
   lastBusy = 0;           // last time a BUSY marker was on screen
-  lastChange = Date.now(); // last time the screen's significant text (SIGNIFICANT) changed, seen by tick()
+  lastChange = Date.now(); // last time the visible screen's significant text (SIGNIFICANT) changed, seen by tick()
   private lastSig = '';
   cursorVisible = true;
   exitCode: number | null = null;
@@ -192,7 +193,9 @@ export class Agent extends EventEmitter {
   tick() {
     if (this.status === 'exited') return;
     const tail = this.screenText(18);
-    const sig = tail.replace(SIGNIFICANT, '');
+    // the whole visible screen: a spinner line can sit far above the tail (a long task list or tips drawn under it)
+    const screen = this.screenText(40);
+    const sig = screen.replace(SIGNIFICANT, '');
     if (sig !== this.lastSig) { this.lastSig = sig; this.lastChange = Date.now(); }
     let next: Status;
     const err = BUSY.test(tail) ? null : agentError(tail);
@@ -201,21 +204,21 @@ export class Agent extends EventEmitter {
     if ((limitBanner(tail) && (!BUSY.test(tail) || LOW_PRIORITY_WAIT.test(tail))) || this.limitHint) next = 'limited';
     else if (err) next = 'error';
     // the wider look finds a dialog whose top frame is above the 18-line tail (a long body)
-    else if (waitingForAnswer(tail) || liveDialog(this.screenText(40))) next = 'blocked';
+    else if (waitingForAnswer(tail) || liveDialog(screen)) next = 'blocked';
     // A visible "esc to interrupt" means real work, even right after launch (workers get their task as an argv
     // prompt and never pass through idle). Bare output without it is still startup noise.
     else if (BUSY.test(tail)) { this.lastBusy = Date.now(); next = 'working'; }
     else if (this.status === 'working' && Date.now() - this.lastBusy < BUSY_HOLD_MS) next = 'working';
-    else if (this.quietFor(tail) < (this.status === 'working' ? RELEASE_MS : this.status === 'starting' ? STARTUP_QUIET_MS : QUIET_MS)) next = this.status === 'starting' ? 'starting' : 'working';
+    else if (this.quietFor(tail, screen) < (this.status === 'working' ? RELEASE_MS : this.status === 'starting' ? STARTUP_QUIET_MS : QUIET_MS)) next = this.status === 'starting' ? 'starting' : 'working';
     else next = 'idle';
     this.error = next === 'error' ? err! : '';
     this.setStatus(next);
   }
 
   // How long the screen has been quiet: output silence, or (input box waiting, no spinner line) no significant change.
-  private quietFor(tail: string): number {
+  private quietFor(tail: string, screen: string): number {
     const now = Date.now(), silent = now - this.lastOutput;
-    if (now - this.lastChange <= silent || !inputBoxReady(tail) || ACTIVITY.test(tail)) return silent;
+    if (now - this.lastChange <= silent || !inputBoxReady(tail) || ACTIVITY.test(screen)) return silent;
     return now - this.lastChange;
   }
 
