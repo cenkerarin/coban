@@ -5,7 +5,9 @@
 export type TgButton = { text: string; data: string };
 // chatType/fromId: the chat's kind ('private', 'group', …) and the sender's user id; the bridge only takes a private
 // chat whose id is the sender's own.
-export type TgUpdate = { id: number; chatId: number; chatType?: string; fromId?: number; text?: string; callback?: { id: string; data: string; messageId: number } };
+// file: a photo (its largest size) or a document sent by the user; caption is the text under it.
+export type TgFile = { kind: 'photo' | 'document'; fileId: string; size?: number; name?: string; mime?: string };
+export type TgUpdate = { id: number; chatId: number; chatType?: string; fromId?: number; text?: string; caption?: string; file?: TgFile; callback?: { id: string; data: string; messageId: number } };
 
 const MAX_DATA = 64;          // Telegram's callback_data limit, in bytes
 const MAX_TEXT = 4096;        // Telegram's message limit, in characters
@@ -15,6 +17,20 @@ const who = (chat: any, from: any) => ({
   ...(Number.isSafeInteger(from?.id) ? { fromId: Number(from.id) } : {}),
 });
 
+// The file in a message: the largest photo size (by bytes, else pixels), or the document.
+function fileOf(m: any): TgFile | undefined {
+  const size = (x: any) => (Number.isSafeInteger(x?.file_size) && x.file_size >= 0 ? { size: Number(x.file_size) } : {});
+  if (Array.isArray(m.photo) && m.photo.length) {
+    const ps = m.photo.filter((p: any) => typeof p?.file_id === 'string');
+    const area = (p: any) => Number(p.width ?? 0) * Number(p.height ?? 0);
+    const best = ps.reduce((a: any, p: any) => (a === undefined || Number(p.file_size ?? 0) > Number(a.file_size ?? 0) || (Number(p.file_size ?? 0) === Number(a.file_size ?? 0) && area(p) > area(a)) ? p : a), undefined);
+    return best ? { kind: 'photo', fileId: best.file_id, ...size(best) } : undefined;
+  }
+  const d = m.document;
+  if (typeof d?.file_id !== 'string') return undefined;
+  return { kind: 'document', fileId: d.file_id, ...size(d), ...(typeof d.file_name === 'string' ? { name: d.file_name } : {}), ...(typeof d.mime_type === 'string' ? { mime: d.mime_type } : {}) };
+}
+
 // One raw Telegram Update (as getUpdates returns it, or an external source prints it) → TgUpdate.
 export function parseUpdate(u: any): TgUpdate {
   if (u.callback_query) {
@@ -23,7 +39,9 @@ export function parseUpdate(u: any): TgUpdate {
   }
   if (u.message) {
     const m = u.message;
-    return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...who(m.chat, m.from), ...(typeof m.text === 'string' ? { text: m.text } : {}) };
+    const file = fileOf(m);
+    return { id: u.update_id, chatId: Number(m.chat?.id ?? 0), ...who(m.chat, m.from), ...(typeof m.text === 'string' ? { text: m.text } : {}),
+      ...(file ? { file, ...(typeof m.caption === 'string' ? { caption: m.caption } : {}) } : {}) };
   }
   return { id: u.update_id, chatId: 0 };   // a kind we don't handle: still returned so the offset moves past it
 }
@@ -95,6 +113,27 @@ export class TgApi {
   // Replaces the text and, since no reply_markup is given, removes the buttons.
   async edit(chatId: number, messageId: number, text: string, clearButtons = true, html = false): Promise<void> {
     await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: html ? text : cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(html ? { parse_mode: 'HTML' } : {}), ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
+  }
+
+  // A user's file: getFile, then its bytes from the file URL (which holds the token: errors are scrubbed, the URL is
+  // never shown). path: Telegram's file_path (e.g. photos/file_3.jpg). More than maxBytes is refused, as declared or
+  // as read.
+  async fetchFile(fileId: string, maxBytes: number, timeoutMs = 60_000): Promise<{ path: string; data: Buffer }> {
+    const f = await this.call<{ file_path?: string; file_size?: number }>('getFile', { file_id: fileId });
+    if (typeof f?.file_path !== 'string' || !f.file_path) throw new Error('telegram getFile: dosya yolu yok (dosya 20 MB üstü olabilir)');
+    if (Number(f.file_size ?? 0) > maxBytes) throw new Error(`telegram getFile: dosya çok büyük (${f.file_size} bayt)`);
+    let res: Response;
+    let data: Buffer;
+    try {
+      res = await this.fetchImpl(`https://api.telegram.org/file/bot${this.token}/${f.file_path}`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) throw new Error(`${res.status} ${res.statusText ?? ''}`.trim());
+      if (Number(res.headers.get('content-length') ?? 0) > maxBytes) throw new Error('dosya çok büyük');
+      data = Buffer.from(await res.arrayBuffer());
+    } catch (e: any) {
+      throw new Error(this.scrub(`telegram dosya indirme: ${e?.name === 'TimeoutError' ? 'zaman aşımı' : String(e?.message ?? e)}`));
+    }
+    if (data.length > maxBytes) throw new Error(`telegram dosya indirme: dosya çok büyük (${data.length} bayt)`);
+    return { path: f.file_path, data };
   }
 
   async answer(callbackId: string, text?: string): Promise<void> {

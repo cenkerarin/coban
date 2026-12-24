@@ -226,7 +226,8 @@ just did). If one person's chat refuses messages for good (bot blocked: 403), th
 warning.
 
 **From the phone:** plain text goes to the orchestrator as `[<name>] <text>` (the prefix is always the real sender);
-the orchestrator answers one person with `coban post user:<name>` and everyone with `coban post user`. Command answers
+the orchestrator answers one person with `coban post user:<name>` and everyone with `coban post user`. A photo or a
+document (image, PDF, text; up to 20 MB) is saved as `~/.coban/telegram-dosya/<name>/<date>-<id>.<ext>` (mode 600, removed after 30 days; `COBAN_TG_DOSYA` moves it) and goes on as `[<name>] <caption> (görsel|dosya: <path>)`. Command answers
 go only to who asked (`/dur` is told to everyone); commands: `/durum` (agents), `/maliyet` (cost),
 `/oku <id>` (last 30 lines of a worker's screen, redacted), `/onaylar` (re-sends what is pending, with buttons),
 `/dur <id>` (kill). The phone can only call `gate_decide`, `approve` (yes/no), `plan_approve`, `plan_reject`, `post`,
