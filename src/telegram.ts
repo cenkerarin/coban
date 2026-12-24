@@ -9,16 +9,18 @@
 // message to the user at 12000), then rendered as HTML (src/tgformat.ts: bold title, folded rest, split over 4000).
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
-import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate } from './telegram-api.ts';
 import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
-import { TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
+import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
@@ -43,10 +45,42 @@ export type BridgeHub = EventEmitter & {
 };
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
 // conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
-export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[] };
+// fileDir: where files the users send are kept (default fileDir()).
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[]; fileDir?: string };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
-type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
+type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'> & Partial<Pick<TgApi, 'fetchFile'>>;
+
+// Photos and documents from the users: kept under <fileDir>/<ad>/<date>-<update id>.<ext> (dir 700, file 600),
+// removed after FILE_KEEP_DAYS. Only images, PDFs and text, up to FILE_MAX bytes (Telegram's getFile limit).
+export const FILE_MAX = 20 * 1024 * 1024;
+export const FILE_KEEP_DAYS = 30;
+export const fileDir = () => process.env.COBAN_TG_DOSYA || path.join(STATE_DIR, 'telegram-dosya');
+const FILE_TYPES = /^(image\/|text\/|application\/(pdf|json|xml)$)/i;
+const FILE_EXTS = /^(jpe?g|png|gif|webp|heic|bmp|tiff?|svg|pdf|txt|md|csv|tsv|log|json|xml|ya?ml|html?)$/i;
+const extOf = (s?: string) => { const m = /\.([A-Za-z0-9]{1,8})$/.exec(s ?? ''); return m ? m[1].toLowerCase() : ''; };
+// Photos always pass; a document by its mime type, else by its name's extension.
+const fileOk = (f: TgFile) => f.kind === 'photo' || (f.mime ? FILE_TYPES.test(f.mime) : FILE_EXTS.test(extOf(f.name)));
+const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);   // 20261224-153012
+
+// Removes files older than `days` under dir/<ad>/ (and a <ad> dir left empty). Never throws.
+export function pruneFiles(dir: string, now: number, days = FILE_KEEP_DAYS): number {
+  let n = 0;
+  let ads: string[];
+  try { ads = fs.readdirSync(dir); } catch { return 0; }
+  for (const ad of ads) {
+    const sub = path.join(dir, ad);
+    try {
+      if (!fs.lstatSync(sub).isDirectory()) continue;
+      for (const f of fs.readdirSync(sub)) {
+        const p = path.join(sub, f);
+        try { const st = fs.lstatSync(p); if (st.isFile() && now - st.mtimeMs > days * 86_400_000) { fs.unlinkSync(p); n++; } } catch {}
+      }
+      if (!fs.readdirSync(sub).length) fs.rmdirSync(sub);
+    } catch {}
+  }
+  return n;
+}
 type Group = Map<number, number>;                 // chat id → telegram message id: one notice, one copy per user
 type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
 
@@ -101,6 +135,7 @@ export class Bridge extends EventEmitter {
   private intake?: { pause(): void; resume(): void };
   private resumeTimer?: ReturnType<typeof setTimeout>;
   private seenIds = new Set<number>();              // update ids handed on (poll restarted after a pause may repeat some)
+  private prunedAt = 0;                             // last pruneFiles (at most hourly)
   /** Last time a listed user wrote or pressed a button (ms; 0 = never). */
   lastUserActivityAt = 0;
 
@@ -452,7 +487,7 @@ export class Bridge extends EventEmitter {
   }
 
   async onUpdate(u: TgUpdate): Promise<void> {
-    if (u.text === undefined && !u.callback) return;
+    if (u.text === undefined && !u.callback && !u.file) return;
     const user = this.who(u);
     if (!user) {
       this.emit('rejected', { chatId: u.chatId, kind: u.callback ? 'callback' : 'message' });
@@ -466,6 +501,7 @@ export class Bridge extends EventEmitter {
     }
     this.lastUserActivityAt = this.now();
     if (u.callback) return this.onButton(user, u.callback);
+    if (u.file) return this.onFile(user, u, u.file);
     return this.onText(user, u.text!);
   }
 
@@ -512,6 +548,33 @@ export class Bridge extends EventEmitter {
       return this.reply(cb.id, 'bilinmeyen buton');
     } catch (e: any) {
       return this.reply(cb.id, `⚠️ ${e?.message ?? e}`);
+    }
+  }
+
+  // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)".
+  private async onFile(user: TelegramUser, u: TgUpdate, f: TgFile) {
+    const answer = (s: string) => this.sendTo(user, s);
+    const orch = this.hub.orchestratorId;
+    if (!orch) { await answer('orkestratör açık değil; dosya iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
+    if (!fileOk(f)) { await answer('⚠️ bu dosya türü alınmıyor (yalnız görsel, PDF, metin)'); return; }
+    if ((f.size ?? 0) > FILE_MAX) { await answer(`⚠️ dosya çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB)`); return; }
+    if (!this.api.fetchFile) { await answer('⚠️ dosya alınamıyor'); return; }
+    try {
+      const { path: tgPath, data } = await this.api.fetchFile(f.fileId, FILE_MAX);
+      const base = path.resolve(this.cfg.fileDir ?? fileDir());
+      const dir = path.join(base, user.ad);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(base, 0o700); fs.chmodSync(dir, 0o700); } catch {}
+      const ext = extOf(f.name) || extOf(tgPath) || (f.kind === 'photo' ? 'jpg' : 'bin');
+      const file = path.join(dir, `${stamp(this.now())}-${u.id}.${ext}`);
+      fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
+      if (this.now() - this.prunedAt > 3_600_000) { this.prunedAt = this.now(); pruneFiles(base, this.now()); }
+      const image = f.kind === 'photo' || /^image\//i.test(f.mime ?? '');
+      const caption = (u.caption ?? '').trim();
+      await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file})` });
+      await answer(`📎 ${image ? 'görsel' : 'dosya'} orkestratöre iletildi`);
+    } catch (e: any) {
+      await answer(`⚠️ dosya alınamadı: ${e?.message ?? e}`);
     }
   }
 
