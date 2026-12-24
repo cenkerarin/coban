@@ -21,7 +21,7 @@ import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
 import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
-import type { Prompt } from './prompt.ts';
+import { isPermission, type Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
 export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show', 'retro_karar']);
@@ -415,10 +415,12 @@ export class Bridge extends EventEmitter {
     // the question stays in sight: a long prompt body is folded instead of pushing it below the fold
     const body = p.body.join('\n').replace(/\n{2,}/g, '\n').trim();
     const long = body.split('\n').length > 8;
-    const txt: TgDoc = { title: `🔐 ${a.id} (${a.title}) izin istiyor`, body: [p.title, long ? '' : body, p.question].filter((x) => x.trim()).join('\n'), ...(long ? { detail: body } : {}) };
+    // a CLI's own choice dialog (no permission question): its own options, never a yes/no guess onto them
+    const perm = isPermission(p);
+    const txt: TgDoc = { title: perm ? `🔐 ${a.id} (${a.title}) izin istiyor` : `❓ ${a.id} (${a.title}) seçim bekliyor`, body: [p.title, long ? '' : body, p.question].filter((x) => x.trim()).join('\n'), ...(long ? { detail: body } : {}) };
     const yes = p.options.findIndex((o) => /^(yes|evet|trust|allow|approve|continue|proceed|accept|run|izin ver|İzin ver|devam)\b/i.test(o.label) && !/always|auto mode|bypass|yes,? and/i.test(o.label));
     const no = p.options.findIndex((o) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(o.label));
-    const buttons: TgButton[][] = p.kind === 'yn' || yes >= 0 || no >= 0
+    const buttons: TgButton[][] = p.kind === 'yn' || (perm && (yes >= 0 || no >= 0))
       ? [[{ text: '✅ Evet', data: `a:${a.id}:${h}:yes` }, { text: '❌ Hayır', data: `a:${a.id}:${h}:no` }]]
       : [p.options.map((o, i) => ({ text: cutText(clip(o.label), 60), data: `a:${a.id}:${h}:${i}` })).filter((_, i) => !/always|auto mode|bypass|yes,? and/i.test(p.options[i].label))];
     return this.say(txt, buttons, to);

@@ -2,7 +2,7 @@ import pty from 'node-pty';
 import xterm from '@xterm/headless';
 import { EventEmitter } from 'node:events';
 import type { Profile } from './config.ts';
-import { parsePrompt } from './prompt.ts';
+import { parsePrompt, liveDialog, PERMISSION_Q } from './prompt.ts';
 
 const { Terminal } = xterm;
 
@@ -13,7 +13,7 @@ export type Role = 'orchestrator' | 'worker' | 'manual';
 export type Msg = { id: number; from: string; to: string; text: string; ts: number; delivered: boolean; raw?: boolean };
 
 // Screen heuristics. Checked against the bottom of the visible screen.
-const BLOCKED = /Do you want to (proceed|make this edit|create|allow|run)|Would you like to (run|make|proceed|allow)|Allow (this|command|once)|Approve\b.*\?|Press enter to confirm|trust (this|the files in this) folder|Do you trust/i;
+const BLOCKED = PERMISSION_Q;
 // A plain y/n question only counts while it is still the line being answered; tools rarely clear it afterwards.
 const YN = /\(y\/n\)|\[y\/N\]|\[Y\/n\]/;
 // A CLI's own limit banner: a short line of its own, optionally behind one bullet/box glyph, sitting in the last few
@@ -33,6 +33,8 @@ const LIMIT_WORDS = /(?:(?:usage|rate) limit|limit reached|(?:hit|reached) your[
 // A question is live only while nothing has been printed after it: either it sits above an open selection menu
 // (❯ …), or it is one of the last two non-empty lines. Answered questions that linger in the scrollback don't count.
 export function waitingForAnswer(screen: string): boolean {
+  // a framed selection dialog still open at the bottom (permission or not: the CLI waits either way)
+  if (liveDialog(screen)) return true;
   const p = parsePrompt(screen);
   if (p?.kind === 'yn') return true;
   if (p?.kind === 'menu' && BLOCKED.test(screen)) return true;
@@ -187,7 +189,8 @@ export class Agent extends EventEmitter {
     // keeps one going at the limit. limitHint: the hub's log/server check (Hub.checkLimits) found this agent limited.
     if ((limitBanner(tail) && (!BUSY.test(tail) || LOW_PRIORITY_WAIT.test(tail))) || this.limitHint) next = 'limited';
     else if (err) next = 'error';
-    else if (waitingForAnswer(tail)) next = 'blocked';
+    // the wider look finds a dialog whose top frame is above the 18-line tail (a long body)
+    else if (waitingForAnswer(tail) || liveDialog(this.screenText(40))) next = 'blocked';
     // A visible "esc to interrupt" means real work, even right after launch (workers get their task as an argv
     // prompt and never pass through idle). Bare output without it is still startup noise.
     else if (BUSY.test(tail)) { this.lastBusy = Date.now(); next = 'working'; }

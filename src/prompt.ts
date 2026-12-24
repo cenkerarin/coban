@@ -35,12 +35,71 @@ const SOLID = /^[\s─━═]{10,}$/;
 const DASHED = /^[\s╌┄┈╍]{10,}$/;
 const FOOTER = /^\s*(Esc to|Enter to|Tab to|ctrl\+|↑↓)/i;
 const YN = /\((y\/n)\)|\[y\/N\]|\[Y\/n\]/;
+// Words of a permission question (Claude Code, Codex, …). Only for telling permission prompts from the CLI's other
+// choice dialogs: blocking itself does not depend on them for a framed live dialog (liveDialog).
+export const PERMISSION_Q = /Do you want to (proceed|make this edit|create|allow|run)|Would you like to (run|make|proceed|allow)|Allow (this|command|once)|Approve\b.*\?|Press enter to confirm|trust (this|the files in this) folder|Do you trust/i;
+// The key-hint line right under a live selection dialog ("enter to confirm · esc to cancel"). Not "esc to interrupt".
+const DIALOG_FOOTER = /^\s*(enter to (confirm|select|submit|continue)|esc to (cancel|go back|close|exit|skip))\b/i;
+const DIALOG_LOOKUP = 30; // how far above the footer the dialog's top frame may be
+const STATUS_LINES = 4;   // status-bar lines allowed under the input box
+
+// A selection dialog still waiting at the bottom of the screen, found by its shape alone (any wording, any CLI that
+// draws it this way): a block of option lines with one selected (❯) line, directly followed (blank lines allowed) by
+// its key-hint footer, inside a frame whose top border (a solid rule at column 0) sits above it with only indented
+// content in between. Below the footer only the CLI's chrome may follow: nothing, or the input box (solid rule, the
+// ❯/> line with any typed text and its wrapped lines, solid rule) and a few status-bar lines.
+// So the input box's ❯ line is never the menu, and a dialog that was answered (transcript under it), sits above a
+// spinner, or is quoted inside output (indented under a ⏺ line, no column-0 frame) is not live.
+// Returns the selected line's index, or -1.
+function liveDialogAt(L: string[]): number {
+  let n = L.length;
+  while (n > 0 && !L[n - 1].trim()) n--;
+  let f = -1;
+  for (let i = n - 1; i >= Math.max(0, n - 14); i--) if (DIALOG_FOOTER.test(L[i])) { f = i; break; }
+  if (f < 0) return -1;
+  // chrome under the footer: blank lines, solid rules (the dialog's bottom border, the input box's borders), the input
+  // box (❯/> line right under a rule, indented wrapped lines, closed by a rule), then a few status-bar lines
+  let st: 'gap' | 'rule' | 'box' | 'status' = 'gap', box = false, status = 0;
+  for (let i = f + 1; i < n; i++) {
+    const l = L[i];
+    if (st === 'status') { if (l.trim() && ++status > STATUS_LINES) return -1; continue; }
+    if (FRAME_SOLID.test(l)) { if (st === 'box') box = true; st = 'rule'; continue; }
+    if (st === 'box') { if (l.trim() && !/^\s/.test(l)) return -1; continue; }
+    if (!l.trim()) continue;
+    if (st === 'rule' && /^\s*[❯>]/.test(l) && !box) { st = 'box'; continue; }
+    if (st === 'rule' && box) { st = 'status'; status = 1; continue; }
+    return -1;
+  }
+  if (st === 'box') return -1;
+  // the option block right above the footer
+  let o = f - 1;
+  while (o >= 0 && !L[o].trim()) o--;
+  let mi = -1;
+  for (let i = o; i >= 0 && L[i].trim() && !FRAME_SOLID.test(L[i]); i--) if (MARK.test(L[i])) { mi = i; break; }
+  if (mi < 0) return -1;
+  // the dialog's top frame: only indented content between it and the selected line
+  for (let i = mi - 1; i >= Math.max(0, f - DIALOG_LOOKUP); i--) {
+    if (FRAME_SOLID.test(L[i])) return mi;
+    if (L[i].trim() && !/^\s/.test(L[i])) return -1;
+  }
+  return -1;
+}
+
+export function liveDialog(screen: string): boolean {
+  return liveDialogAt(screen.split('\n').map((l) => l.replace(/\s+$/, ''))) >= 0;
+}
+
+// A permission question (as opposed to the CLI's other choice dialogs, e.g. "Teach auto mode about your
+// environment?"): standing approval rules only ever answer these, and the phone labels the rest as a choice.
+export function isPermission(p: Prompt): boolean {
+  return p.kind === 'yn' || PERMISSION_Q.test([p.title, p.question, p.text, ...p.options.map((o) => o.label)].join('\n'));
+}
 
 export function parsePrompt(screen: string): Prompt | null {
   const L = screen.split('\n').map((l) => l.replace(/\s+$/, ''));
   const tail = Math.max(0, L.length - 20);
-  let mi = -1;
-  for (let i = L.length - 1; i >= tail; i--) if (MARK.test(L[i]) && !/^\s*❯\s*$/.test(L[i])) { mi = i; break; }
+  let mi = liveDialogAt(L);
+  if (mi < 0) for (let i = L.length - 1; i >= tail; i--) if (MARK.test(L[i]) && !/^\s*❯\s*$/.test(L[i])) { mi = i; break; }
   if (mi < 0) return parseYN(L);
 
   // the option block around the selected line
@@ -124,7 +183,11 @@ export function pickOption(p: Prompt, choice: Choice): number {
   }
   if (choice === 'always') return o.findIndex((l) => /^yes,? and\b/i.test(l) && !/auto mode|bypass/i.test(l));
   const no = o.findIndex((l) => /^(no|hayır|Hayır|back|cancel|deny|reject|iptal|İptal)\b/i.test(l));
-  return no >= 0 ? no : o.length - 1;
+  if (no >= 0) return no;
+  // Not a permission question (e.g. Yes / Not now / Don't show again): the last option may be a lasting choice, so
+  // "no" takes only an explicit decline, never the last option by default.
+  if (!isPermission(p)) return o.findIndex((l) => /^(not now|later|maybe later|skip|dismiss|şimdi değil|sonra)\b/i.test(l));
+  return o.length - 1;
 }
 
 // Keys that make the choice: arrows from the current selection, then Enter. `appCursor` follows the terminal's

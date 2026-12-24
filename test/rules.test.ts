@@ -62,6 +62,22 @@ test('no rules by default; rule add/list/rm; auto-approve; agents cannot add rul
   assert.match(await c.cli('', 'agents'), /^m2 .*blocked/m);
 });
 
+test('a CLI choice dialog (not a permission question) blocks, no rule answers it, its option keys land', async () => {
+  // c from the test above: one rule left, plus a catch-all now
+  await c!.cli('', 'rule', 'add', '.*');
+  await c!.cli('orkestra', 'spawn', 'fake', 'sor CHOICE', '--name', 'm3');
+  await until(async () => /^m3 .*blocked/m.test(await c!.cli('', 'agents')));
+  await sleep(1500);
+  assert.match(await c!.cli('', 'agents'), /^m3 .*blocked/m, 'a catch-all rule does not answer a choice dialog');
+  assert.ok(!(await c!.cli('', 'read', 'm3')).includes('chose:'));
+  const ap = JSON.parse(await c!.cli('', 'approvals', '--json')).approvals.find((x: any) => x.id === 'm3');
+  assert.deepEqual(ap.prompt.options.map((o: any) => o.label), ['Yes', 'Not now', "Don't show again"]);
+  assert.equal(ap.prompt.complete, true, 'a rule could see it whole');
+  // "no" on a choice dialog takes "Not now", never the lasting last option
+  assert.match(await c!.cli('', 'approve', 'm3', 'no'), /Not now/);
+  await until(async () => (await c!.cli('', 'read', 'm3')).includes('chose: Not now'));
+});
+
 test('the panel layout (feed hidden) is saved and restored', async () => {
   await c?.stop();
   c = await startCoban(180, 46);
