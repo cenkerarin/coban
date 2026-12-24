@@ -474,3 +474,84 @@ test('pruneFiles removes files older than 30 days and empty user dirs', async ()
   assert.deepEqual(fs.readdirSync(path.join(dir, 'a')), ['yeni.jpg']);
   fs.rmSync(dir, { recursive: true, force: true });
 });
+
+// ── /temizle: one '/clear' typed into the orchestrator's CLI, after a press ──
+const clearPosts = (hub: FakeHub) => hub.calls.filter(([, m, p]) => m === 'post' && p.text === '/clear');
+const clearBtn = (api: FakeApi) => { const s = api.sent.findLast((x) => x.buttons)!; return { id: s.id, ok: s.buttons![0][0].data, no: s.buttons![0][1].data }; };
+
+test('/temizle: idle orchestrator → asks, a press sends /clear to it, logs who, answers', async () => {
+  const { hub, api, b } = setup();
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'idle' }, { id: 'w1', role: 'worker', status: 'idle' }];
+  await b.onUpdate(txt(1, '/temizle'));
+  assert.match(api.sent.at(-1)!.text, /hafızası \(bu konuşma\) sıfırlanacak; Trello, memory ve raporlar kalır\. Emin misin\?/);
+  assert.equal(clearPosts(hub).length, 0, 'nothing before the press');
+  const q = clearBtn(api);
+  await b.onUpdate(cb(q.ok, q.id));
+  const posts = clearPosts(hub);
+  assert.equal(posts.length, 1);
+  assert.deepEqual(posts[0], ['user', 'post', { to: 'orch', text: '/clear' }]);
+  assert.match(api.sent.at(-1)!.text, /✓ orkestratör temizlendi/);
+  const ev = hub.recorded.find((e) => e.id === 'telegram_temizle');
+  assert.ok(ev && ev.by === 'telegram:sahip' && /sahip/.test(ev.text));
+  await b.onUpdate(cb(q.ok, q.id));   // a second press on the same question: stale, nothing more sent
+  assert.equal(clearPosts(hub).length, 1);
+});
+
+test('/clear alias; blocked orchestrator may be cleared', async () => {
+  const { hub, api, b } = setup();
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'blocked' }];
+  await b.onUpdate(txt(1, '/clear'));
+  const q = clearBtn(api);
+  await b.onUpdate(cb(q.ok, q.id));
+  assert.equal(clearPosts(hub).length, 1);
+});
+
+test('/temizle: working orchestrator → warned, never sent (at ask or at press)', async () => {
+  const { hub, api, b } = setup();
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'working' }];
+  await b.onUpdate(txt(1, '/temizle'));
+  assert.match(api.sent.at(-1)!.text, /şu an çalışıyor, bitince dene/);
+  assert.ok(!api.sent.at(-1)!.buttons);
+  // idle when asked, working by the press
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'idle' }];
+  await b.onUpdate(txt(2, '/temizle'));
+  const q = clearBtn(api);
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'working' }];
+  await b.onUpdate(cb(q.ok, q.id));
+  assert.equal(clearPosts(hub).length, 0);
+  // other states: no
+  for (const status of ['starting', 'limited', 'error', 'exited']) {
+    hub.agentList = [{ id: 'orch', role: 'orchestrator', status }];
+    await b.onUpdate(txt(3, '/temizle'));
+    assert.match(api.sent.at(-1)!.text, /temizlenemez/);
+  }
+  assert.equal(clearPosts(hub).length, 0);
+});
+
+test('/temizle: no confirmation → not sent (Vazgeç, no press, expired, another user, no orchestrator)', async () => {
+  const hub = new FakeHub(); const api = new FakeApi(); let t = 1_000_000;
+  const b = new Bridge(hub, { users: [{ ad: 'sahip', chatId: CHAT }, { ad: 'diger', chatId: 888 }], notifyDelay: 0 }, api as unknown as TgApi, () => t);
+  b.attach();
+  hub.agentList = [{ id: 'orch', role: 'orchestrator', status: 'idle' }];
+  await b.onUpdate(txt(1, '/temizle'));
+  let q = clearBtn(api);
+  await b.onUpdate(cb(q.no, q.id));
+  await b.onUpdate(cb(q.ok, q.id));   // after Vazgeç the question is gone
+  await b.onUpdate(txt(2, '/temizle'));   // asked, never pressed
+  await b.onUpdate(txt(3, '/temizle'));
+  q = clearBtn(api);
+  await b.onUpdate(cb(q.ok, q.id, 888));   // another user's press on my question
+  t += 6 * 60_000;
+  await b.onUpdate(cb(q.ok, q.id));   // expired
+  assert.equal(clearPosts(hub).length, 0);
+  hub.orchestratorId = '';
+  await b.onUpdate(txt(4, '/temizle'));
+  assert.match(api.sent.at(-1)!.text, /orkestratör açık değil/);
+  assert.equal(clearPosts(hub).length, 0);
+});
+
+test('HELP lists /temizle', async () => {
+  const { api, b } = setup();
+  await b.onUpdate(txt(1, '/yardim'));
+  assert.match(api.sent.at(-1)!.text, /\/temizle/);
+});

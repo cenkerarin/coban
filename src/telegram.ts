@@ -96,7 +96,11 @@ const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
 const GATE_MAX = 4000;                            // a gate's text: its command must never be cut (Telegram takes 4096)
 const clip = (s: string, max = MAX_OUT) => (s.length > max ? cutText(s, max - 1) + '…' : s);
-const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id>\n/ ile başlamayan mesaj orkestratöre gider.';
+const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id> · /temizle (orkestratörün hafızasını sıfırlar)\n/ ile başlamayan mesaj orkestratöre gider.';
+// /temizle: the orchestrator's CLI gets one '/clear' (the hub types a user's slash command as is), after a button press.
+const CLEAR_ASK = 'Orkestratörün hafızası (bu konuşma) sıfırlanacak; Trello, memory ve raporlar kalır. Emin misin?';
+const CLEAR_TTL = 5 * 60_000;                     // an unanswered question expires
+const CLEAR_OK = new Set(['idle', 'blocked']);    // working → never; starting/limited/error/exited → not either
 const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
 // Telegram says the chat is gone for good (bot blocked, account deleted, chat not found): warn the others once.
 const PERMANENT = /\b403\b|chat not found|user is deactivated/i;
@@ -128,6 +132,8 @@ export class Bridge extends EventEmitter {
   // Decided from the phone (g:<seq>, p:<seq>, a:<agent>:<hash>) → by whom. Set before the hub is called, so a second
   // press of the same thing — the other user at the same moment — is answered "no longer valid — <who> approved".
   private decided = new Map<string, { ad: string; ok: boolean }>();
+  private clearAsk = new Map<string, { chatId: number; at: number }>();   // /temizle questions waiting for a press
+  private clearSeq = 0;
   private unknownChats = new Set<number>();         // strangers already reported to the users
   private unreachable = new Set<number>();          // users whose chat refused a message for good (warned once)
   private status = new Map<string, string>();
@@ -577,10 +583,56 @@ export class Bridge extends EventEmitter {
         }
         return await decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }));
       }
+      if (parts[0] === 'c' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) return await this.onClear(user, cb, parts[1], parts[2] === 'ok');
       return this.reply(cb.id, 'bilinmeyen buton');
     } catch (e: any) {
       return this.reply(cb.id, `⚠️ ${e?.message ?? e}`);
     }
+  }
+
+  // The orchestrator's status, or undefined (none open / not listed).
+  private async orchStatus(): Promise<string | undefined> {
+    const orch = this.hub.orchestratorId;
+    if (!orch) return undefined;
+    const all = this.hub.list ? this.hub.list() : ((await this.call('agents')).agents ?? []);
+    return all.find((a: any) => a.id === orch)?.status;
+  }
+
+  // Why the orchestrator can't be cleared now, or undefined if it can.
+  private async clearBlocker(): Promise<string | undefined> {
+    if (!this.hub.orchestratorId) return 'orkestratör açık değil';
+    const st = await this.orchStatus();
+    if (st === 'working') return 'orkestratör şu an çalışıyor, bitince dene';
+    if (!st || !CLEAR_OK.has(st)) return `orkestratör temizlenemez (durum: ${st ?? 'bilinmiyor'})`;
+    return undefined;
+  }
+
+  private async askClear(user: TelegramUser) {
+    const no = await this.clearBlocker();
+    if (no) { await this.sendTo(user, `⚠️ ${no}`); return; }
+    const k = String(++this.clearSeq);
+    this.clearAsk.set(k, { chatId: user.chatId, at: this.now() });
+    for (const [x, q] of this.clearAsk) if (this.now() - q.at > CLEAR_TTL) this.clearAsk.delete(x);
+    await this.sendTo(user, CLEAR_ASK, [[{ text: '🧹 Evet, temizle', data: `c:${k}:ok` }, { text: '✖ Vazgeç', data: `c:${k}:no` }]]);
+  }
+
+  // A press on a /temizle question: only its asker, only once, only before it expires; the status is checked again.
+  private async onClear(user: TelegramUser, cb: NonNullable<TgUpdate['callback']>, k: string, ok: boolean) {
+    const q = this.clearAsk.get(k);
+    if (!q || q.chatId !== user.chatId || this.now() - q.at > CLEAR_TTL) {
+      await this.reply(cb.id, STALE);
+      await this.edit(user.chatId, cb.messageId, `⏹ ${STALE}`);
+      return;
+    }
+    this.clearAsk.delete(k);
+    if (!ok) { await this.reply(cb.id, 'vazgeçildi'); await this.edit(user.chatId, cb.messageId, '✖ vazgeçildi'); return; }
+    const no = await this.clearBlocker();
+    if (no) { await this.reply(cb.id, no); await this.edit(user.chatId, cb.messageId, `⚠️ ${no}; temizlenmedi`); return; }
+    await this.call('post', { to: this.hub.orchestratorId, text: '/clear' });
+    try { this.hub.record?.({ ts: this.now(), kind: 'event', id: 'telegram_temizle', text: `telegram_temizle: ${this.hub.orchestratorId} /clear — telegram:${user.ad}`, by: `telegram:${user.ad}` }); } catch {}
+    await this.reply(cb.id, '✓ temizlendi');
+    await this.edit(user.chatId, cb.messageId, `✓ ${user.ad} onayladı ${this.hhmm()}`);
+    await this.sendTo(user, '✓ orkestratör temizlendi');
   }
 
   // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)".
@@ -667,6 +719,7 @@ export class Bridge extends EventEmitter {
           await this.say(`🛑 ${user.ad} ${ek(args[0], 'i')} durdurdu`);
           return;
         }
+        case '/temizle': case '/clear': await this.askClear(user); return;
         case '/start': case '/yardim': case '/yardım': case '/help': await answer(HELP); return;
         default: await answer(`bilinmeyen komut: ${cmd}\n${HELP}`);
       }
