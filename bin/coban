@@ -2,10 +2,27 @@
 # Resolve the real script location so symlinks (e.g. ~/.local/bin/coban) work.
 SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 ROOT="$(dirname "$SELF")/.."
+DIST="$ROOT/dist/cli.js"
+SRC="$ROOT/src/cli.ts"
 # COBAN_FROM_SRC=1 forces src/ (tests: a stale dist/ would otherwise be what gets tested).
-if [ -z "$COBAN_FROM_SRC" ] && [ -f "$ROOT/dist/cli.js" ]; then
-  ENTRY="$ROOT/dist/cli.js"
-else
-  ENTRY="$ROOT/src/cli.ts"
+# Otherwise dist/ wins, unless it is older than any src/**/*.ts, package.json or
+# tsconfig.build.json (e.g. `git pull` without `npm run build`): then run src/ directly.
+# The npm package ships no src/, so there the check finds nothing and dist/ is used.
+ENTRY="$SRC"
+if [ -z "$COBAN_FROM_SRC" ] && [ -f "$DIST" ]; then
+  ENTRY="$DIST"
+  if [ -f "$SRC" ]; then
+    STALE=$(find "$ROOT/src" -name '*.ts' -newer "$DIST" -print 2>/dev/null | head -n 1)
+    if [ -z "$STALE" ]; then
+      for f in "$ROOT/package.json" "$ROOT/tsconfig.build.json"; do
+        if [ -f "$f" ] && [ -n "$(find "$f" -newer "$DIST" 2>/dev/null)" ]; then STALE=$f; break; fi
+      done
+    fi
+    if [ -n "$STALE" ]; then
+      ENTRY="$SRC"
+      # Never write to stdout: callers parse it. One line, only for a human.
+      [ -t 2 ] && echo "coban: dist/ is older than $(basename "$STALE"), running src/ (npm run build to refresh)" >&2
+    fi
+  fi
 fi
 exec node --disable-warning=ExperimentalWarning "$ENTRY" "$@"

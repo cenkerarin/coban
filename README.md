@@ -135,7 +135,9 @@ ln -s "$PWD/bin/coban" ~/.local/bin/coban
 cd ~/your-project && coban
 ```
 
-`npm run build` compiles to `dist/`, which `bin/coban` prefers when present.
+`npm run build` compiles to `dist/`, which `bin/coban` prefers when present — unless `dist/cli.js` is older than any
+`src/**/*.ts`, `package.json` or `tsconfig.build.json` (say, after a `git pull` without a rebuild): then it runs
+`src/cli.ts` directly (a one-line note goes to stderr when it is a terminal). `COBAN_FROM_SRC=1` always runs `src/`.
 
 ## Config
 
