@@ -7,13 +7,13 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
-import { appendOlay, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
+import { appendOlay, eskiOlaylariSil, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
@@ -495,6 +495,26 @@ export class Hub extends EventEmitter {
   private resumeSent = false;
   private resumeTimer?: ReturnType<typeof setTimeout>;
   resumeWaitMs = 15_000;                    // no orchestrator by then: the notice goes to the user
+
+  // K2 retention: month files older than olay.saklamaAy (default 12) go, once when this hub takes the socket and then
+  // daily. Never throws: a failure is only noted in the history.
+  private olaySaklamaTimer?: ReturnType<typeof setInterval>;
+  olaySaklama(now = Date.now()): number {
+    try {
+      const n = eskiOlaylariSil(olayAyar(this.cfg).saklamaAy, now);
+      if (n) this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `olay: ${n} ay dosyası silindi` });
+      return n;
+    } catch (e: any) {
+      try { this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `olay saklama temizliği başarısız: ${oneLine(e?.message ?? String(e), 200)}` }); } catch {}
+      return 0;
+    }
+  }
+  startOlaySaklama() {
+    this.olaySaklama();
+    clearInterval(this.olaySaklamaTimer);
+    this.olaySaklamaTimer = setInterval(() => this.olaySaklama(), 86_400_000);
+    this.olaySaklamaTimer.unref?.();
+  }
 
   claimSession(file = sessionPath()) {
     if (this.sessionFile) return;
@@ -2431,7 +2451,7 @@ export class Hub extends EventEmitter {
     });
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
-    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.autoStartOrchestrator(); }); } finally { process.umask(old); }
+    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.startOlaySaklama(); this.autoStartOrchestrator(); }); } finally { process.umask(old); }
     if (this.cfg.workerSocket?.path) this.listenWorker().catch((e) => { try { this.tellOrch(`işçi soketi açılamadı: ${oneLine(e?.message ?? String(e), 200)}`); } catch {} });
     this.beat();
     clearInterval(this.heartbeatTimer);
@@ -2554,6 +2574,8 @@ export class Hub extends EventEmitter {
     this.usagePoller?.stop();
     clearInterval(this.heartbeatTimer);   // the file stays: going stale is what the alarm watches for
     this.heartbeatTimer = undefined;
+    clearInterval(this.olaySaklamaTimer);
+    this.olaySaklamaTimer = undefined;
     // §5.5: a finished worker still open ends 'bitti'; unfinished work kept in session.json goes on next session under
     // the same task id (K4) and gets no line now; without a session record it ends 'oturum_bitti'.
     for (const a of this.agents.values()) {

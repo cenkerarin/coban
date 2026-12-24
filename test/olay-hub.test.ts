@@ -242,3 +242,29 @@ test('every written event carries only its type\'s fields; task events have an i
   }
   assert.ok(!JSON.stringify(all).includes('GIZLI-GOVDE'), 'no message body');
 });
+
+test('K2 retention: the hub drops month files older than olay.saklamaAy at start and daily; a failure is only logged', async () => {
+  const { readHistory } = await import('../src/history.ts');
+  const now = Date.UTC(2026, 11, 24);
+  for (const ay of ['2020-01', '2025-11', '2025-12']) fs.writeFileSync(path.join(DIR, `${ay}.jsonl`), '');
+  const h = newHub({ profiles: [fakeProfile('h1')] } as Config);
+  assert.equal(h.olaySaklama(now), 3);   // default 12: 2025-12 and older go
+  const kalan = fs.readdirSync(DIR);
+  assert.ok(!kalan.includes('2020-01.jsonl') && !kalan.includes('2025-12.jsonl'));
+  assert.ok(readHistory(200).some((e: any) => e.text === 'olay: 3 ay dosyası silindi'));
+  fs.writeFileSync(path.join(DIR, '2020-02.jsonl'), '');
+  assert.equal(newHub({ profiles: [], olay: { saklamaAy: 0 } } as unknown as Config).olaySaklama(now), 0, '0 = keep forever');
+  assert.ok(fs.existsSync(path.join(DIR, '2020-02.jsonl')));
+  // startup run + daily timer (unref'd), stopped by shutdown
+  h.startOlaySaklama();
+  assert.ok(!fs.existsSync(path.join(DIR, '2020-02.jsonl')));
+  const timer = (h as any).olaySaklamaTimer;
+  assert.ok(timer && !timer.hasRef());
+  h.shutdown();
+  assert.equal((h as any).olaySaklamaTimer, undefined);
+  // never throws
+  const bozuk = newHub({ profiles: [] } as unknown as Config);
+  Object.defineProperty(bozuk.cfg, 'olay', { get() { throw new Error('bozuk config'); } });
+  assert.equal(bozuk.olaySaklama(now), 0);
+  assert.ok(readHistory(200).some((e: any) => String(e.text).startsWith('olay saklama temizliği başarısız: bozuk config')));
+});
