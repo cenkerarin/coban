@@ -11,7 +11,7 @@ import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyW
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
-import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
+import { answerIndexKeys, answerKeys, isPermission, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
 import { addWorktree, checkVerify, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
 import { appendOlay, eskiOlaylariSil, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
@@ -1664,7 +1664,8 @@ export class Hub extends EventEmitter {
       for (const x of this.approvals()) {
         const a = this.agents.get(x.id)!;
         const p = x.prompt;
-        if (!p || !p.complete || p.text.length > MAX_MATCH_TEXT) continue;
+        // only permission questions: a CLI's own choice dialog ("Teach auto mode …?") is never answered by a rule
+        if (!p || !p.complete || !isPermission(p) || p.text.length > MAX_MATCH_TEXT) continue;
         const last = this.autoAnswered.get(x.id);
         if (last && last.key === p.key && Date.now() - last.at < 3000) continue;   // screen hasn't caught up yet
         const sig = p.key + '\0' + JSON.stringify(rules);

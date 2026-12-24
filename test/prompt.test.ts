@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parsePrompt, pickOption, answerKeys } from '../src/prompt.ts';
+import { parsePrompt, pickOption, answerKeys, answerIndexKeys, isPermission } from '../src/prompt.ts';
 
 const fx = (name: string) => fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'prompts', name), 'utf8');
 const DOWN = '\x1b[B', UP = '\x1b[A';
@@ -69,4 +69,40 @@ test('waitingForAnswer: live menus and questions block, answered ones in the scr
   assert.equal(waitingForAnswer('Do you want to proceed? (y/n)'), true);
   assert.equal(waitingForAnswer('Do you want to proceed? (y/n) y\napproved\n> '), false);
   assert.equal(waitingForAnswer('⏺ Bash(touch b.txt)\n  ⎿  Done\n\n❯ \n'), false);
+});
+
+// Claude Code's own choice dialogs (not permission questions), e.g. "Teach auto mode about your environment?": a framed
+// option block with a selected ❯ line and a key-hint footer, often with the input box (and its typed text) drawn below.
+// Read by structure, never by its wording: the ❯ input-box line below it is not the menu.
+test('choice dialog (not a permission question): parsed and blocking, with or without the input box below', async () => {
+  const { waitingForAnswer } = await import('../src/agent.ts');
+  for (const f of ['claude-choice.txt', 'claude-choice-input.txt']) {
+    const s = fx(f);
+    assert.equal(waitingForAnswer(s), true, f);
+    const p = parsePrompt(s)!;
+    assert.equal(p.kind, 'menu', f);
+    assert.deepEqual(p.options.map((o) => [o.label, o.selected]), [['Yes', true], ['Not now', false], ["Don't show again", false]], f);
+    assert.equal(p.title, 'Teach auto mode about your environment?', f);
+    assert.equal(p.question, 'Auto mode works better when it knows your environment. Takes about a minute.', f);
+    assert.equal(isPermission(p), false, f);
+    assert.deepEqual(answerIndexKeys(p, 1, false), [DOWN, '\r'], f);
+    assert.deepEqual(answerIndexKeys(p, 2, true), ['\x1bOB', '\x1bOB', '\r'], f);
+  }
+  for (const f of ['claude-bash.txt', 'claude-write.txt', 'claude-trust.txt', 'codex-trust.txt']) assert.equal(isPermission(parsePrompt(fx(f))!), true, f);
+});
+
+test('choice dialog: answered, quoted in output, or real work below it does not block', async () => {
+  const { waitingForAnswer } = await import('../src/agent.ts');
+  const s = fx('claude-choice-input.txt');
+  const box = s.slice(s.indexOf('─'.repeat(100) + '\n❯'));
+  const [dialog] = s.split('\n' + '─'.repeat(100) + '\n❯');
+  // answered: the transcript went on under it
+  assert.equal(waitingForAnswer(dialog + '\n⏺ Bash(git status)\n  ⎿  clean\n\n' + box), false);
+  // a working spinner under it
+  assert.equal(waitingForAnswer(dialog + '\n✻ Working… (12s · esc to interrupt)\n\n' + box), false);
+  // quoted inside the assistant's output (indented under a ⏺ line, no frame of its own at column 0)
+  const quoted = '⏺ The screen showed:\n' + dialog.split('\n').slice(3).map((l) => '  ' + l).join('\n') + '\n\n' + box;
+  assert.equal(waitingForAnswer(quoted), false);
+  // the input box alone, with typed text in it, is no menu
+  assert.equal(waitingForAnswer('⏺ Done.\n\n' + box), false);
 });

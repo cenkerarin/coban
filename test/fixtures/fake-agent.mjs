@@ -3,6 +3,7 @@
 // while working. Words in a prompt trigger behaviour:
 //   ASK  → a plain "(y/n)" question          POST → messages the orchestrator via `coban post`
 //   MENU → a Claude Code style permission menu (❯ selection, arrow keys + Enter), cleared once answered
+//   CHOICE → a Claude Code style choice dialog that is no permission question, with the input box (typed text) under it
 import { execFileSync } from 'node:child_process';
 
 const out = (s) => process.stdout.write(s);
@@ -15,7 +16,20 @@ const queue = [];
 let busy = false;
 
 function drawMenu(first) {
-  const text = [
+  const text = menu.choice ? [
+    '─'.repeat(60),
+    '  Teach auto mode about your environment?',   // no blank line under it: the prompt reads as complete, so
+                                                    // only the permission check keeps a catch-all rule off it
+    '  Auto mode works better when it knows your environment.',
+    '',
+    ...menu.options.map((o, i) => `${i === menu.sel ? '  ❯' : '   '} ${i + 1}. ${o}`),
+    '',
+    '  enter to confirm · esc to cancel',
+    '─'.repeat(60),
+    '❯ open a pull request for this branch',
+    '─'.repeat(60),
+    '  ⏵⏵ auto mode on (shift+tab to cycle)',
+  ] : [
     '─'.repeat(60),
     ' Bash command',
     ' Remove the build folder',
@@ -38,6 +52,11 @@ async function work(text) {
   if (text.includes('POST')) execFileSync('coban', ['post', 'orkestra', `${process.env.COBAN_AGENT} bitirdi`]);
   if (text.includes('MENU')) {
     menu = { options: ["Yes", "Yes, and don't ask again for rm commands", 'No'], sel: 0, lines: 0 };
+    drawMenu(true);
+    return;
+  }
+  if (text.includes('CHOICE')) {
+    menu = { options: ['Yes', 'Not now', "Don't show again"], sel: 0, lines: 0, choice: true };
     drawMenu(true);
     return;
   }

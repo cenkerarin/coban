@@ -555,3 +555,18 @@ test('HELP lists /temizle', async () => {
   await b.onUpdate(txt(1, '/yardim'));
   assert.match(api.sent.at(-1)!.text, /\/temizle/);
 });
+
+test('a CLI choice dialog (not a permission question) goes out with its own options, not Evet/Hayır', async () => {
+  const fs = await import('node:fs');
+  const { parsePrompt } = await import('../src/prompt.ts');
+  const p = parsePrompt(fs.readFileSync(new URL('./fixtures/prompts/claude-choice-input.txt', import.meta.url), 'utf8'))!;
+  const { hub, api, b } = setup(); hub.appr = [{ id: 'orch', profile: 'h1', title: 'Claude', prompt: p }];
+  hub.emit('change'); await b.flush();
+  assert.match(api.sent[0].text, /orch \(Claude\) seçim bekliyor/);
+  assert.match(api.sent[0].text, /Teach auto mode about your environment\?/);
+  assert.doesNotMatch(api.sent[0].text, /open a pull request/, 'the input box text is not part of the question');
+  const h = h8(p.key);
+  assert.deepEqual(api.sent[0].buttons!.flat().map((x) => [x.text, x.data]), [['Yes', `a:orch:${h}:0`], ['Not now', `a:orch:${h}:1`], ["Don't show again", `a:orch:${h}:2`]]);
+  await b.onUpdate(cb(`a:orch:${h}:1`, api.sent[0].id));
+  assert.deepEqual(hub.calls.at(-1), ['user', 'approve_option', { id: 'orch', index: 1, key: p.key, by: 'telegram:sahip' }]);
+});
