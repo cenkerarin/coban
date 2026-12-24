@@ -152,3 +152,40 @@ test('skipBacklog: first poll drops what came while coban was off', async () => 
   assert.deepEqual(offsets, [-1, -1, 51, 52]);
   assert.deepEqual(got, ['yeni']);
 });
+
+test('parseUpdate: photo → its largest size with caption; document keeps name/mime/size', async () => {
+  const { parseUpdate } = await import('../src/telegram-api.ts');
+  const p = parseUpdate({ update_id: 9, message: { chat: { id: 5, type: 'private' }, from: { id: 5 }, caption: 'bak', photo: [
+    { file_id: 'small', file_size: 900, width: 90, height: 90 }, { file_id: 'big', file_size: 90_000, width: 1280, height: 960 }, { file_id: 'mid', file_size: 9_000, width: 320, height: 320 }] } });
+  assert.deepEqual(p.file, { kind: 'photo', fileId: 'big', size: 90_000 });
+  assert.equal(p.caption, 'bak');
+  assert.equal(p.text, undefined);
+  const d = parseUpdate({ update_id: 10, message: { chat: { id: 5, type: 'private' }, from: { id: 5 }, document: { file_id: 'doc', file_name: 'rapor.pdf', mime_type: 'application/pdf', file_size: 1234 } } });
+  assert.deepEqual(d.file, { kind: 'document', fileId: 'doc', size: 1234, name: 'rapor.pdf', mime: 'application/pdf' });
+  assert.equal(d.caption, undefined);
+});
+
+test('fetchFile: getFile then the file URL; size limit; errors never carry the token', async () => {
+  const urls: string[] = [];
+  const mk = (dl: () => Promise<Response>, size = 3) => (async (url: string, init: any) => {
+    urls.push(String(url));
+    if (String(url).endsWith('/getFile')) {
+      assert.equal(JSON.parse(init.body).file_id, 'F1');
+      return new Response(JSON.stringify({ ok: true, result: { file_id: 'F1', file_path: 'photos/file_1.jpg', file_size: size } }), { status: 200 });
+    }
+    return dl();
+  }) as unknown as typeof fetch;
+  const ok = await new TgApi(TOKEN, mk(async () => new Response(new Uint8Array([1, 2, 3])))).fetchFile('F1', 100);
+  assert.equal(ok.path, 'photos/file_1.jpg');
+  assert.deepEqual([...ok.data], [1, 2, 3]);
+  assert.equal(urls[1], `https://api.telegram.org/file/bot${TOKEN}/photos/file_1.jpg`);
+  await assert.rejects(new TgApi(TOKEN, mk(async () => new Response('x'), 500)).fetchFile('F1', 100), /çok büyük/);
+  await assert.rejects(new TgApi(TOKEN, mk(async () => new Response(new Uint8Array(200)))).fetchFile('F1', 100), /çok büyük/);
+  for (const dl of [async () => { throw new Error(`fetch failed https://api.telegram.org/file/bot${TOKEN}/photos/file_1.jpg`); }, async () => new Response('no', { status: 404, statusText: `Not Found ${TOKEN}` })]) {
+    await assert.rejects(new TgApi(TOKEN, mk(dl)).fetchFile('F1', 100), (e: any) => {
+      assert.ok(!e.message.includes(TOKEN) && !e.message.includes('SECRET-token-ABCdef'), e.message);
+      assert.match(e.message, /telegram dosya indirme/);
+      return true;
+    });
+  }
+});

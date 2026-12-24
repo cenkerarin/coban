@@ -73,6 +73,28 @@ Agent'ların içinden (veya başka bir terminalden):
   coban log [--limit n]
   coban history [--limit n]           kalıcı oturum geçmişi (olaylar + mesajlar, ~/.coban/history.jsonl)
   coban export [--out dosya.md]         geçmişi Markdown rapora çevirir (zaman çizelgesi, işçi tablosu, kararlar)
+  coban olay export [--from 2026-12-01] [--to …] [--sahip ad] [--tur gorev.*,gate.*] [--gorev-metni yok|kirp] [--ozet]
+                                      yapılandırılmış olay kaydı (~/.coban/olay/) stdout'a JSONL; --ozet: görev başına tek satır
+                                      (görev metni kayda redakte/kırpılmış girer; görev metnine kullanıcı verisi yapıştırmayın)
+  coban olay pr <id|is> --url <url> [--durum acik|birlesti|kapandi] [--merge-sha sha] [--no n] [--dal d]
+                                      görevin PR'ını kaydeder (işçi yalnız kendi işi için, --durum acik)
+  coban olay geri-al <id|is> --sha <revert-sha> [--hedef <sha>]   görevin işi geri alındı
+  coban olay tara [--repo dizin] [--gun 30] [--no-gh]
+                                      repo'nun git geçmişinden görev dallarının birleşme/geri almalarını, gh varsa PR'larını ekler
+  coban olay ice-aktar                (yalnız kullanıcı) history.jsonl'ı bir kez olay kaydına aktarır (v:0: maliyet ve gate satırları)
+  coban retro [--hafta 2026-W52] [--sahip ad]
+                                      (yalnız kullanıcı) haftalık özet (varsayılan geçen hafta; önce son 14 günü yerel git'te tarar)
+                                      orkestratöre öneri talimatıyla gider; görev metinleri özete girmez
+  coban retro oner <dosya.json | -> [--hafta h]   (orkestratör) en fazla 5 öneri: [{tur,baslik,gerekce,icerik,kanit}]
+  coban retro liste [--hafta h]       bekleyen (ya da o haftanın) öneriler
+  coban retro karar <n> evet|hayir [--hafta h] [--icerik "<düzenlenmiş>"]
+                                      (yalnız kullanıcı) öneriyi uygula / reddet: kural → rules (yalnız Mac), talimat →
+                                      ~/.coban/orkestra-notlari.md (yeni orkestratör okur), skill → ~/.coban/retro/skill-<ad>.md,
+                                      config → yalnız gösterilir, elle uygulanır
+  coban eval cikar [--n 30] [--gun 60] [--sahip ad,ad] [--out dizin] [--tohum 1] [--belirsiz] [--maskeli]
+                                      (yalnız kullanıcı) olay kaydından tekrar oynatılabilir görev seti: manifest.json + gorevler.jsonl
+                                      (varsayılan ~/.coban/eval/<zaman>/, 0600); bitmiş, basSha'lı, metni tam görevler, %70 iyi / %30 kötü;
+                                      tüm sahipler dahil, olay.haric hariç, --sahip: yalnız sahipsizler + bunlar; ‹gizli›'li metin --maskeli ile
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
@@ -92,7 +114,7 @@ const inAgent = () => 'COBAN_TOKEN' in process.env || 'COBAN_AGENT' in process.e
 // The hub knows callers by token only: an agent's own COBAN_TOKEN. A human's terminal has none; its privileged
 // requests (spawn/approve/key/kill/rule) wait for a "y" in the coban window.
 const token = () => process.env.COBAN_TOKEN ?? '';
-const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide']);
+const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide', 'olay_ekle', 'olay_ice_aktar', 'retro_baslat', 'retro_oner', 'retro_karar']);
 
 function call(method: string, params: object): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -114,7 +136,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail', 'ozet', 'no-gh', 'belirsiz', 'maskeli'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -351,6 +373,9 @@ async function main() {
       if (typeof flags.out === 'string') { fs.writeFileSync(flags.out, md); console.log(`rapor yazıldı: ${flags.out}`); } else process.stdout.write(md);
       return;
     }
+    case 'olay': return olayCmd(pos, flags, print);
+    case 'retro': return retroCmd(pos, flags, print);
+    case 'eval': return evalCmd(pos, flags, print);
     case 'usage': {
       // Works without a running coban too (then 'limited' is unknown → false).
       const r = await call('usage', {}).catch(() => ({ usage: allUsage(loadConfig()) }));
@@ -491,6 +516,184 @@ async function main() {
     case 'help': case '-h': case '--help': console.log(HELP); return;
     default: console.error(HELP); process.exit(2);
   }
+}
+
+const NO_HUB = /coban çalışmıyor/;
+
+// Added-later events: through the hub (olay_ekle); only from the user's terminal with no hub running, straight to the log.
+async function olayEkle(olaylar: object[]): Promise<{ eklendi: number; atlandi: number }> {
+  try { return await call('olay_ekle', { olaylar }); } catch (e: any) {
+    if (inAgent() || !NO_HUB.test(e.message)) throw e;
+    const { appendOlay, readOlay, sonradanHazirla } = await import('./olay.ts');
+    const cfg = loadConfig();
+    const { hazir, atlandi } = sonradanHazirla(olaylar, readOlay({ uyar: () => {} }), { by: 'mac' });
+    let eklendi = 0;
+    for (const x of hazir) if (appendOlay(x, { cfg })) eklendi++;
+    return { eklendi, atlandi };
+  }
+}
+
+// `coban retro …` (§8). Like olay: through the hub when it runs (one writer, its permission checks, the TUI/phone see
+// the proposals at once); from the user's terminal with no hub running, straight to the files.
+async function retroCmd(pos: string[], flags: Record<string, string | true>, print: (r: unknown, text: () => string) => void) {
+  const R = await import('./retro.ts');
+  const { appendOlay, readOlay } = await import('./olay.ts');
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const hafta = str(flags.hafta);
+  if (hafta) R.haftaAralik(hafta);
+  const viaHub = async <T>(method: string, p: object, offline: () => T): Promise<T> => {
+    try { return await call(method, p); } catch (e: any) {
+      if (inAgent() || !NO_HUB.test(e.message)) throw e;
+      return offline();
+    }
+  };
+  const olay = (e: any) => { appendOlay(e, { cfg: loadConfig() }); };
+  switch (pos[0]) {
+    case undefined: {
+      if (inAgent()) { console.error('coban retro yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
+      try {   // §5.6: the last 14 days scanned first (local git only); a problem here never stops the review
+        const { taraGit } = await import('./olay-tara.ts');
+        const yeni = taraGit(process.cwd(), readOlay({ uyar: () => {} }), { gun: 14 });
+        if (yeni.length) await olayEkle(yeni);
+      } catch {}
+      const h = hafta ?? R.gecenHafta();
+      const r = await viaHub('retro_baslat', { hafta: h, ...(str(flags.sahip) ? { sahip: flags.sahip } : {}) }, () => {
+        const ar = R.haftaAralik(h);
+        const ozet = R.retroOzet(readOlay({ from: ar.from, to: ar.to, sahip: str(flags.sahip), uyar: () => {} }), { ...ar, hafta: h }, { reddedilen: R.reddedilenler(R.oncekiHafta(h)) });
+        return { hafta: h, ozet, gonderildi: false, talimat: R.retroTalimat(ozet, { hafta: h, notlarBayt: R.notlarBayt() }) };
+      });
+      return print(r, () => [R.ozetMetin(r.ozet), r.gonderildi ? '→ orkestratöre gönderildi; önerileri gelince: coban retro liste'
+        : (r as any).talimat ? `\n(coban açık değil) orkestratöre verilecek talimat:\n${(r as any).talimat}` : '(orkestratör açık değil; özet gönderilmedi)'].join('\n'));
+    }
+    case 'oner': {
+      if (!pos[1]) { console.error('kullanım: coban retro oner <dosya.json | -> [--hafta 2026-W52]'); process.exit(2); }
+      let json: unknown;
+      try { json = JSON.parse(fs.readFileSync(pos[1] === '-' ? 0 : pos[1], 'utf8')); }
+      catch (e: any) { throw new Error(`öneriler okunamadı (${pos[1] === '-' ? 'stdin' : pos[1]}): ${e.message}`); }
+      const liste = Array.isArray(json) ? json : (json as any)?.oneriler;
+      const h = hafta ?? (json && typeof json === 'object' && !Array.isArray(json) ? str((json as any).hafta) : undefined);
+      R.oneriDogrula(liste);   // a broken file fails here, before the hub (or the TUI's confirm box) sees it
+      const r = await viaHub('retro_oner', { ...(h ? { hafta: h } : {}), oneriler: liste }, () => R.retroOner(liste, { hafta: h, by: 'user', olay }));
+      return print(r, () => `retro ${r.hafta}: ${r.eklenen.length} öneri kullanıcı onayını bekliyor (#${r.eklenen.join(', #')})${r.silinen ? ` · önceki ${r.silinen} bekleyen öneri yerine` : ''}`);
+    }
+    case 'liste': {
+      const r = await viaHub<{ hafta?: string; oneriler: any[] }>('retro_liste', hafta ? { hafta } : {}, () =>
+        (hafta ? { hafta, oneriler: R.retroOku(hafta)?.oneriler ?? [] } : { oneriler: R.bekleyenler() }));
+      return print(r, () => (r.oneriler.length
+        ? r.oneriler.map((x) => `${x.hafta ?? r.hafta ?? ''} ${R.oneriSatir(x)}\n    ${String(x.gerekce).split('\n')[0]}\n    ${String(x.icerik).split('\n').slice(0, 3).join('\n    ')}`.trim()).join('\n')
+        : '(bekleyen retro önerisi yok)'));
+    }
+    case 'karar': {
+      const n = Number(pos[1]), karar = pos[2];
+      if (!Number.isSafeInteger(n) || (karar !== 'evet' && karar !== 'hayir')) { console.error('kullanım: coban retro karar <n> evet|hayir [--hafta 2026-W52] [--icerik "<düzenlenmiş>"]'); process.exit(2); }
+      if (inAgent()) { console.error('coban retro karar yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
+      const icerik = str(flags.icerik);
+      const r = await viaHub('retro_karar', { n, karar, ...(hafta ? { hafta } : {}), ...(icerik !== undefined ? { icerik } : {}) },
+        () => R.retroKarar({ hafta, n, karar, by: 'mac', ...(icerik !== undefined ? { icerik } : {}) }, { cfg: loadConfig(), olay }));
+      return print(r, () => `${r.hafta} ${R.oneriSatir(r.oneri)}${r.uygulama ? ` → ${r.uygulama.hedef}${r.uygulama.komut ? `\n${r.uygulama.komut}` : ''}` : ''}`);
+    }
+    default: console.error('kullanım: coban retro [--hafta h] | oner <dosya> | liste | karar <n> evet|hayir (coban help)'); process.exit(2);
+  }
+}
+
+// `coban olay …` (docs/specs/2026-12-24-olay-kaydi-design.md §5.6, §10). Reading: inside an agent always through the
+// hub (it narrows to the caller's owner); from the user's terminal straight from the log, hub or not. Writing: through
+// the hub (olay_ekle: one writer, its permission checks); only from the user's terminal with no hub running, straight
+// to the log.
+async function olayCmd(pos: string[], flags: Record<string, string | true>, print: (r: unknown, text: () => string) => void) {
+  const { gorevKatla, GOREV_KIRP, historyIceAktar, readOlay } = await import('./olay.ts');
+  const str = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  const oku = async (q: { from?: string; to?: string; sahip?: string }): Promise<any[]> =>
+    inAgent() ? (await call('olay', q)).olaylar : readOlay({ ...q, uyar: (m) => console.error(m) });
+  const ekle = olayEkle;
+  const sonuc = (r: { eklendi: number; atlandi: number }) => `eklendi: ${r.eklendi}${r.atlandi ? ` · zaten kayıtlı: ${r.atlandi}` : ''}`;
+  const ref = pos[1] ?? process.env.COBAN_AGENT;
+  switch (pos[0]) {
+    case 'export': {
+      const tur = str(flags.tur)?.split(',').map((x) => x.trim()).filter(Boolean) ?? [];
+      const turUyar = (t: string) => !tur.length || tur.some((p) => (p.endsWith('*') ? t.startsWith(p.slice(0, -1)) : t === p));
+      const metin = str(flags['gorev-metni']);
+      if (metin !== undefined && metin !== 'yok' && metin !== 'kirp') { console.error('--gorev-metni yok|kirp'); process.exit(2); }
+      let rows = (await oku({ from: str(flags.from), to: str(flags.to), sahip: str(flags.sahip) })).filter((e) => turUyar(String(e.t)));
+      if (metin) rows = rows.map((e) => {
+        if (typeof e.gorev !== 'string') return e;
+        if (metin === 'yok') { const { gorev: _, ...rest } = e; return rest; }
+        const cp = Array.from(e.gorev as string);
+        return cp.length > GOREV_KIRP ? { ...e, gorev: cp.slice(0, GOREV_KIRP).join('') + '…' } : e;
+      });
+      const out = flags.ozet ? gorevKatla(rows) : rows;
+      for (const r of out) process.stdout.write(JSON.stringify(r) + '\n');
+      return;
+    }
+    case 'pr': {
+      if (!ref || typeof flags.url !== 'string') { console.error('kullanım: coban olay pr <id|is> --url <url> [--durum acik|birlesti|kapandi] [--merge-sha sha] [--no n] [--dal d]'); process.exit(2); }
+      const no = flags.no === undefined ? undefined : Number(flags.no);
+      const r = await ekle([{ t: 'pr', ...(/^[0-9A-Z]{26}$/.test(ref) ? { is: ref } : { id: ref }), url: flags.url, durum: str(flags.durum) ?? 'acik',
+        ...(str(flags['merge-sha']) ? { mergeSha: flags['merge-sha'] } : {}), ...(no !== undefined ? { no } : {}), ...(str(flags.dal) ? { dal: flags.dal } : {}) }]);
+      return print(r, () => sonuc(r));
+    }
+    case 'geri-al': {
+      if (!pos[1] || typeof flags.sha !== 'string') { console.error('kullanım: coban olay geri-al <id|is> --sha <revert-sha> [--hedef <sha>]'); process.exit(2); }
+      const r = await ekle([{ t: 'geri_alindi', ...(/^[0-9A-Z]{26}$/.test(pos[1]) ? { is: pos[1] } : { id: pos[1] }), sha: flags.sha, ...(str(flags.hedef) ? { hedefSha: flags.hedef } : {}) }]);
+      return print(r, () => sonuc(r));
+    }
+    case 'tara': {
+      const { taraGh, taraGit } = await import('./olay-tara.ts');
+      const repo = path.resolve(str(flags.repo) ?? process.cwd());
+      const gun = flags.gun === undefined ? 30 : Number(flags.gun);
+      if (!(Number.isFinite(gun) && gun > 0)) { console.error('--gun pozitif bir sayı olmalı'); process.exit(2); }
+      const mevcut = await oku({});
+      const git = taraGit(repo, mevcut, { gun });
+      const gh = flags['no-gh'] ? [] : taraGh(repo, [...mevcut, ...git as any[]], { gun });   // K5: on by default, silent without gh
+      const hepsi = [...git, ...gh];
+      const r = hepsi.length ? await ekle(hepsi) : { eklendi: 0, atlandi: 0 };
+      return print({ ...r, git: git.length, gh: gh.length }, () => (hepsi.length ? sonuc(r) : 'yeni olay yok'));
+    }
+    case 'ice-aktar': {
+      let r: { eklendi: number; okunan: number };
+      try { r = await call('olay_ice_aktar', {}); } catch (e: any) {
+        if (inAgent() || !NO_HUB.test(e.message)) throw e;
+        r = historyIceAktar({ cfg: loadConfig() });
+      }
+      return print(r, () => `history: ${r.okunan} satır okundu, ${r.eklendi} olay eklendi (v:0)`);
+    }
+    default: console.error('kullanım: coban olay export|pr|geri-al|tara|ice-aktar (coban help)'); process.exit(2);
+  }
+}
+
+// `coban eval cikar` (§9). User only: the set carries task texts. Scans the last 14 days of the local git first
+// (§5.6, like retro), then reads the log straight from disk.
+async function evalCmd(pos: string[], flags: Record<string, string | true>, print: (r: unknown, text: () => string) => void) {
+  if (pos[0] !== 'cikar') { console.error('kullanım: coban eval cikar [--n 30] [--gun 60] [--sahip ad,ad] [--out dizin] [--tohum 1] [--belirsiz] [--maskeli]'); process.exit(2); }
+  if (inAgent()) { console.error('coban eval yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
+  const E = await import('./eval.ts');
+  const { gorevKatla, readOlay } = await import('./olay.ts');
+  const sayi = (k: string, d: number, min: number) => {
+    const v = flags[k] === undefined ? d : Number(flags[k]);
+    if (!Number.isSafeInteger(v) || v < min) { console.error(`--${k} en az ${min} olan bir tam sayı olmalı`); process.exit(2); }
+    return v;
+  };
+  const n = sayi('n', 30, 1), gun = sayi('gun', 60, 1), tohum = sayi('tohum', 1, 0);
+  const sahip = typeof flags.sahip === 'string' ? flags.sahip.split(',').map((x) => x.trim()).filter(Boolean) : undefined;
+  try {
+    const { taraGit } = await import('./olay-tara.ts');
+    const yeni = taraGit(process.cwd(), readOlay({ uyar: () => {} }), { gun: 14 });
+    if (yeni.length) await olayEkle(yeni);
+  } catch {}
+  const now = Date.now(), from = now - gun * 86_400_000;
+  const cfg = loadConfig();
+  const olaylar = readOlay({ from, to: now, uyar: (m) => console.error(m) });
+  const { adaylar, dislanan } = E.adaylar(gorevKatla(olaylar), { cfg, olaylar, ...(sahip ? { sahip } : {}), maskeli: !!flags.maskeli });
+  const secilen = E.ornekle(adaylar, n, tohum, { belirsiz: !!flags.belirsiz });
+  const iso = new Date(now).toISOString();
+  const out = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(E.evalDir(), iso.slice(0, 16).replace(/[-:]/g, '').replace('T', '-')));
+  const sayim = (e: string) => adaylar.filter((a) => a.etiket === e).length;
+  const r = { ...E.yazEval(out, secilen, { olusturma: iso, kaynakAralik: { from: new Date(from).toISOString(), to: iso }, tohum,
+    filtreler: { gun, ...(sahip ? { sahip } : {}), belirsiz: !!flags.belirsiz, maskeli: !!flags.maskeli, haric: E.haricSayisi(cfg), dislanan,
+      aday: { iyi: sayim('iyi'), kotu: sayim('kotu'), belirsiz: sayim('belirsiz') } } }), dislanan };
+  return print(r, () => `eval seti: ${r.n} görev → ${r.out}${r.n < n ? ` (istenen ${n}; yeterli aday yok)` : ''}\n` +
+    `aday: ${adaylar.length} (iyi ${sayim('iyi')} · kotu ${sayim('kotu')} · belirsiz ${sayim('belirsiz')}) · dışlanan: ` +
+    (Object.entries(dislanan).filter(([, v]) => v).map(([k, v]) => `${k} ${v}`).join(', ') || 'yok'));
 }
 
 main().catch((e) => { console.error('coban: ' + e.message); process.exit(1); });

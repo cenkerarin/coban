@@ -84,6 +84,7 @@ const hash = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const CONFIRM_GUARD_MS = 600;
 export const PLAN_HINT = 'Ctrl+B sonra p: onayla · Ctrl+B sonra P: reddet';
+export const RETRO_HINT = 'coban retro liste · coban retro karar <n> evet|hayir';
 export const GATE_HINT = 'Ctrl+B sonra g: aç, y/n ile karar ver';
 // What a human types into the orchestrator's line to mean "start/drop the plan" (case/punctuation loose).
 export function planWord(text: string): 'approve' | 'reject' | undefined {
@@ -363,6 +364,11 @@ export class Tui {
     hub.on('plan', (e: { kind: 'set' | 'approved' | 'rejected'; title: string; n: number; from: string }) => {
       if (e.kind === 'set') this.event(e.from, '◇', GOLD, `plan önerdi: ${e.title} · ${e.n} iş`, PLAN_HINT);
       else this.event('user', e.kind === 'approved' ? '◆' : '✗', e.kind === 'approved' ? MARK : DIM, `plan ${e.kind === 'approved' ? 'onaylandı' : 'reddedildi'}: ${e.title}`);
+    });
+    // weekly review proposals (src/retro.ts): decided with `coban retro karar <n> evet|hayir` (kural/config only here, not the phone)
+    hub.on('retro', (e: { kind: 'oner' | 'karar'; hafta: string; n: number | number[]; from?: string; karar?: string; by?: string }) => {
+      if (e.kind === 'oner') this.event(e.from ?? 'coban', '◇', GOLD, `retro önerisi (${e.hafta}): ${Array.isArray(e.n) ? e.n.length : 1} öneri onay bekliyor`, RETRO_HINT);
+      else this.event('user', e.karar === 'evet' ? '◆' : '✗', e.karar === 'evet' ? MARK : DIM, `retro #${e.n} ${e.karar === 'evet' ? 'onaylandı' : 'reddedildi'}${e.by && e.by !== 'mac' ? ` (${e.by})` : ''}`);
     });
     hub.on('gate', (e: { kind: 'open' | 'yes' | 'no'; seq: number; from: string; title: string; by?: string }) => {
       if (e.kind === 'open') this.event(e.from, '⛔', GATE_RED, `gate #${e.seq}: ${e.title}`, GATE_HINT);
@@ -1782,6 +1788,7 @@ export class Tui {
     let left: string;
     if (this.showBoard) hub.markBoardRead('user'); // the open panel counts as read
     const unreadBoard = hub.boardUnread('user');
+    const retro = hub.retroBekleyen?.().length ?? 0;
     if (this.planAsk && hub.plan) left = ` Planı ${this.planAsk.act === 'approve' ? 'onayla' : 'reddet'}: ${hub.plan.title} · y evet / n hayır `;
     else if (hub.confirms.length) left = ' ! ONAY GEREKİYOR · y onayla · n/esc reddet ';
     else if (this.gateView) left = ' ⛔ GATE · y onayla · n reddet · esc kapat ';
@@ -1791,6 +1798,7 @@ export class Tui {
     else if ((hub.quiesceLeftMs?.() ?? 0) > 0) left = ` uykuya hazırlanıyor (${Math.ceil(hub.quiesceLeftMs() / 1000)}s) · bir tuş iptal eder `;
     else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ${PLAN_HINT}${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else if (hub.gates.list().length) left = ` ⛔ ${hub.gates.list().length} gate onay bekliyor · ${GATE_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
+    else if (retro) left = ` RETRO: ${retro} öneri onay bekliyor · ${RETRO_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else left = ` ^b komut · ${hub.focus || '-'}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor (^b y/a/r${this.geo?.mode === 'stack' ? ', ^b i' : ''})` : ''}${unreadBoard ? `  ▤${unreadBoard} ortak kutu (^b m)` : ''} `;
     const bg = this.prefix || this.mode !== 'normal' || this.selectMode || hub.plan || this.gateView || hub.gates.list().length ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
     const right = this.notice ? ` ${this.notice} ` : '';

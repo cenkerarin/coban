@@ -415,3 +415,62 @@ test('enabled:false ise sır okunmaz', async () => {
   assert.equal(hub.posts.length, 1);
   assert.match(hub.posts[0][2], /bu makinede kapalı \(config telegram\.enabled=false\)/);
 });
+
+test('photo/document from a listed user: saved 600 under <dir>/<ad>/, posted to the orchestrator with its path', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgdosya-'));
+  const hub = new FakeHub();
+  const api = new FakeApi() as FakeApi & { fetchFile?: any };
+  const fetched: string[] = [];
+  api.fetchFile = async (id: string) => { fetched.push(id); return { path: id === 'P' ? 'photos/file_7.jpg' : 'documents/x', data: Buffer.from('veri') }; };
+  const b = new Bridge(hub, { users: [{ ad: 'sahip', chatId: CHAT }], notifyDelay: 0, fileDir: dir }, api as unknown as TgApi, () => Date.UTC(2026, 11, 24, 15, 30, 12));
+  const base = { chatId: CHAT, chatType: 'private', fromId: CHAT };
+  await b.onUpdate({ id: 41, ...base, caption: ' şuna bak ', file: { kind: 'photo', fileId: 'P', size: 10 } });
+  const want = path.join(dir, 'sahip', '20261224-153012-41.jpg');
+  assert.equal(fs.readFileSync(want, 'utf8'), 'veri');
+  assert.equal(fs.statSync(want).mode & 0o777, 0o600);
+  assert.equal(fs.statSync(path.join(dir, 'sahip')).mode & 0o777, 0o700);
+  const post = hub.calls.find((c) => c[1] === 'post')!;
+  assert.deepEqual(post[2], { to: 'orch', text: `[sahip] şuna bak (görsel: ${want})` });
+  assert.match(api.sent.at(-1)!.text, /görsel orkestratöre iletildi/);
+
+  await b.onUpdate({ id: 42, ...base, file: { kind: 'document', fileId: 'D', name: 'rapor.PDF', mime: 'application/pdf', size: 10 } });
+  assert.equal(hub.calls.filter((c) => c[1] === 'post')[1][2].text, `[sahip] (dosya: ${path.join(dir, 'sahip', '20261224-153012-42.pdf')})`);
+
+  // refused before any download: wrong type, too big, a stranger
+  const n = hub.calls.length;
+  await b.onUpdate({ id: 43, ...base, file: { kind: 'document', fileId: 'X', name: 'a.exe', mime: 'application/x-msdownload' } });
+  assert.match(api.sent.at(-1)!.text, /dosya türü alınmıyor/);
+  await b.onUpdate({ id: 44, ...base, file: { kind: 'document', fileId: 'Y', name: 'a.txt', mime: 'text/plain', size: 21 * 1024 * 1024 } });
+  assert.match(api.sent.at(-1)!.text, /çok büyük/);
+  await b.onUpdate({ id: 45, chatId: 999, chatType: 'private', fromId: 999, file: { kind: 'photo', fileId: 'Z' } });
+  assert.equal(hub.calls.length, n);
+  assert.deepEqual(fetched, ['P', 'D']);
+  assert.ok(hub.recorded.some((e) => e.id === 'telegram_rejected'));
+
+  // a failed download is told to the sender, nothing posted
+  api.fetchFile = async () => { throw new Error('telegram dosya indirme: 404'); };
+  await b.onUpdate({ id: 46, ...base, file: { kind: 'photo', fileId: 'Q' } });
+  assert.match(api.sent.at(-1)!.text, /dosya alınamadı: telegram dosya indirme: 404/);
+  assert.equal(hub.calls.length, n);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('pruneFiles removes files older than 30 days and empty user dirs', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { pruneFiles } = await import('../src/telegram.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tgdosya-'));
+  fs.mkdirSync(path.join(dir, 'a')); fs.mkdirSync(path.join(dir, 'b'));
+  const now = Date.now();
+  const old = new Date(now - 31 * 86_400_000);
+  for (const p of ['a/eski.jpg', 'b/eski.pdf']) { fs.writeFileSync(path.join(dir, p), 'x'); fs.utimesSync(path.join(dir, p), old, old); }
+  fs.writeFileSync(path.join(dir, 'a/yeni.jpg'), 'x');
+  assert.equal(pruneFiles(dir, now), 2);
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['a']);
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'a')), ['yeni.jpg']);
+  fs.rmSync(dir, { recursive: true, force: true });
+});

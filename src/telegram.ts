@@ -9,20 +9,22 @@
 // message to the user at 12000), then rendered as HTML (src/tgformat.ts: bold title, folded rest, split over 4000).
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
-import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgUpdate } from './telegram-api.ts';
+import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate } from './telegram-api.ts';
 import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { renderCost } from './usage.ts';
-import { TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
+import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import type { Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
-export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show']);
+export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show', 'retro_karar']);
 
 export function phoneAllowed(method: string, p: any): boolean {
   if (!PHONE_ALLOWED.has(method)) return false;
@@ -40,13 +42,50 @@ export type BridgeHub = EventEmitter & {
   list?(): { id: string; role: string; status: string; task?: string }[];
   record?(e: HistoryEntry): void;
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
+  retroBekleyen?(): RetroView[];   // weekly review proposals waiting for a decision (src/retro.ts)
 };
+// A retro proposal as the phone shows it. kural/config are only shown (decided at the Mac: they widen permissions or
+// touch gatePolicy); talimat/skill get buttons.
+type RetroView = { hafta: string; n: number; tur: string; baslik: string; gerekce: string; icerik: string; ad?: string; anahtar?: string };
+const RETRO_MAC = new Set(['kural', 'config']);
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
 // conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
-export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[] };
+// fileDir: where files the users send are kept (default fileDir()).
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[]; fileDir?: string };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
-type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'>;
+type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'> & Partial<Pick<TgApi, 'fetchFile'>>;
+
+// Photos and documents from the users: kept under <fileDir>/<ad>/<date>-<update id>.<ext> (dir 700, file 600),
+// removed after FILE_KEEP_DAYS. Only images, PDFs and text, up to FILE_MAX bytes (Telegram's getFile limit).
+export const FILE_MAX = 20 * 1024 * 1024;
+export const FILE_KEEP_DAYS = 30;
+export const fileDir = () => process.env.COBAN_TG_DOSYA || path.join(STATE_DIR, 'telegram-dosya');
+const FILE_TYPES = /^(image\/|text\/|application\/(pdf|json|xml)$)/i;
+const FILE_EXTS = /^(jpe?g|png|gif|webp|heic|bmp|tiff?|svg|pdf|txt|md|csv|tsv|log|json|xml|ya?ml|html?)$/i;
+const extOf = (s?: string) => { const m = /\.([A-Za-z0-9]{1,8})$/.exec(s ?? ''); return m ? m[1].toLowerCase() : ''; };
+// Photos always pass; a document by its mime type, else by its name's extension.
+const fileOk = (f: TgFile) => f.kind === 'photo' || (f.mime ? FILE_TYPES.test(f.mime) : FILE_EXTS.test(extOf(f.name)));
+const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);   // 20261224-153012
+
+// Removes files older than `days` under dir/<ad>/ (and a <ad> dir left empty). Never throws.
+export function pruneFiles(dir: string, now: number, days = FILE_KEEP_DAYS): number {
+  let n = 0;
+  let ads: string[];
+  try { ads = fs.readdirSync(dir); } catch { return 0; }
+  for (const ad of ads) {
+    const sub = path.join(dir, ad);
+    try {
+      if (!fs.lstatSync(sub).isDirectory()) continue;
+      for (const f of fs.readdirSync(sub)) {
+        const p = path.join(sub, f);
+        try { const st = fs.lstatSync(p); if (st.isFile() && now - st.mtimeMs > days * 86_400_000) { fs.unlinkSync(p); n++; } } catch {}
+      }
+      if (!fs.readdirSync(sub).length) fs.rmdirSync(sub);
+    } catch {}
+  }
+  return n;
+}
 type Group = Map<number, number>;                 // chat id → telegram message id: one notice, one copy per user
 type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
 
@@ -84,6 +123,7 @@ export class Bridge extends EventEmitter {
   private texts = new Map<string, Sent>();          // "<chat>:<message id>" → the text sent (to append the decision)
   private gateMsg = new Map<number, Group>();       // gate seq → its copies
   private planMsg = new Map<number, Group>();
+  private retroMsg = new Map<string, Group>();      // r:<hafta>:<n> → its copies
   private approvalMsg = new Map<string, Group>();   // a:<agent>:<hash of prompt key> → its copies
   // Decided from the phone (g:<seq>, p:<seq>, a:<agent>:<hash>) → by whom. Set before the hub is called, so a second
   // press of the same thing — the other user at the same moment — is answered "no longer valid — <who> approved".
@@ -101,6 +141,7 @@ export class Bridge extends EventEmitter {
   private intake?: { pause(): void; resume(): void };
   private resumeTimer?: ReturnType<typeof setTimeout>;
   private seenIds = new Set<number>();              // update ids handed on (poll restarted after a pause may repeat some)
+  private prunedAt = 0;                             // last pruneFiles (at most hourly)
   /** Last time a listed user wrote or pressed a button (ms; 0 = never). */
   lastUserActivityAt = 0;
 
@@ -204,6 +245,11 @@ export class Bridge extends EventEmitter {
       }
       this.kick();
     });
+    on('retro', (e: any) => {
+      const k = `r:${e?.hafta}:${e?.n}`;
+      if (e?.kind === 'karar' && this.retroMsg.has(k) && !this.decided.has(k)) void this.close(this.retroMsg, k, e.karar === 'evet');
+      this.kick();
+    });
     on('gate', (e: any) => {
       if (this.gateMsg.has(e?.seq) && !this.decided.has(`g:${e.seq}`)) {
         if (e.kind === 'yes' || e.kind === 'no') void this.close(this.gateMsg, e.seq, e.kind === 'yes');
@@ -272,6 +318,13 @@ export class Bridge extends EventEmitter {
       this.sent.add(`p:${pl.seq}`);
       const ids = await this.sendPlan(pl); if (!ids.size) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, ids);
     }
+    for (const r of this.hub.retroBekleyen?.() ?? []) {
+      const k = `r:${r.hafta}:${r.n}`;
+      if (this.sent.has(k)) continue;
+      this.sent.add(k);
+      const ids = await this.sendRetro(r);
+      if (!ids.size) this.sent.delete(k); else this.retroMsg.set(k, ids);
+    }
     const live = new Set<string>(), liveD = new Set<string>();
     for (const a of this.hub.approvals()) {
       if (!a.prompt) continue;
@@ -335,6 +388,13 @@ export class Bridge extends EventEmitter {
       if (id !== null) ids.set(u.chatId, id);
     }
     return ids;
+  }
+
+  private sendRetro(r: RetroView, to?: TelegramUser[]) {
+    const ek = r.tur === 'skill' && r.ad ? ` [${r.ad}]` : r.tur === 'config' && r.anahtar ? ` [${r.anahtar}]` : '';
+    const mac = RETRO_MAC.has(r.tur);
+    const body = `${r.tur}${ek}: ${r.baslik}\n${r.gerekce}\n\n${r.icerik}${mac ? `\n\n(${r.tur} önerisi yalnız Mac'ten: coban retro karar ${r.n} evet|hayir)` : ''}`;
+    return this.say({ title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body }, mac ? undefined : [[{ text: '✅ Onayla', data: `r:${r.hafta}:${r.n}:ok` }, { text: '❌ Reddet', data: `r:${r.hafta}:${r.n}:no` }]], to);
   }
 
   private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
@@ -452,7 +512,7 @@ export class Bridge extends EventEmitter {
   }
 
   async onUpdate(u: TgUpdate): Promise<void> {
-    if (u.text === undefined && !u.callback) return;
+    if (u.text === undefined && !u.callback && !u.file) return;
     const user = this.who(u);
     if (!user) {
       this.emit('rejected', { chatId: u.chatId, kind: u.callback ? 'callback' : 'message' });
@@ -466,6 +526,7 @@ export class Bridge extends EventEmitter {
     }
     this.lastUserActivityAt = this.now();
     if (u.callback) return this.onButton(user, u.callback);
+    if (u.file) return this.onFile(user, u, u.file);
     return this.onText(user, u.text!);
   }
 
@@ -497,6 +558,13 @@ export class Bridge extends EventEmitter {
         if (this.decided.has(dk) || this.hub.plan?.seq !== seq) return stale(dk);
         return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
       }
+      if (parts[0] === 'r' && parts.length === 4 && (parts[3] === 'ok' || parts[3] === 'no')) {
+        const hafta = parts[1], n = Number(parts[2]), dk = `r:${hafta}:${n}`;
+        const r = this.hub.retroBekleyen?.().find((x) => x.hafta === hafta && x.n === n);
+        if (this.decided.has(dk) || !r) return stale(dk);
+        if (RETRO_MAC.has(r.tur)) return this.reply(cb.id, `${r.tur} önerisi yalnız Mac'ten`);
+        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }));
+      }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
         const dk = `a:${id}:${hash}`;
@@ -512,6 +580,33 @@ export class Bridge extends EventEmitter {
       return this.reply(cb.id, 'bilinmeyen buton');
     } catch (e: any) {
       return this.reply(cb.id, `⚠️ ${e?.message ?? e}`);
+    }
+  }
+
+  // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)".
+  private async onFile(user: TelegramUser, u: TgUpdate, f: TgFile) {
+    const answer = (s: string) => this.sendTo(user, s);
+    const orch = this.hub.orchestratorId;
+    if (!orch) { await answer('orkestratör açık değil; dosya iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
+    if (!fileOk(f)) { await answer('⚠️ bu dosya türü alınmıyor (yalnız görsel, PDF, metin)'); return; }
+    if ((f.size ?? 0) > FILE_MAX) { await answer(`⚠️ dosya çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB)`); return; }
+    if (!this.api.fetchFile) { await answer('⚠️ dosya alınamıyor'); return; }
+    try {
+      const { path: tgPath, data } = await this.api.fetchFile(f.fileId, FILE_MAX);
+      const base = path.resolve(this.cfg.fileDir ?? fileDir());
+      const dir = path.join(base, user.ad);
+      fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+      try { fs.chmodSync(base, 0o700); fs.chmodSync(dir, 0o700); } catch {}
+      const ext = extOf(f.name) || extOf(tgPath) || (f.kind === 'photo' ? 'jpg' : 'bin');
+      const file = path.join(dir, `${stamp(this.now())}-${u.id}.${ext}`);
+      fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
+      if (this.now() - this.prunedAt > 3_600_000) { this.prunedAt = this.now(); pruneFiles(base, this.now()); }
+      const image = f.kind === 'photo' || /^image\//i.test(f.mime ?? '');
+      const caption = (u.caption ?? '').trim();
+      await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file})` });
+      await answer(`📎 ${image ? 'görsel' : 'dosya'} orkestratöre iletildi`);
+    } catch (e: any) {
+      await answer(`⚠️ dosya alınamadı: ${e?.message ?? e}`);
     }
   }
 
@@ -556,11 +651,13 @@ export class Bridge extends EventEmitter {
           const items = (ap.approvals ?? []).filter((a: any) => a.prompt);
           const gates = gs.gates ?? [];
           const pl = this.hub.plan;
-          if (!items.length && !gates.length && !pl) { await answer('bekleyen onay yok'); return; }
+          const retro = this.hub.retroBekleyen?.() ?? [];
+          if (!items.length && !gates.length && !pl && !retro.length) { await answer('bekleyen onay yok'); return; }
           // the asker's fresh copy joins that notice's copies: a decision edits it like the others
           const join = <K>(map: Map<K, Group>, key: K, ids: Group) => { for (const [c, id] of ids) { const g = map.get(key) ?? new Map(); g.set(c, id); map.set(key, g); } };
           for (const g of gates) join(this.gateMsg, g.seq, await this.sendGate(g, [user]));
           if (pl) join(this.planMsg, pl.seq, await this.sendPlan(pl, [user]));
+          for (const r of retro) join(this.retroMsg, `r:${r.hafta}:${r.n}`, await this.sendRetro(r, [user]));
           for (const a of items) join(this.approvalMsg, `a:${a.id}:${keyHash(a.prompt.key)}`, await this.sendApproval(a, [user]));
           return;
         }

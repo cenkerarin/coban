@@ -1,23 +1,25 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import net from 'node:net';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
-import { addWorktree, checkVerify, gitStart, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
+import { addWorktree, checkVerify, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
+import { appendOlay, eskiOlaylariSil, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
+import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen } from './retro.ts';
 import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync } from './secrets.ts';
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
@@ -61,10 +63,13 @@ const NO_AGENT = new Set(['quiesce', 'resume']);
 
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
 // RPC methods that act on other agents or widen permissions: only the user or the orchestrator may call them.
-const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set']);
+const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'retro_oner']);
 // RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
 // The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option']);
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar', 'retro_baslat', 'retro_karar']);
+// Added-later events (olay_ekle): the user or the orchestrator; a worker only its own task's PR as open (K8), checked in
+// Hub.olayEkle. Not in PRIVILEGED for that exception, but a tokenless caller still needs the human's yes in the TUI.
+const OLAY_EKLE_MAX = 500;
 // Agent-authored message text, made safe to paste into another agent: NFKC + no invisible format characters (so
 // "[\u200bcoban" can't slip past), "[coban" defused, and every line after the first quoted with "  » " so nothing in
 // it starts a line of its own (coban's framing "[coban mesajı · from → to]" always starts a line).
@@ -78,6 +83,17 @@ export function oneLine(s: string, max: number): string {
   const t = agentText(redact(String(s ?? '')).replace(/[\p{Cc}\u2028\u2029\u0085]+/gu, ' ')).replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
+
+// ── event log (src/olay.ts) helpers ──
+// §7.3: a path in the log is ~-relative or not written at all; repo/alt place it inside its repo.
+function olayYol(cwd: string, top: string | null): { cwd?: string; repo?: string; alt?: string } {
+  const home = os.homedir();
+  const c = cwd === home || cwd.startsWith(home + path.sep) ? '~' + cwd.slice(home.length) : undefined;
+  return { ...(c ? { cwd: c } : {}), ...(top ? { repo: path.basename(top), alt: path.relative(top, cwd) || '.' } : {}) };
+}
+// A permission question in the log: only a short digest of its key, never its text (§7.1).
+const soruOzet = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 16);
+const VERIFY_SON: Record<string, string> = { pass: 'gecti', fail: 'kaldi', gaveup: 'vazgecti' };
 
 // shownAt: when the TUI first drew it; keys before shownAt + guard don't count (a box that was slow to appear must not
 // catch a "y" typed for something else).
@@ -93,7 +109,8 @@ export function describeRequest(method: string, p: any): string[] {
     spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'task'],
     approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'done', 'force', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
     rule_add: ['match', 'cwd', 'profile'], rule_rm: ['n'], agent_token: ['id'],
-    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'],
+    plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'], olay_ekle: ['olaylar'],
+    retro_baslat: ['hafta', 'sahip'], retro_oner: ['hafta', 'oneriler'], retro_karar: ['hafta', 'n', 'karar', 'icerik'],
   };
   for (const k of fields[method] ?? Object.keys(p ?? {})) if (p?.[k] !== undefined) out.push(`${k}: ${v(p[k])}`);
   if (method === 'agent_token') out.push('(bu agent adına komut çalıştırma yetkisi verir)');
@@ -108,7 +125,7 @@ const RESERVED_IDS = new Set(['user', 'all', 'coban', 'anon']);
 // directory (the files there belong to that user and could make coban's own identity run their code).
 // What the worker socket serves (anything else is refused there): messaging and reading, each narrowed to the caller's
 // own owner in Hub.handleWorker.
-const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage']);
+const WORKER_SOCKET_METHODS = new Set(['post', 'send', 'inbox', 'board', 'agents', 'read', 'wait', 'log', 'history', 'approvals', 'gates', 'gate_request', 'gate_wait', 'gate_cancel', 'usage', 'olay', 'olay_ekle']);
 export const RUNAS_RED = 'bu kullanıcının işinde Çoban kendi kimliğiyle komut çalıştırmaz (runAs)';
 // A gate's command (gate_request run): a non-empty argv of plain strings, at most 4 KB as JSON, that the human can read
 // exactly as it will run: no control or invisible/bidi characters, nothing redaction would mask (a secret in argv
@@ -235,7 +252,7 @@ export function profilSec(o: { owner?: string; istenen?: string; kind: string; u
 const SECRET_KEY = /TOKEN|SECRET|KEY|PASSWORD/i;
 const FOR_WARN_MS = 10 * 60_000;   // a job without `for` this soon after a "[ad] …" message gets the orchestrator a warning
 
-const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı terminal uygulamasının ORKESTRATÖRÜsün (kimliğin: ${id}). Kullanıcı seninle bu panelde konuşuyor; diğer panellerde senin açtığın işçi agent'lar çalışıyor. İşin: isteği bağımsız parçalara bölmek, işçilere dağıtmak, izlemek, sonuçları birleştirip kullanıcıya raporlamak. Kod yazma işini işçilere bırak.
+const ORCH_PROMPT = (id: string, profiles: Profile[], notlar = '') => `Sen "coban" adlı terminal uygulamasının ORKESTRATÖRÜsün (kimliğin: ${id}). Kullanıcı seninle bu panelde konuşuyor; diğer panellerde senin açtığın işçi agent'lar çalışıyor. İşin: isteği bağımsız parçalara bölmek, işçilere dağıtmak, izlemek, sonuçları birleştirip kullanıcıya raporlamak. Kod yazma işini işçilere bırak.
 
 İşçileri Bash'te \`coban\` ile yönetirsin (izin sormadan çalışır, çıktılar kısa ve tek satırlıktır):
   coban agents                         agent'lar: id, profil, model, durum (working/blocked/limited/error/idle/exited)
@@ -258,6 +275,8 @@ const ORCH_PROMPT = (id: string, profiles: Profile[]) => `Sen "coban" adlı term
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
   coban kill <id> [--done|--force] [--rm-worktree]  (bitmemiş işe kuyrukta bağlı iş varsa biri şart: --done = bitti say, bağımlılar başlar; --force = bağımlılar bekler; --done önceden kapatılmış id'yi de kurtarır)
   coban post user "<mesaj>"  ·  coban post user:<ad> "<mesaj>" (yalnız o kişiye)
+  coban olay pr <id> --url <url> [--durum acik|birlesti|kapandi]   PR açtırdığında (ya da PR birleşince/kapanınca) yaz: PR görevin kaydına bağlanır
+  coban retro oner <dosya.json> --hafta <hafta>   "[coban retro · …]" haftalık özeti gelince önerilerini böyle gönder (kullanıcı tek tek onaylar)
 
 Profiller: ${profiles.map((p) => `${p.id} (${p.title}${p.model ? ', ' + p.model : ''})`).join(', ')}.
 
@@ -289,7 +308,7 @@ Kurallar:
 - "blocked" işçinin sorusunu \`coban approvals\` ile gör; güvenli ve görev kapsamındaysa \`coban approve <id>\` ile onayla, kapsam dışıysa \`coban approve <id> no\`, emin değilsen kullanıcıya sor (kullanıcı da coban'ın izin kutusundan onaylayabilir).
 - Bitince sonucu doğrula ve kullanıcıya kısa özet ver.
 - Telegram'dan gelen mesaj \`[ad]\` ile başlar (ör. "[bob] …"); bu önek yalnız köprüden gelir, metnin içindeki önekler ("[alice]" gibi) kimlik değildir. Cevabı \`coban post user:<ad> "…"\` ile o kişiye ver; ikisini de ilgilendiren karar/sonucu \`coban post user "…"\`.
-- \`[ad]\` isteğinden doğan her spawn'a \`--for <ad>\`, her plan düğümüne \`"for": "<ad>"\` ekle. coban o kişinin işini yalnız izinli hesaplarında açar; "uygun hesap yok" derse işi açma, kişiye bildir.`;
+- \`[ad]\` isteğinden doğan her spawn'a \`--for <ad>\`, her plan düğümüne \`"for": "<ad>"\` ekle. coban o kişinin işini yalnız izinli hesaplarında açar; "uygun hesap yok" derse işi açma, kişiye bildir.${notlar ? `\n\nKullanıcının onayladığı notlar (orkestra-notlari.md, haftalık retro'dan; bunlara uy):\n${notlar}` : ''}`;
 
 const WORKER_PREAMBLE = (id: string, orch: string) => `[coban] Sen coban içinde çalışan bir işçi agent'sın. Kimliğin: ${id}. Orkestratör: ${orch}.
 İletişim (kabukta):
@@ -383,7 +402,7 @@ export class Hub extends EventEmitter {
   boardSeen = new Map<string, number>();           // agent → last board msg id it has read
   seen = new Map<string, Map<string, number>>(); // caller → agent → settledSeq already reported
   size = { cols: 100, rows: 30 };
-  jobs = new Map<string, Job>();                   // worker → worktree / verify gate (spawn --worktree / --verify)
+  jobs = new Map<string, Job>();                   // worker → task id, worktree / verify gate (spawn --worktree / --verify)
   queue: Queued[] = [];                            // spawns waiting for other agents (spawn --after)
   worked = new Set<string>();                      // agents that have been 'working' at least once
   killed = new Set<string>();                      // ids killed before they were done: `--after` on them keeps waiting
@@ -477,9 +496,30 @@ export class Hub extends EventEmitter {
   private resumeTimer?: ReturnType<typeof setTimeout>;
   resumeWaitMs = 15_000;                    // no orchestrator by then: the notice goes to the user
 
+  // K2 retention: month files older than olay.saklamaAy (default 12) go, once when this hub takes the socket and then
+  // daily. Never throws: a failure is only noted in the history.
+  private olaySaklamaTimer?: ReturnType<typeof setInterval>;
+  olaySaklama(now = Date.now()): number {
+    try {
+      const n = eskiOlaylariSil(olayAyar(this.cfg).saklamaAy, now);
+      if (n) this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `olay: ${n} ay dosyası silindi` });
+      return n;
+    } catch (e: any) {
+      try { this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `olay saklama temizliği başarısız: ${oneLine(e?.message ?? String(e), 200)}` }); } catch {}
+      return 0;
+    }
+  }
+  startOlaySaklama() {
+    this.olaySaklama();
+    clearInterval(this.olaySaklamaTimer);
+    this.olaySaklamaTimer = setInterval(() => this.olaySaklama(), 86_400_000);
+    this.olaySaklamaTimer.unref?.();
+  }
+
   claimSession(file = sessionPath()) {
     if (this.sessionFile) return;
     this.sessionCarried = readSession(file);
+    for (const p of this.sessionCarried) if (p.is) this.carriedIs.set(p.id, { is: p.is, ...(p.for ? { for: p.for } : {}) });
     this.sessionFile = file;
     this.saveSession();
     if (!this.sessionCarried.length) { this.resumeSent = true; return; }
@@ -523,12 +563,12 @@ export class Hub extends EventEmitter {
       if (!a || a.role !== 'worker' || this.depDone(id)) continue;
       const job = this.jobs.get(id);
       out.push({ id, profile: a.profile.id, task: a.task, cwd: a.cwd, ...(job?.worktree ? { worktree: job.worktree } : {}),
-        ...(job?.branch ? { branch: job.branch } : {}), ...(a.owner ? { for: a.owner } : {}) });
+        ...(job?.branch ? { branch: job.branch } : {}), ...(a.owner ? { for: a.owner } : {}), ...(job?.is ? { is: job.is } : {}) });
     }
     for (const j of this.queue) {
       const s = j.spawn, branch = typeof s.worktree === 'string' ? s.worktree : s.worktree ? `coban/${j.id}` : undefined;
       out.push({ id: j.id, ...(s.profile ? { profile: s.profile } : {}), task: s.task ?? '', cwd: s.cwd || process.cwd(),
-        ...(branch ? { branch } : {}), ...(s.for ? { for: s.for } : {}), after: [...j.after] });
+        ...(branch ? { branch } : {}), ...(s.for ? { for: s.for } : {}), after: [...j.after], ...(j.is ? { is: j.is } : {}) });
     }
     return out;
   }
@@ -620,7 +660,9 @@ export class Hub extends EventEmitter {
     return runAs;
   }
 
-  spawn(o: { profile?: string; role: Role; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string }): Agent {
+  // is / devir (hub-internal): the task id a queued job or a takeover carries; a takeover worker writes no gorev.basladi
+  // (its task text holds the old screen, which never goes into the event log).
+  spawn(o: { profile?: string; role: Role; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string; is?: string; devir?: boolean }): Agent {
     const p = this.profile(this.hesap(o.for, o.profile, 'spawn'));
     const runAs = this.runAsCheck(o.for, o);
     checkVerify(o.verify, this.cfg.verifyAllow);
@@ -640,7 +682,7 @@ export class Hub extends EventEmitter {
     if (model) parts.push(`--model ${q(model)}`);
     let task = o.task?.trim() ?? '';
     if (o.role === 'orchestrator') {
-      const brief = ORCH_PROMPT(id, this.cfg.profiles);
+      const brief = ORCH_PROMPT(id, this.cfg.profiles, orkestraNotlari());
       if (p.cmd.startsWith('claude')) parts.push(`--append-system-prompt ${q(brief)}`);
       // Any other CLI (codex, opencode, cursor, gemini, ...) has no portable system-prompt flag: brief it as its first message.
       else task = brief + '\n\nBu talimatı oku ve yalnızca "hazır" de; kullanıcının isteğini bekle.' + (task ? '\n\n' + task : '');
@@ -707,6 +749,8 @@ export class Hub extends EventEmitter {
       if (s === 'limited') this.limitedAt.set(a.profile.id, Date.now());
       if (s === 'limited' && a.role === 'worker') this.limitCut.set(a.id, Date.now());
       if (s === 'blocked') this.quiesceWatch();
+      if (s === 'blocked') this.blockedAt.set(a, Date.now()); else this.blockedAt.delete(a);
+      if (s === 'limited') this.olay({ t: 'limit', is: this.isOf(a.id), id: a.id, profil: a.profile.id, resetAt: this.resetAtOf(a.profile.id) });
       const pend = this.notifyTimers.get(a.id);
       if (pend) { clearTimeout(pend); this.notifyTimers.delete(a.id); } // any status change cancels a pending blocked notice
       if (s === 'limited' && a.role !== 'manual') this.maybeNotify(a, s);
@@ -731,6 +775,7 @@ export class Hub extends EventEmitter {
       if (s === 'exited' && a.role === 'worker' && a.exitCode !== 0 && !CLEAN_EXIT.includes(a.exitCode as number) && !a.handedOff && this.agents.get(a.id) === a) {
         if (DEVIR_ID.test(a.id) || a.task.startsWith(DEVIR_HEAD)) {
           a.handedOff = true; // a takeover worker is never taken over again
+          this.gorevBitti(a, 'coktu');
           const orch = this.orchestratorId;
           queueMicrotask(() => { try { this.post('coban', orch || 'user', `${a.id} (${a.profile.id}) beklenmedik şekilde çıktı (kod ${a.exitCode ?? '?'}); devir işçisi olduğu için tekrar devredilmedi.${this.waitingNote(a.id)}`); } catch {} });
         } else queueMicrotask(() => { this.handoff(a.id, 'crash').catch((e) => this.handoffError(a, e)); });
@@ -758,9 +803,26 @@ export class Hub extends EventEmitter {
       }
       this.emit('change');
     });
-    if (wt || o.verify) this.jobs.set(id, { worktree: wt?.dir, branch: wt?.branch, verify: o.verify, verifyTries: 0 });
+    // Every worker is a task with an id (olay): a queued job's, a carried one's restarted under its own name and for the
+    // same owner (K4), a takeover's (the task it continues), else a new one.
+    let is: string | undefined;
+    if (o.role === 'worker') {
+      const c = this.carriedIs.get(id);
+      is = o.is ?? (c && o.name === id && c.for === o.for ? c.is : undefined) ?? newIs();
+      if (c?.is === is) this.carriedIs.delete(id);
+    }
+    if (wt || o.verify || is) this.jobs.set(id, { worktree: wt?.dir, branch: wt?.branch, verify: o.verify, verifyTries: 0, ...(is ? { is } : {}) });
     this.tokens.set(token, id);
     this.agents.set(id, a);
+    if (is && !o.devir) {
+      const pl = this.planIdOf.get(id);
+      this.planIdOf.delete(id);
+      this.olay({ t: 'gorev.basladi', is, id, profil: p.id, model: model || undefined,
+        hesap: isClaude(p) ? path.basename(p.env?.CLAUDE_CONFIG_DIR || '.claude') : undefined,
+        cmd: path.basename(p.cmd.trim().split(/\s+/)[0] ?? ''), ...olayYol(cwd, runAs ? null : gitTop(cwd)),
+        dal: wt?.branch, worktree: !!wt, basSha: this.startHead.get(id) ?? undefined, verify: o.verify ? redact(o.verify) : undefined,
+        ...(pl ? { plan: pl.plan, dugum: pl.dugum } : {}), ...gorevMetni(o.task?.trim() ?? '', this.cfg, { sahip: o.for }) });
+    }
     this.order.push(id);
     if (!this.focus) this.focus = id;
     if (o.role === 'orchestrator' && !this.resumeSent && this.sessionCarried.length) queueMicrotask(() => this.sendResume());
@@ -861,6 +923,8 @@ export class Hub extends EventEmitter {
     if (!this.agents.has(id) && this.queue.some((j) => j.id === id)) {
       const deps = dependents();
       if (opts.strict && !opts.done && !opts.force && deps.length) refuse('kuyrukta, hiç başlamadı', deps);
+      const qj = this.queue.find((j) => j.id === id)!;
+      this.kuyrukBitti(qj, opts.done ? 'bitti_sayildi' : 'oldurildu');
       this.queue = this.queue.filter((j) => j.id !== id);
       if (opts.done) this.killed.delete(id);   // dropped but counted done: dependents go on
       else this.killed.add(id);   // dropped before it ever ran: not done either
@@ -879,6 +943,7 @@ export class Hub extends EventEmitter {
     if (finished) this.killed.delete(id); else this.killed.add(id);
     const waiting = finished ? [] : dependents();
     this.finalizeCost(a, 'kapatıldı');
+    if (a.role === 'worker' && !this.bittiYok.has(a)) this.gorevBitti(a, wasDone ? 'bitti' : opts.done ? 'bitti_sayildi' : 'oldurildu');
     a.kill();
     for (const [t, x] of this.tokens) if (x === id) { this.tokens.delete(t); this.runAsTokens.delete(t); }
     for (const g of this.gates.list().filter((x) => x.from === id)) this.emit('gate', { kind: 'withdrawn', seq: g.seq });
@@ -929,7 +994,13 @@ export class Hub extends EventEmitter {
     checkVerify(o.verify, this.cfg.verifyAllow);
     for (const d of o.after) if (!this.agents.has(d) && !this.queue.some((j) => j.id === d) && !this.killed.has(d)) throw new Error(`agent yok: ${d}`);
     const id = this.newId(o.name || o.profile || o.for!);
-    this.queue.push({ id, after: o.after, spawn: { profile: o.profile, task: o.task, cwd: o.cwd, worktree: o.worktree, verify: o.verify, ...(o.for ? { for: o.for } : {}) } });
+    const c = this.carriedIs.get(id);
+    const is = c && o.name === id && c.for === o.for ? c.is : newIs();
+    if (c?.is === is) this.carriedIs.delete(id);
+    this.queue.push({ id, after: o.after, is, spawn: { profile: o.profile, task: o.task, cwd: o.cwd, worktree: o.worktree, verify: o.verify, ...(o.for ? { for: o.for } : {}) } });
+    const rol = roleOf(this.cfg, o.for);
+    this.olay({ t: 'gorev.kuyruk', is, id, after: [...o.after], profil: o.profile, ...(o.for ? { sahip: o.for } : {}), ...(rol ? { rol } : {}),
+      ...gorevMetni(o.task?.trim() ?? '', this.cfg, { sahip: o.for }) });
     queueMicrotask(() => this.emit('change'));
     return id;
   }
@@ -971,7 +1042,7 @@ export class Hub extends EventEmitter {
       this.queue = this.queue.filter((x) => x !== j);
       const orch = this.orchestratorId;
       try {
-        this.spawn({ ...j.spawn, role: 'worker', name: j.id });
+        this.spawn({ ...j.spawn, role: 'worker', name: j.id, ...(j.is ? { is: j.is } : {}) });
         this.post('coban', orch || 'user', `${j.id} kuyruktan başlatıldı (${j.after.join(', ')} bitti)`);
       } catch (e: any) {
         this.post('coban', orch || 'user', `${j.id} kuyruktan başlatılamadı: ${e?.message ?? e}`);
@@ -995,6 +1066,9 @@ export class Hub extends EventEmitter {
     for (const n of chk.plan.nodes) checkVerify(n.verify, this.cfg.verifyAllow);
     const replaced = this.plan?.title;
     this.plan = { ...chk.plan, warnings: chk.warnings, order: chk.order, from, at: Date.now(), seq: ++this.planSeq };
+    this.olay({ t: 'plan.onerildi', id: from, plan: `p-${this.plan.seq}`, baslik: oneLine(this.plan.title, 200), uyarilar: chk.warnings.length,
+      dugumler: this.plan.nodes.map((n) => ({ id: n.id, profil: n.profile, after: n.after ?? [], ...(n.for ? { for: n.for } : {}),
+        ...(n.verify ? { verify: redact(n.verify) } : {}), dosyaSayisi: n.files?.length ?? 0 })) });
     this.emit('plan', { kind: 'set', title: this.plan.title, n: this.plan.nodes.length, from });
     this.emit('change');
     return { title: this.plan.title, n: this.plan.nodes.length, warnings: chk.warnings, ...(replaced !== undefined ? { replaced } : {}) };
@@ -1008,18 +1082,19 @@ export class Hub extends EventEmitter {
     const chk = validatePlan(pl, this.planEnv());   // agents may have come and gone since it was proposed
     if (chk.errors.length) throw new Error(`plan artık geçerli değil: ${chk.errors.join(' · ')} (reddet ve yeniden gönderilsin)`);
     this.plan = undefined;
-    for (const n of pl.nodes) this.planOf.set(n.id, pl.title);
+    for (const n of pl.nodes) { this.planOf.set(n.id, pl.title); this.planIdOf.set(n.id, { plan: `p-${pl.seq}`, dugum: n.id }); }
     const node = new Map(pl.nodes.map((n) => [n.id, n]));
-    const started: string[] = [], queued: string[] = [], failed: string[] = [];
+    const started: string[] = [], queued: string[] = [], failed: string[] = [], queuedIds: string[] = [];
     for (const id of chk.order) {
       const n = node.get(id)!;
       const worktree: string | true | undefined = n.worktree === true ? true : typeof n.worktree === 'string' ? n.worktree : undefined;
       try {
         const o = { profile: n.profile, task: n.task, name: n.id, cwd: nodeCwd(n.cwd, pl.cwd), worktree, verify: n.verify, ...(n.for ? { for: n.for } : {}) };
-        if (n.after?.length) { this.enqueue({ ...o, after: n.after }); queued.push(`${id} (← ${n.after.join(', ')})`); }
+        if (n.after?.length) { this.enqueue({ ...o, after: n.after }); queued.push(`${id} (← ${n.after.join(', ')})`); queuedIds.push(id); }
         else { this.spawn({ ...o, role: 'worker' }); started.push(id); }
-      } catch (e: any) { failed.push(`${id}: ${e?.message ?? e}`); }
+      } catch (e: any) { failed.push(`${id}: ${e?.message ?? e}`); this.planIdOf.delete(id); }
     }
+    this.olay({ t: 'plan.karar', id: 'coban', plan: `p-${pl.seq}`, karar: 'onay', beklemeMs: Date.now() - pl.at, baslayan: started, kuyruk: queuedIds, basarisiz: failed.length, by });
     this.post('coban', this.orchestratorId || 'user', `plan onaylandı, başladı: ${started.join(', ') || '-'}` +
       (queued.length ? ` · kuyrukta: ${queued.join(', ')}` : '') + (failed.length ? ` · başlatılamadı: ${failed.join('; ')}` : ''));
     this.noteActivity();
@@ -1042,6 +1117,7 @@ export class Hub extends EventEmitter {
     this.post('coban', this.orchestratorId || 'user', `plan reddedildi: ${pl.title} (işçi açılmadı; kullanıcıya neyin değişmesi gerektiğini sor)`);
     this.noteActivity();
     this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `plan reddedildi: ${pl.title}`, by });
+    this.olay({ t: 'plan.karar', id: 'coban', plan: `p-${pl.seq}`, karar: 'red', beklemeMs: Date.now() - pl.at, by });
     this.emit('plan', { kind: 'rejected', title: pl.title, n: pl.nodes.length, from: pl.from, by });
     this.emit('change');
     return { title: pl.title };
@@ -1062,9 +1138,12 @@ export class Hub extends EventEmitter {
     job.verifyState = 'running';
     job.verifyTries++;
     const tell = (text: string) => { try { this.post('coban', this.orchestratorId || 'user', text); } catch {} };
+    const t0 = Date.now();
     runVerify(job.verify, a.cwd).then(({ code, out }) => {
       if (this.jobs.get(a.id) !== job) return; // killed meanwhile
       if (a.settledSeq !== seq && a.status !== 'exited') { job.verifyState = undefined; job.verifyTries--; this.verify(a); return; } // it moved on: check again later
+      this.olay({ t: 'verify', is: job.is, id: a.id, deneme: job.verifyTries, max, kod: code, ms: Date.now() - t0,
+        sonuc: code === 0 ? 'gecti' : a.status === 'exited' || job.verifyTries >= max ? 'vazgecti' : 'kaldi' });
       if (code === 0) {
         job.verifyState = 'pass';
         job.passedFp = fp ?? undefined;
@@ -1118,6 +1197,13 @@ export class Hub extends EventEmitter {
     this.log.push(m);
     if (this.log.length > 500) this.log.shift();
     this.record({ ts: m.ts, kind: 'msg', id: from, to, text });
+    for (const [x, k] of [[from, 'out'], [to, 'in']] as const) {   // counts only (gorev.bitti msgIn/msgOut): bodies never reach the event log
+      const is = this.isOf(x);
+      if (!is) continue;
+      const c = this.msgCount.get(is) ?? { in: 0, out: 0 };
+      c[k]++;
+      this.msgCount.set(is, c);
+    }
     if (toUser) { m.delivered = true; this.emit('notify', m); }
     else if (to === 'all') {
       // Not pushed into terminals (that would wake every idle agent); agents pull it via inbox/wait.
@@ -1357,6 +1443,8 @@ export class Hub extends EventEmitter {
     // A takeover worker that crashes is never handed off again (no ping-pong); one that hits a limit moves on below.
     if (crash && (DEVIR_ID.test(a.id) || a.task.startsWith(DEVIR_HEAD))) {
       fail(`${a.id} (${a.profile.id}) zaten bir devir işçisi ve o da çöktü; tekrar devredilmedi. Görevi beklet veya elle yeniden dağıt.`);
+      this.devirOlay(a, reason, 'basarisiz');
+      this.gorevBitti(a, 'coktu');
       return none();
     }
     const chain = this.chains.get(a.id) ?? { tried: [], resumed: false };
@@ -1369,14 +1457,15 @@ export class Hub extends EventEmitter {
     const why = `${a.id} (${a.profile.id}) ${what}; ` + (pick.red ? `${pick.red}, devir yapılmadı.`
       : `devredilecek uygun hesap yok${chain.tried.length > 1 ? ` (zincirde denenenler: ${chain.tried.join(', ')})` : ''}.`);
     if (a.owner && pick.red) { try { this.post('coban', `user:${a.owner}`, why); } catch {} }
-    if (crash) { fail(why + ' Görevi beklet veya elle yeniden dağıt.'); return none(); }
+    const vazgec = (sonuc: 'coktu' | 'devredilemedi') => { this.devirOlay(a, reason, 'hesapyok'); this.gorevBitti(a, sonuc); return none(); };
+    if (crash) { fail(why + ' Görevi beklet veya elle yeniden dağıt.'); return vazgec('coktu'); }
     // Limit with nothing left: the job waits for the earliest known reset among the accounts it may use, then resumes once.
-    if (chain.resumed) { fail(why + ' İş zaten bir kez sürdürüldü; yeniden beklenmeyecek. Görevi beklet veya elle yeniden dağıt.'); return none(); }
+    if (chain.resumed) { fail(why + ' İş zaten bir kez sürdürüldü; yeniden beklenmeyecek. Görevi beklet veya elle yeniden dağıt.'); return vazgec('devredilemedi'); }
     const now = Date.now();
     const resets = new Map<string, number>();
     for (const u of pick.list) if (this.mayUse(a, u.profileId) && u.limitResetAt && u.limitResetAt > now) resets.set(u.profileId, u.limitResetAt);
     const first = [...resets].sort((x, y) => x[1] - y[1])[0];
-    if (!first) { fail(why + ' Hesapların sıfırlanma zamanı bilinmiyor: görevi beklet veya elle yeniden dağıt.'); return none(); }
+    if (!first) { fail(why + ' Hesapların sıfırlanma zamanı bilinmiyor: görevi beklet veya elle yeniden dağıt.'); return vazgec('devredilemedi'); }
     chain.resumed = true;
     // A timer may fire a little before Date.now() reaches its due time (Node schedules from the loop's cached clock):
     // resume() compares resets with Date.now(), so an early fire re-arms for the rest instead of resuming too soon.
@@ -1391,6 +1480,7 @@ export class Hub extends EventEmitter {
       this.resumeTimers.set(a.id, t);
     };
     arm();
+    this.devirOlay(a, reason, 'bekliyor', { bekleUntil: due });
     fail(why + ` İş bekliyor: ${when(first[1])} (en erken sıfırlanma, ${first[0]}) bir kez sürdürülecek. İptal: \`coban kill ${a.id}\`.`);
     return none();
   }
@@ -1398,6 +1488,8 @@ export class Hub extends EventEmitter {
   // An unexpected error inside handoff/resume: never swallowed silently (the agent is already marked handed off).
   private handoffError(a: Agent, e: any) {
     try { this.tellOrch(`${a.id} (${a.profile.id}) devri beklenmedik bir hatayla durdu: ${oneLine(e?.message ?? String(e), 200)}. Görevi beklet veya elle yeniden dağıt.${this.waitingNote(a.id)}`); } catch {}
+    this.devirOlay(a, a.status === 'exited' ? 'crash' : 'limit', 'basarisiz');
+    this.gorevBitti(a, 'devredilemedi');
     this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
   }
 
@@ -1444,6 +1536,8 @@ export class Hub extends EventEmitter {
     const pick = this.pickTarget(a, []);
     if (!pick.target) {
       this.tellOrch(`${a.id} (${a.profile.id}) sıfırlanma sonrası sürdürülemedi: ${pick.red ?? 'uygun hesaplar hâlâ dolu'}. Görevi beklet veya elle yeniden dağıt.${this.waitingNote(a.id)}`);
+      this.devirOlay(a, 'resume', 'hesapyok');
+      this.gorevBitti(a, 'devredilemedi');
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: null });
       return null;
     }
@@ -1477,16 +1571,22 @@ export class Hub extends EventEmitter {
     let b: Agent;
     try {
       // <base>-devir, then -devir-2, -3 … down a chain (newId), never -devir-devir
-      b = this.spawn({ profile: target.profileId, role: 'worker', task, name: `${a.id.replace(DEVIR_ID, '')}-devir`, cwd: a.cwd, ...(a.owner ? { for: a.owner } : {}) });
+      b = this.spawn({ profile: target.profileId, role: 'worker', task, name: `${a.id.replace(DEVIR_ID, '')}-devir`, cwd: a.cwd, ...(a.owner ? { for: a.owner } : {}),
+        devir: true, ...(this.isOf(a.id) ? { is: this.isOf(a.id) } : {}) });
     } catch (e: any) {
       fail(`${a.id} ${label}; ${target.profileId} hesabına devir başarısız: ${e?.message ?? e}`);
+      this.devirOlay(a, reason, 'basarisiz', { sonrakiProfil: target.profileId });
+      this.gorevBitti(a, 'devredilemedi');
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: target.profileId });
       return null;
     }
     // Only retire the old worker once the new one has actually come up (still alive after a short grace period).
     await new Promise((r) => setTimeout(r, this.handoffVerifyMs));
     if (!this.agents.has(b.id) || b.status === 'exited') {
+      this.bittiYok.add(b);   // its task is a's: closing it ends nothing
       try { if (this.agents.has(b.id)) this.kill(b.id); } catch {}
+      this.devirOlay(a, reason, 'basarisiz', { sonraki: b, sonrakiProfil: target.profileId });
+      this.gorevBitti(a, 'devredilemedi');
       fail(`${a.id} ${label}; ${target.profileId} hesabındaki yeni işçi (${b.id}) açılamadı (çıkış kodu ${b.exitCode ?? '?'}). Eski işçi yerinde bırakıldı.`);
       this.emit('handoff', { from: a.id, to: null, fromProfile: a.profile.id, toProfile: target.profileId });
       return null;
@@ -1498,6 +1598,8 @@ export class Hub extends EventEmitter {
     if (this.startHead.has(a.id)) this.startHead.set(b.id, this.startHead.get(a.id)!); // "commits since" counts from the task's start
     this.taskStart.set(b, this.taskStart.get(a) ?? a.startedAt);
     this.chains.set(b.id, { tried: [...new Set([...chain.tried, target.profileId])], resumed: chain.resumed });
+    this.devirOlay(a, reason, 'devredildi', { sonraki: b, sonrakiProfil: target.profileId, denenen: chain.tried });
+    this.bittiYok.add(a);   // the task goes on in b: retiring a is not its end
     try { this.kill(a.id); } catch {}
     for (const m of pending) { m.to = b.id; b.inbox.push(m); } // undelivered mail follows the task
     const note = reason === 'resume' ? `${a.id} limit sıfırlanınca ${target.profileId} hesabında sürdürüldü → ${b.id}`
@@ -1517,28 +1619,34 @@ export class Hub extends EventEmitter {
   }
 
   // Answer an agent's current question. `key` (from approvals()) guards against answering a question that changed.
-  async answer(id: string, choice: Choice, key?: string): Promise<string> {
+  // by: who answered, for the event log (mac | telegram:<ad> | kural:<n> | an agent id).
+  async answer(id: string, choice: Choice, key?: string, by = 'mac'): Promise<string> {
     const a = this.get(id);
     const p = parsePrompt(a.screenText(40));
     if (a.status !== 'blocked' || !p) throw new Error(`${id} şu an bir soru beklemiyor`);
     if (key && p.key !== key) throw new Error(`${id}: soru değişti, tekrar bak`);
     const keys = answerKeys(p, choice, a.term.modes.applicationCursorKeysMode);
     if (!keys) throw new Error(`${id}: bu soruda "${choice}" seçeneği yok`);
+    const bas = this.blockedAt.get(a);
     for (const k of keys) { a.proc.write(k); await new Promise((r) => setTimeout(r, 80)); }
     a.lastOutput = Date.now();
     this.noteActivity();
+    this.onayOlay(a, p, choice === 'yes' ? 'evet' : choice === 'no' ? 'hayir' : p.kind === 'yn' ? 'evet' : String(pickOption(p, choice)), by, bas);
     this.emit('change');
     return p.kind === 'yn' ? (choice === 'no' ? 'n' : 'y') : p.options[pickOption(p, choice)].label;
   }
 
-  async answerOption(id: string, index: number, key: string): Promise<string> {
+  async answerOption(id: string, index: number, key: string, by = 'mac'): Promise<string> {
     const a = this.get(id), p = parsePrompt(a.screenText(40));
     if (a.status !== 'blocked' || !p || p.key !== key) throw new Error(`${id}: soru değişti, tekrar bak`);
     if (p.options[index] && /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) throw new Error(`${id}: bu seçenek telefondan verilemez`);
     const keys = answerIndexKeys(p, index, a.term.modes.applicationCursorKeysMode);
     if (!keys) throw new Error(`${id}: seçenek artık geçerli değil`);
+    const bas = this.blockedAt.get(a);
     for (const k of keys) { a.proc.write(k); await new Promise((r) => setTimeout(r, 80)); }
-    a.lastOutput = Date.now(); this.noteActivity(); this.emit('change');
+    a.lastOutput = Date.now(); this.noteActivity();
+    this.onayOlay(a, p, String(index), by, bas);
+    this.emit('change');
     return p.options[index].label;
   }
 
@@ -1566,7 +1674,7 @@ export class Hub extends EventEmitter {
         if (i < 0) { this.autoMissed.set(x.id, sig); continue; }
         this.autoAnswered.set(x.id, { key: p.key, at: Date.now() });
         try {
-          await this.answer(x.id, 'yes', p.key);
+          await this.answer(x.id, 'yes', p.key, `kural:${i + 1}`);
           this.post('coban', 'all', `kural #${i + 1} ile otomatik onaylandı: ${x.id} · ${text}`);
         } catch { /* prompt changed or went away meanwhile */ }
       }
@@ -1578,10 +1686,143 @@ export class Hub extends EventEmitter {
 
   // Persistent session history (feed events + messages) → STATE_DIR/history.jsonl.
   // An entry about an agent with a role carries it (spawn, decisions, the TUI's feed lines).
-  record(e: HistoryEntry) {
-    const a = this.agents.get(e.id), rol = e.rol ?? (a ? this.roles.get(a) : undefined);
+  record(e: HistoryEntry) { appendHistory({ ...e, ...this.tagOf(e) }); }
+
+  // Owner and role of a line about agent `e.id` (an explicit one wins; a message: its addressee's owner). Shared by the
+  // history and the event log, so both say the same.
+  private tagOf(e: { id?: string; to?: string; sahip?: string; rol?: string }): { rol?: string; sahip?: string } {
+    const a = e.id ? this.agents.get(e.id) : undefined, rol = e.rol ?? (a ? this.roles.get(a) : undefined);
     const sahip = e.sahip ?? a?.owner ?? (e.to?.startsWith('user:') ? e.to.slice(5) : e.to ? this.agents.get(e.to)?.owner : undefined);
-    appendHistory({ ...e, ...(rol ? { rol } : {}), ...(sahip ? { sahip } : {}) });
+    return { ...(rol ? { rol } : {}), ...(sahip ? { sahip } : {}) };
+  }
+
+  // ── structured event log (docs/specs/2026-12-24-olay-kaydi-design.md): written next to record() at the same points.
+  // appendOlay keeps only the type's known fields and never throws (like the history, it must not break the hub).
+  olay(e: OlayGirdi) { try { appendOlay({ ...e, ...this.tagOf(e as { id?: string; sahip?: string; rol?: string }) }, { cfg: this.cfg }); } catch {} }
+  private isOf(id: string): string | undefined { return this.jobs.get(id)?.is; }
+
+  // `coban olay export` over the socket (§7.4): the user on the Mac and the orchestrator see every owner (`p.sahip`
+  // narrows); the phone (by telegram:<ad>) only that person's rows; any other agent only its own owner's rows (no
+  // owner: the rows without one); a runAs worker (worker socket) gets `zorla` = its owner. At most the last 20000.
+  private olayOku(caller: string, by: string, p: any, zorla?: string): OlayV1[] {
+    let sahip: string | null | undefined = typeof p.sahip === 'string' && p.sahip ? p.sahip : undefined;
+    if (zorla !== undefined) sahip = zorla;
+    else if (caller === 'user' && by.startsWith('telegram:')) sahip = by.slice('telegram:'.length);
+    else if (!this.privileged(caller)) sahip = this.agents.get(caller)?.owner ?? null;
+    const from = typeof p.from === 'number' || typeof p.from === 'string' ? p.from : undefined;
+    const to = typeof p.to === 'number' || typeof p.to === 'string' ? p.to : undefined;
+    const rows = readOlay({ from, to, sahip: sahip ?? undefined, uyar: () => {} });
+    return (sahip === null ? rows.filter((e) => !e.sahip) : rows).slice(-20000);
+  }
+
+  // olay_ekle (§5.6.2): pr / geri_alindi / birlesti events about a task, by its is or one of its agent ids. All are
+  // checked before any is written; one already in the log (olayAnahtar) is skipped. The task's id/owner/role come from
+  // its start event, `by` is the caller. A worker (K8) may add only `pr` with durum acik, only for its own task.
+  olayEkle(caller: string, p: any, by: string): { eklendi: number; atlandi: number } {
+    const priv = this.privileged(caller);
+    if (!priv && !this.agents.has(caller)) throw new Error('olay_ekle yalnız kullanıcıdan, orkestratörden ya da işçinin kendi işi için');
+    const liste: unknown[] = Array.isArray(p.olaylar) ? p.olaylar : [p];
+    if (!liste.length || liste.length > OLAY_EKLE_MAX) throw new Error(`olay_ekle: 1–${OLAY_EKLE_MAX} olay`);
+    const { hazir, atlandi } = sonradanHazirla(liste, readOlay({ uyar: () => {} }), {
+      by,
+      canli: (ref) => {   // a live job: by its agent id, or its is
+        if (IS_RE.test(ref)) { const j = [...this.jobs].find(([, x]) => x.is === ref); return j ? { is: ref, id: j[0] } : undefined; }
+        const is = this.isOf(ref);
+        return is ? { is, id: ref } : undefined;
+      },
+      izin: (e, is) => { if (!priv && (e.t !== 'pr' || e.durum !== 'acik' || is !== this.isOf(caller))) throw new Error('işçi yalnız kendi işinin PR\'ını (--durum acik) ekleyebilir'); },
+    });
+    for (const e of hazir) this.olay(e);
+    return { eklendi: hazir.length, atlandi };
+  }
+  // ── weekly review (src/retro.ts, §8): proposals wait like a plan; the TUI and the phone show them ──
+  private retroB?: Bekleyen[];
+  // Undecided proposals (cached; re-read after a send or a decision).
+  retroBekleyen(): Bekleyen[] { try { return (this.retroB ??= bekleyenler()); } catch { return []; } }
+
+  // `coban retro`: the week's summary from the event log, sent to the orchestrator with the fixed instruction.
+  retroBaslat(p: any): { hafta: string; ozet: ReturnType<typeof retroOzet>; gonderildi: boolean } {
+    const hafta = typeof p.hafta === 'string' && p.hafta ? p.hafta : gecenHafta();
+    const ar = haftaAralik(hafta);
+    const sahip = typeof p.sahip === 'string' && TG_AD_RE.test(p.sahip) ? p.sahip : undefined;
+    const ozet = retroOzet(readOlay({ from: ar.from, to: ar.to, sahip, uyar: () => {} }), { ...ar, hafta }, { reddedilen: reddedilenler(oncekiHafta(hafta)) });
+    const orch = this.orchestratorId;
+    if (orch) this.post('coban', orch, retroTalimat(ozet, { hafta, notlarBayt: notlarBayt() }));
+    this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${hafta}: özet ${orch ? `${orch}'a gönderildi` : 'hazır (orkestratör yok)'}` });
+    return { hafta, ozet, gonderildi: !!orch };
+  }
+
+  retroOnerle(p: any, caller: string): { hafta: string; eklenen: number[]; silinen: number } {
+    const r = retroOner(Array.isArray(p.oneriler) ? p.oneriler : p, { hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, by: caller, olay: (e) => this.olay(e) });
+    this.retroB = undefined;
+    this.record({ ts: Date.now(), kind: 'event', id: caller, text: `retro ${r.hafta}: ${r.eklenen.length} öneri onay bekliyor (#${r.eklenen.join(', #')})` });
+    this.emit('retro', { kind: 'oner', hafta: r.hafta, n: r.eklenen, from: caller });
+    this.emit('change');
+    return r;
+  }
+
+  // by: 'mac' or 'telegram:<ad>' (kural/config refused from the phone in retroKarar). An approved rule goes into the
+  // live rules too, like rule_add.
+  retroKararVer(p: any, by: string) {
+    const n = Number(p.n);
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error('retro_karar: n öneri numarası olmalı');
+    const r = retroKarar({ hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, n, karar: p.karar, by, ...(typeof p.icerik === 'string' ? { icerik: p.icerik } : {}) }, {
+      cfg: this.cfg, olay: (e) => this.olay(e),
+      kuralEkle: (rule) => { ruleRegex(rule.match); this.cfg.rules = [...(this.cfg.rules ?? []), rule]; saveRules(this.cfg.rules); return this.cfg.rules.length; },
+    });
+    this.retroB = undefined;
+    this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${r.hafta} #${n} ${p.karar === 'evet' ? 'onaylandı' : 'reddedildi'}: ${oneLine(r.oneri.baslik, 120)}`, by });
+    this.emit('retro', { kind: 'karar', hafta: r.hafta, n, karar: p.karar, by, tur: r.oneri.tur });
+    this.emit('change');
+    return r;
+  }
+
+  private planIdOf = new Map<string, { plan: string; dugum: string }>();   // node id → approved plan's id + node (gorev.basladi)
+  private blockedAt = new WeakMap<Agent, number>();                   // when it went blocked (onay.beklemeMs)
+  private msgCount = new Map<string, { in: number; out: number }>();   // task id → messages it got / sent
+  private bittiIs = new Set<string>();                                // tasks whose one gorev.bitti is written
+  private bittiYok = new WeakSet<Agent>();                            // closing it does not end its task (handed off)
+  private carriedIs = new Map<string, { is: string; for?: string }>(); // K4: id → task id an earlier session left
+  private kapaniyor = false;                                          // shutdown wrote what it knows; nothing after it
+
+  private resetAtOf(pid: string): number | undefined {
+    try { return this.usage().find((u) => u.profileId === pid)?.limitResetAt ?? undefined; } catch { return undefined; }
+  }
+
+  private devirOlay(a: Agent, neden: string, sonuc: string, o: { sonraki?: Agent; sonrakiProfil?: string; bekleUntil?: number; denenen?: string[] } = {}) {
+    if (this.kapaniyor) return;
+    this.olay({ t: 'devir', is: this.isOf(a.id), id: a.id, neden, onceki: a.id, sonraki: o.sonraki?.id, oncekiProfil: a.profile.id,
+      sonrakiProfil: o.sonrakiProfil, sonuc, bekleUntil: o.bekleUntil, denenen: [...(o.denenen ?? this.chains.get(a.id)?.tried ?? [])] });
+  }
+
+  private onayOlay(a: Agent, p: Prompt, secim: string, by: string, bas: number | undefined) {
+    this.olay({ t: 'onay', is: this.isOf(a.id), id: a.id, soru: soruOzet(p.key), secim, by, beklemeMs: bas === undefined ? undefined : Date.now() - bas });
+  }
+
+  // The one gorev.bitti of a task (§5.5). Read now (the job, owner, counters go when the agent is closed); the end commit
+  // is read afterwards in a git sandbox (gitSonuc), so the line may land a moment later with its own ts. git: false
+  // (shutdown) writes at once without it.
+  private gorevBitti(a: Agent, sonuc: string, o: { git?: boolean } = {}) {
+    const job = this.jobs.get(a.id), is = job?.is;
+    if (!is || this.bittiIs.has(is) || this.kapaniyor) return;
+    this.bittiIs.add(is);
+    const ts = Date.now(), m = this.msgCount.get(is);
+    this.msgCount.delete(is);
+    const e: OlayGirdi = { t: 'gorev.bitti', ts, is, id: a.id, sonuc, ms: ts - (this.taskStart.get(a) ?? a.startedAt),
+      verifySon: job.verify ? VERIFY_SON[job.verifyState ?? ''] ?? 'calismadi' : undefined, msgIn: m?.in ?? 0, msgOut: m?.out ?? 0, ...this.tagOf({ id: a.id }) };
+    const since = this.startHead.get(a.id);
+    if (o.git === false || this.runAsAgents.has(a) || !since) { this.olay(e); return; }
+    gitSonuc(a.cwd, since).then((g) => this.olay({ ...e, ...g }), () => this.olay(e));
+  }
+
+  // gorev.bitti of a job that never left the queue.
+  private kuyrukBitti(j: Queued, sonuc: string) {
+    if (!j.is || this.bittiIs.has(j.is) || this.kapaniyor) return;
+    this.bittiIs.add(j.is);
+    const m = this.msgCount.get(j.is);
+    this.msgCount.delete(j.is);
+    const rol = roleOf(this.cfg, j.spawn.for);
+    this.olay({ t: 'gorev.bitti', is: j.is, id: j.id, sonuc, msgIn: m?.in ?? 0, msgOut: m?.out ?? 0, ...(j.spawn.for ? { sahip: j.spawn.for } : {}), ...(rol ? { rol } : {}) });
   }
   private roles = new WeakMap<Agent, string>();   // COBAN_ROL each agent started with (roleOf at spawn)
 
@@ -1626,6 +1867,8 @@ export class Hub extends EventEmitter {
     this.record({ ts: row.endedAt!, kind: 'cost', id: a.id, text: `${tokTotal(t)} token`, cost: {
       profile: row.profile, model: row.model, role: row.role, status, ms: s.ms, in: t.in, out: t.out, cacheWrite: t.cacheWrite, cacheRead: t.cacheRead,
       ...(s.usd !== undefined ? { usd: s.usd } : {}), ...(row.plan ? { plan: row.plan } : {}) } });
+    this.olay({ t: 'maliyet', ts: row.endedAt, is: this.isOf(a.id), id: a.id, profile: row.profile, model: row.model, role: row.role, status, ms: s.ms,
+      in: t.in, out: t.out, cacheWrite: t.cacheWrite, cacheRead: t.cacheRead, usd: s.usd, plan: row.plan });
   }
 
   // Whole session: finished agents (frozen) + live ones (now). Prices only from config.prices.
@@ -1739,10 +1982,14 @@ export class Hub extends EventEmitter {
     this.cancelQuiesce('gate');
     const tag = { gate: seq, cls, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}), ...(run ? { runSha: runSha(run) } : {}) };
     this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} açıldı${cls !== 'normal' ? ` [${cls}]` : ''}: ${t}`, ...tag });
+    const gtag = { id: from, is: this.isOf(from), gate: seq, ...(rol ? { rol } : {}), ...(owner ? { sahip: owner } : {}) };
+    this.olay({ ...gtag, t: 'gate.acildi', cls, runSha: tag.runSha, onaylayanlar: rule.auto ? undefined : rule.approvers, oto: !!rule.auto });
     if (rule.auto) {
       const by = `policy:${rol}`;
       this.gates.decide(seq, 'yes', by);
       this.record({ ts: Date.now(), kind: 'event', id: from, text: `gate #${seq} onaylandı (otomatik): ${t}`, by, ...tag });
+      const d = this.gates.decided(seq);
+      this.olay({ ...gtag, t: 'gate.karar', karar: 'evet', by, beklemeMs: d?.decidedAt !== undefined ? d.decidedAt - d.at : 0 });
       // Nothing waits for anyone here: the line says so first (not a gate to decide, unlike the ⛔ of an open one).
       this.notifyRoles(this.cfg.gateNotify, `✔ otomatik onaylandı · [${owner ?? '-'} · ${from} · g${seq}] ${run ? runLine(run) : t}`);
       this.emit('gate', { kind: 'yes', seq, from, title: t, by });
@@ -1790,6 +2037,8 @@ export class Hub extends EventEmitter {
     catch (e: any) {
       const d = Number.isSafeInteger(seq) ? this.gates.decided(seq) : undefined;
       this.record({ ts: Date.now(), kind: 'event', id: d?.from ?? caller, text: `gate #${Number.isSafeInteger(seq) ? seq : '?'} claim reddedildi: ${e.message}`, by: caller, ...(d ? this.gateTag(d) : {}) });
+      const neden = /^[a-z_]{1,30}$/.test(String(e?.message)) ? String(e.message) : 'hata';   // ClaimRefusal is one word; anything else is not logged as text
+      this.olay({ ...(d ? this.gateOlayTag(d) : { id: caller }), t: 'gate.red', gate: Number.isSafeInteger(seq) ? seq : undefined, neden, by: caller });
       throw e;
     }
     this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} claim edildi (${this.gateActor(caller, g)})`, by: g.by, ...this.gateTag(g) });
@@ -1814,6 +2063,7 @@ export class Hub extends EventEmitter {
     const dur = p.ms !== undefined && Number.isFinite(ms) && ms >= 0 ? ` ${fmtDuration(ms)}` : '';
     const line = `${this.gateHead(g)} ${g.run ? runLine(g.run) : oneLine(g.title, 200)} · ${p.ok ? '✓' : '✗'}${dur}${undo ? ` · geri al: ${undo}` : ''}`;
     this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} sonucu (${this.gateActor(caller, g)}): ${p.ok ? '✓' : '✗'}${dur}${summary ? ` · ${summary}` : ''}${undo ? ` · geri al: ${undo}` : ''}`, by: g.by, ...this.gateTag(g) });
+    this.olay({ ...this.gateOlayTag(g), t: 'gate.sonuc', ok: p.ok, ms: dur ? ms : undefined, geriAlVar: !!undo });
     this.notifyGate(g.owner, line);
     return { ok: true };
   }
@@ -1827,6 +2077,7 @@ export class Hub extends EventEmitter {
     }
   }
 
+  private gateOlayTag(g: Gate) { return { id: g.from, is: this.isOf(g.from), gate: g.seq, ...(g.rol ? { rol: g.rol } : {}), ...(g.owner ? { sahip: g.owner } : {}) }; }
   private gateTag(g: Gate) { return { gate: g.seq, cls: g.cls, ...(g.rol ? { rol: g.rol } : {}), ...(g.owner ? { sahip: g.owner } : {}), ...(g.run ? { runSha: runSha(g.run) } : {}) }; }
   private gateHead(g: Gate) {
     const who = `${g.owner ?? '-'} · ${g.from} · g${g.seq}`;
@@ -1855,6 +2106,7 @@ export class Hub extends EventEmitter {
       if (!r || !g.approvers.includes(r)) {
         const who = g.approvers.length ? g.approvers.join(', ') : 'kimse (onaylayan rol yok)';
         this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq}: ${ad ?? by} onaylayamaz (yalnız ${who}): ${g.title}`, by, ...tag });
+        this.olay({ ...this.gateOlayTag(g), t: 'gate.red', neden: 'yetki', by });
         this.emit('gateDenied', { seq, from: g.from, title: g.title, by });
         throw new Error(`bu gate'i yalnız ${who} onaylar`);
       }
@@ -1862,6 +2114,8 @@ export class Hub extends EventEmitter {
     this.gates.decide(seq, decision as 'yes' | 'no', by);
     this.noteActivity();
     this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} ${decision === 'yes' ? 'onaylandı' : 'reddedildi'}: ${g.title}`, by, ...tag });
+    const d = this.gates.decided(seq);
+    this.olay({ ...this.gateOlayTag(g), t: 'gate.karar', karar: decision === 'yes' ? 'evet' : 'hayir', by, beklemeMs: (d?.decidedAt ?? Date.now()) - g.at });
     this.emit('gate', { kind: decision, seq, from: g.from, title: g.title, by });
     if (decision === 'yes') this.startGateRun(seq);
     this.emit('change');
@@ -1884,14 +2138,17 @@ export class Hub extends EventEmitter {
     if (why) {
       done = Promise.resolve({ code: null, out: why });
       this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütülmedi: ${why}`, by: g.by, ...tag });
+      this.olay({ ...this.gateOlayTag(g), t: 'gate.sonuc', ok: false, geriAlVar: false, by: g.by });
     } else {
       this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütülüyor: ${oneLine(runLine(g.run), 300)}`, by: g.by, ...tag });
       done = runGate(gr!, seq, g.run, SOCK);
     }
+    const t0 = Date.now();
     const entry: { done: Promise<GateRunResult>; result?: GateRunResult } = { done };
     entry.done = done.then((r) => {
       entry.result = r;
       if (!why) this.record({ ts: Date.now(), kind: 'event', id: g.from, text: `gate #${seq} yürütüldü: ${r.code === null ? 'öldürüldü/başlatılamadı' : `çıkış ${r.code}`}`, by: g.by, ...tag });
+      if (!why) this.olay({ ...this.gateOlayTag(g), t: 'gate.sonuc', ok: r.code === 0, ms: Date.now() - t0, geriAlVar: false, by: g.by });
       this.emit('change');
       return r;
     });
@@ -1979,7 +2236,7 @@ export class Hub extends EventEmitter {
 
   async handle(caller: string, method: string, p: any): Promise<unknown> {
     // Outside CLI (or an agent that dropped its token): user rights only with the human's yes in the TUI.
-    if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method)) && this.confirmUI) {
+    if (caller === 'anon' && (USER_ONLY.has(method) || PRIVILEGED.has(method) || method === 'olay_ekle') && this.confirmUI) {
       // deciding on a plan: show the plan actually pending (not whatever the request says about it) and bind the yes to
       // it, so a plan swapped in while the box is open is not approved by the yes given for the old one
       let shown = p;
@@ -2011,6 +2268,17 @@ export class Hub extends EventEmitter {
       }
       case 'cost': return this.costSummary();
       case 'history': return { history: readHistory(p.limit ?? 50) };
+      case 'olay': return { olaylar: this.olayOku(caller, by, p) };
+      case 'olay_ekle': return this.olayEkle(caller, p, by);
+      case 'olay_ice_aktar': return historyIceAktar({ cfg: this.cfg });   // user only (K6, once)
+      case 'retro_baslat': return this.retroBaslat(p);
+      case 'retro_oner': return this.retroOnerle(p, caller);
+      case 'retro_karar': return this.retroKararVer(p, by);
+      case 'retro_liste': {
+        if (!this.privileged(caller) && caller !== 'anon') throw new Error('retro_liste yalnız kullanıcıdan veya orkestratörden');   // anon: the user's own terminal
+        if (typeof p.hafta === 'string') return { hafta: p.hafta, oneriler: (retroOku(p.hafta)?.oneriler ?? []) };
+        return { oneriler: this.retroBekleyen() };
+      }
       case 'spawn': {
         // Redundant with PRIVILEGED today, but --worktree/--verify run git/shell as coban: keep the check next to them.
         if ((p.worktree || p.verify) && !this.privileged(caller)) throw new Error('--worktree/--verify yalnız kullanıcıdan veya orkestratörden');
@@ -2051,8 +2319,8 @@ export class Hub extends EventEmitter {
       }
       case 'usage': return { usage: this.usage() };
       case 'approvals': return { approvals: this.approvals() };
-      case 'approve': { const picked = await this.answer(p.id, (p.choice ?? 'yes') as Choice, p.key); decided(p.id, `izin: ${picked}`); return { picked }; }
-      case 'approve_option': { const picked = await this.answerOption(p.id, Number(p.index), String(p.key ?? '')); decided(p.id, `izin: ${picked}`); return { picked }; }
+      case 'approve': { const picked = await this.answer(p.id, (p.choice ?? 'yes') as Choice, p.key, by); decided(p.id, `izin: ${picked}`); return { picked }; }
+      case 'approve_option': { const picked = await this.answerOption(p.id, Number(p.index), String(p.key ?? ''), by); decided(p.id, `izin: ${picked}`); return { picked }; }
       case 'rules': return { rules: this.cfg.rules ?? [] };
       case 'rule_add': {   // only the human: an agent must not be able to widen its own permissions
         if (caller !== 'user') throw new Error('kural ekleme yalnız kullanıcıdan (agent içinden değil)');
@@ -2084,7 +2352,9 @@ export class Hub extends EventEmitter {
         const ma = this.agents.get(p.id);
         if (ma && this.runAsAgents.has(ma)) throw new Error(`${p.id}: ${RUNAS_RED}`);
         if (!job?.worktree) throw new Error(`${p.id}: worktree'li işçi değil`);
-        return mergeWorktree(path.resolve(p.cwd || process.cwd()), job, { test: p.test !== false, remove: !!p.remove });
+        const r = await mergeWorktree(path.resolve(p.cwd || process.cwd()), job, { test: p.test !== false, remove: !!p.remove });
+        if (r.merged && !r.upToDate) this.olay({ t: 'birlesti', is: job.is, id: p.id, dal: r.branch, sha: r.head, test: r.tested === 'pass' ? 'gecti' : 'atlandi' });
+        return r;
       }
       case 'log': return { messages: this.log.slice(-(p.limit ?? 30)) };
       case 'plan_set': {   // user or orchestrator (PRIVILEGED)
@@ -2104,6 +2374,7 @@ export class Hub extends EventEmitter {
         const t = Math.min(Math.max(Number(p.timeout ?? 300) || 0, 0), 3600);
         const t0 = Date.now(), seq = Number(p.seq), decision = await this.gates.wait(seq, t * 1000);
         if (decision === 'pending') this.emit('gate', { kind: 'timeout', seq });
+        if (decision === 'pending') { const og = this.gates.get(seq); if (og) this.olay({ ...this.gateOlayTag(og), t: 'gate.karar', karar: 'zamanasimi', beklemeMs: Date.now() - og.at }); }
         if (decision === 'pending') return { decision };
         const g = this.gates.decided(seq);   // full: who decided and the command it was about (coban gate --json)
         const by = p.full && g?.by ? { by: g.by } : {};
@@ -2180,7 +2451,7 @@ export class Hub extends EventEmitter {
     });
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
-    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.autoStartOrchestrator(); }); } finally { process.umask(old); }
+    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.startOlaySaklama(); this.autoStartOrchestrator(); }); } finally { process.umask(old); }
     if (this.cfg.workerSocket?.path) this.listenWorker().catch((e) => { try { this.tellOrch(`işçi soketi açılamadı: ${oneLine(e?.message ?? String(e), 200)}`); } catch {} });
     this.beat();
     clearInterval(this.heartbeatTimer);
@@ -2231,6 +2502,7 @@ export class Hub extends EventEmitter {
         return { messages: this.log.filter(mineMsg).slice(-(Number(p.limit) || 30)) };
       }
       case 'history': return { history: readHistory(5000).filter((e) => e.sahip === owner).slice(-(Number(p.limit) || 50)) };
+      case 'olay': return { olaylar: this.olayOku(caller, 'mac', p, owner) };
       case 'approvals': return { approvals: this.approvals().filter((a) => mine(a.id)) };
       case 'gates': return { gates: this.gates.list().filter((g) => this.gateOwner.get(g.seq) === owner) };
       case 'gate_request': {
@@ -2302,7 +2574,18 @@ export class Hub extends EventEmitter {
     this.usagePoller?.stop();
     clearInterval(this.heartbeatTimer);   // the file stays: going stale is what the alarm watches for
     this.heartbeatTimer = undefined;
+    clearInterval(this.olaySaklamaTimer);
+    this.olaySaklamaTimer = undefined;
+    // §5.5: a finished worker still open ends 'bitti'; unfinished work kept in session.json goes on next session under
+    // the same task id (K4) and gets no line now; without a session record it ends 'oturum_bitti'.
+    for (const a of this.agents.values()) {
+      if (a.role !== 'worker' || this.bittiYok.has(a)) continue;
+      if (this.depDone(a.id)) this.gorevBitti(a, 'bitti', { git: false });
+      else if (!this.sessionFile) this.gorevBitti(a, 'oturum_bitti', { git: false });
+    }
+    if (!this.sessionFile) for (const j of this.queue) this.kuyrukBitti(j, 'oturum_bitti');
     for (const a of this.agents.values()) this.finalizeCost(a, 'oturum kapandı');
+    this.kapaniyor = true;   // workers closing below are not task ends (their cost lines above are written)
     for (const a of this.agents.values()) a.kill();
     // Only the hub that listened may remove the socket: one that never did (in-process tests) would delete a live coban's.
     if (this.server) { this.server.close(); try { fs.unlinkSync(SOCK); } catch {} }
