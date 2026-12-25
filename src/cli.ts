@@ -48,6 +48,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
   coban post user:<ad> "<mesaj>"      yalnız o kişiye (arayüz + onun Telegram'ı); user = herkes
+  coban post user[:ad] --file <yol> [--caption "…"]  (yalnız orkestratör) görsel/belge gönderir; --file tekrarlanabilir (≤10)
   coban post ... --as <ad>            agent'sız bir betikten: 'anon' yerine bu adla görünür (ör. --as brifing; ya da COBAN_FROM=<ad>);
                                       agent içinden yok sayılır (kimlik token'dır)
                                       Telegram'da: '## Başlık' satırı → kalın başlık; '--- ayrıntı' satırından sonrası → açılır
@@ -262,6 +263,17 @@ async function main() {
     }
     case 'send': case 'post': {
       const as = typeof flags.as === 'string' ? flags.as : process.env.COBAN_FROM || undefined;
+      // --file may repeat (≤ 10): absolute paths, checked by the hub (orchestrator only, only to user / user:<ad>)
+      const files: string[] = [];
+      for (let i = 0; i < rest.length; i++) {
+        const a = rest[i];
+        if (a.startsWith('--file=')) files.push(a.slice('--file='.length));
+        else if (a === '--file') { const v = rest[++i]; if (!v || v.startsWith('--')) { console.error('kullanım: coban post user[:ad] --file <yol> [--file <yol>]... [--caption "…"]'); process.exit(2); } files.push(v); }
+      }
+      if (files.length) {
+        const r = await call('post', { to: pos[0], text: typeof flags.caption === 'string' ? flags.caption : pos.slice(1).join(' '), files: files.map((f) => path.resolve(f)) });
+        return print(r, () => `gönderildi → ${pos[0]} (${files.length} dosya)`);
+      }
       const r = await call('post', { to: pos[0], text: pos.slice(1).join(' ') + snippets(ctx, process.cwd()), ...(as ? { as } : {}) });
       return print(r, () => `gönderildi → ${pos[0]}`);
     }

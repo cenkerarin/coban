@@ -1,4 +1,5 @@
 import pty from 'node-pty';
+import type { SendFile } from './tgfile.ts';
 import xterm from '@xterm/headless';
 import { EventEmitter } from 'node:events';
 import type { Profile } from './config.ts';
@@ -10,7 +11,9 @@ export type Status = 'starting' | 'working' | 'blocked' | 'limited' | 'error' | 
 export type Role = 'orchestrator' | 'worker' | 'manual';
 
 // raw: typed as-is, alone (a slash command such as /model from the user or the orchestrator), never wrapped or batched.
-export type Msg = { id: number; from: string; to: string; text: string; ts: number; delivered: boolean; raw?: boolean };
+// files/caption: a message to the user with files (`coban post user --file`): text = caption + one '📎 <path>' line
+// per file (what the Mac shows); the bridge sends the files with the caption.
+export type Msg = { id: number; from: string; to: string; text: string; ts: number; delivered: boolean; raw?: boolean; files?: SendFile[]; caption?: string };
 
 // Screen heuristics. Checked against the bottom of the visible screen.
 const BLOCKED = PERMISSION_Q;
