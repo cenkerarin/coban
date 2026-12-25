@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { parsePrompt, pickOption, answerKeys, answerIndexKeys, isPermission } from '../src/prompt.ts';
+import { parsePrompt, pickOption, answerKeys, answerIndexKeys, isPermission, inputBoxReady } from '../src/prompt.ts';
 
 const fx = (name: string) => fs.readFileSync(path.join(import.meta.dirname, 'fixtures', 'prompts', name), 'utf8');
 const DOWN = '\x1b[B', UP = '\x1b[A';
@@ -105,4 +105,16 @@ test('choice dialog: answered, quoted in output, or real work below it does not 
   assert.equal(waitingForAnswer(quoted), false);
   // the input box alone, with typed text in it, is no menu
   assert.equal(waitingForAnswer('⏺ Done.\n\n' + box), false);
+});
+
+test('inputBoxReady: the input box waiting at the bottom, by shape', () => {
+  const rule = '─'.repeat(60);
+  assert.equal(inputBoxReady(['✻ Welcome', '   *   ⠂', rule, '❯ Try "fix lint errors"', rule, '  ⏵⏵ auto mode on (shift+tab to cycle)'].join('\n')), true);
+  assert.equal(inputBoxReady(['out', rule, '> a long prompt that', '  wraps onto a second line', rule, '', ''].join('\n')), true);
+  assert.equal(inputBoxReady(['╭' + '─'.repeat(40) + '╮', '│ > │', '╰' + '─'.repeat(40) + '╯', '  ? for shortcuts'].join('\n')), true);
+  assert.equal(inputBoxReady(fx('claude-choice-input.txt')), true);
+  assert.equal(inputBoxReady(fx('cursor-login.txt')), false);
+  assert.equal(inputBoxReady(['❯ text', rule, 'output under the box', 'more', 'more', 'more', 'more'].join('\n')), false);
+  assert.equal(inputBoxReady([rule, 'plain text, no prompt mark', rule].join('\n')), false);
+  assert.equal(inputBoxReady(''), false);
 });
