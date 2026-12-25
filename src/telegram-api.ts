@@ -11,6 +11,19 @@ export type TgUpdate = { id: number; chatId: number; chatType?: string; fromId?:
 
 const MAX_DATA = 64;          // Telegram's callback_data limit, in bytes
 const MAX_TEXT = 4096;        // Telegram's message limit, in characters
+const MAX_CAPTION = 1024;     // a photo/document caption
+export const MAX_PHOTO = 10 * 1024 * 1024;
+export const MAX_DOCUMENT = 50 * 1024 * 1024;
+const UPLOAD_TIMEOUT = 180_000;
+
+// A file to upload: its bytes, the name Telegram shows, and its type (application/octet-stream when not given).
+export type TgUpload = { name: string; data: Uint8Array; mime?: string };
+function checkUpload(kind: 'photo' | 'document', f: TgUpload) {
+  const max = kind === 'photo' ? MAX_PHOTO : MAX_DOCUMENT;
+  if (!f.data.length) throw new Error(`telegram: ${f.name.slice(0, 80)} boş`);
+  if (f.data.length > max) throw new Error(`telegram: ${f.name.slice(0, 80)} çok büyük (${kind === 'photo' ? 'foto ≤ 10 MB' : 'belge ≤ 50 MB'})`);
+}
+const blobOf = (f: TgUpload) => new Blob([f.data as Uint8Array<ArrayBuffer>], { type: f.mime ?? 'application/octet-stream' });
 
 const who = (chat: any, from: any) => ({
   ...(typeof chat?.type === 'string' ? { chatType: chat.type } : {}),
@@ -74,14 +87,15 @@ export class TgApi {
     return out;
   }
 
-  private async call<T>(method: string, body: object, timeoutMs = 30_000, signal?: AbortSignal): Promise<T> {
+  // body: JSON, or multipart/form-data (a FormData: fetch sets the content-type with its boundary) for uploads.
+  private async call<T>(method: string, body: object | FormData, timeoutMs = 30_000, signal?: AbortSignal): Promise<T> {
     const sig = signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs);
     let res: Response;
     let data: any;
     try {
-      res = await this.fetchImpl(`https://api.telegram.org/bot${this.token}/${method}`, {
-        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: sig,
-      });
+      res = await this.fetchImpl(`https://api.telegram.org/bot${this.token}/${method}`, body instanceof FormData
+        ? { method: 'POST', body, signal: sig }
+        : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: sig });
       data = await res.json().catch(() => null);
     } catch (e: any) {
       throw new Error(this.scrub(`telegram ${method}: ağ hatası (${e?.name === 'TimeoutError' ? 'zaman aşımı' : String(e?.message ?? e)})`));
@@ -134,6 +148,38 @@ export class TgApi {
     }
     if (data.length > maxBytes) throw new Error(`telegram dosya indirme: dosya çok büyük (${data.length} bayt)`);
     return { path: f.file_path, data };
+  }
+
+  // Uploads (multipart/form-data, Node's own FormData/Blob). A photo is shown inline (≤ 10 MB), a document as a file
+  // (≤ 50 MB); 2–10 of one kind go as one album (sendMediaGroup, caption on the first). Sizes are checked before
+  // anything is sent. caption: plain text, cut to Telegram's 1024.
+  async sendPhoto(chatId: number, file: TgUpload, caption?: string): Promise<number> {
+    return this.sendOne('sendPhoto', 'photo', chatId, file, caption);
+  }
+
+  async sendDocument(chatId: number, file: TgUpload, caption?: string): Promise<number> {
+    return this.sendOne('sendDocument', 'document', chatId, file, caption);
+  }
+
+  async sendMediaGroup(chatId: number, kind: 'photo' | 'document', files: TgUpload[], caption?: string): Promise<number> {
+    if (files.length < 2 || files.length > 10) throw new Error(`telegram sendMediaGroup: 2–10 dosya olmalı (${files.length})`);
+    for (const f of files) checkUpload(kind, f);
+    const form = new FormData();
+    form.set('chat_id', String(chatId));
+    form.set('media', JSON.stringify(files.map((_, i) => ({ type: kind, media: `attach://f${i}`, ...(i === 0 && caption ? { caption: cutText(caption, MAX_CAPTION) } : {}) }))));
+    files.forEach((f, i) => form.set(`f${i}`, blobOf(f), f.name));
+    const m = await this.call<{ message_id: number }[]>('sendMediaGroup', form, UPLOAD_TIMEOUT);
+    return Number(m?.[0]?.message_id ?? 0);
+  }
+
+  private async sendOne(method: string, field: 'photo' | 'document', chatId: number, file: TgUpload, caption?: string): Promise<number> {
+    checkUpload(field, file);
+    const form = new FormData();
+    form.set('chat_id', String(chatId));
+    if (caption) form.set('caption', cutText(caption, MAX_CAPTION));
+    form.set(field, blobOf(file), file.name);
+    const m = await this.call<{ message_id: number }>(method, form, UPLOAD_TIMEOUT);
+    return m.message_id;
   }
 
   async answer(callbackId: string, text?: string): Promise<void> {

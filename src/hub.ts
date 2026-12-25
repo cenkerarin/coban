@@ -20,7 +20,8 @@ import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
 import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen } from './retro.ts';
-import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync } from './secrets.ts';
+import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync, secretsDir } from './secrets.ts';
+import { CAPTION_MAX, checkSendFile, defaultRoots, MAX_FILES, resolveRoots, type SendFile } from './tgfile.ts';
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const CLEAN_EXIT = [0, 130, 143];
@@ -275,6 +276,7 @@ const ORCH_PROMPT = (id: string, profiles: Profile[], notlar = '') => `Sen "coba
   coban cost                           oturum maliyeti: işçi başına token (ve config'te fiyat varsa $), hesap ve plan toplamı
   coban kill <id> [--done|--force] [--rm-worktree]  (bitmemiş işe kuyrukta bağlı iş varsa biri şart: --done = bitti say, bağımlılar başlar; --force = bağımlılar bekler; --done önceden kapatılmış id'yi de kurtarır)
   coban post user "<mesaj>"  ·  coban post user:<ad> "<mesaj>" (yalnız o kişiye)
+  coban post user[:ad] --file <yol> [--caption "…"]   görsel/belge gönderir (png/jpg/webp ≤10 MB foto, diğer ≤50 MB belge; --file ≤10 kez)
   coban olay pr <id> --url <url> [--durum acik|birlesti|kapandi]   PR açtırdığında (ya da PR birleşince/kapanınca) yaz: PR görevin kaydına bağlanır
   coban retro oner <dosya.json> --hafta <hafta>   "[coban retro · …]" haftalık özeti gelince önerilerini böyle gönder (kullanıcı tek tek onaylar)
 
@@ -1179,24 +1181,33 @@ export class Hub extends EventEmitter {
   }
 
   // ── messaging ────────────────────────────────────────────────
-  post(from: string, to: string, text: string): Msg {
+  // files: already checked (postFiles); only to the user. The text becomes the caption plus a '📎 <path>' line per
+  // file for the Mac; the event log gets base names only.
+  post(from: string, to: string, text: string, files?: SendFile[]): Msg {
     // An agent's text must not be able to fake coban's own framing ("[coban mesajı · user → …]", "[coban] …") and pass
     // itself off as the user or coban once it is pasted into another agent's terminal.
     if (from !== 'user' && from !== 'coban') text = agentText(text);
     // "user:<ad>": the TUI and only that person's Telegram (the bridge reads m.to); "user": everyone.
     const toUser = to === 'user' || to.startsWith('user:');
+    if (files?.length && !toUser) throw new Error('dosya yalnız user / user:<ad> hedefine gider');
+    const caption = text;
+    let logText = text;
+    if (files?.length) {
+      text = [caption, ...files.map((f) => `📎 ${f.path}`)].filter(Boolean).join('\n');
+      logText = [caption, ...files.map((f) => `📎 ${f.name}`)].filter(Boolean).join('\n');
+    }
     if (to.startsWith('user:') && !TG_AD_RE.test(to.slice(5))) throw new Error(`geçersiz kullanıcı: ${to} (user:<ad>, ad küçük harf/rakam/-)`);
     if (!toUser && to !== 'all' && this.crossOwner(from, to)) throw new Error(`${to}: başka sahibin işi (runAs yalıtımı)`);
     if (from === 'user' && to && to === this.orchestratorId) {
       const ad = /^\[([a-z0-9-]{1,20})\] /.exec(text)?.[1];
       if (ad && telegramUsers(this.cfg).some((u) => u.ad === ad)) this.sonAd = { ad, at: Date.now(), warned: false };
     }
-    const m: Msg = { id: ++this.msgSeq, from, to, text, ts: Date.now(), delivered: false };
+    const m: Msg = { id: ++this.msgSeq, from, to, text, ts: Date.now(), delivered: false, ...(files?.length ? { files, caption } : {}) };
     const owners = [this.agents.get(from)?.owner, to.startsWith('user:') ? to.slice(5) : this.agents.get(to)?.owner].filter((x): x is string => !!x);
     this.msgScope.set(m, { owners, pub: from === 'user' || from === 'coban' || (!!this.orchestratorId && from === this.orchestratorId), ...(this.isRunAs(from) ? { runAs: this.agents.get(from)!.owner } : {}) });
     this.log.push(m);
     if (this.log.length > 500) this.log.shift();
-    this.record({ ts: m.ts, kind: 'msg', id: from, to, text });
+    this.record({ ts: m.ts, kind: 'msg', id: from, to, text: logText });
     for (const [x, k] of [[from, 'out'], [to, 'in']] as const) {   // counts only (gorev.bitti msgIn/msgOut): bodies never reach the event log
       const is = this.isOf(x);
       if (!is) continue;
@@ -1922,6 +1933,19 @@ export class Hub extends EventEmitter {
     return ad;
   }
 
+  // `coban post user[:ad] --file …`: only the orchestrator, only to the user, 1–10 files, each under telegram.fileRoots
+  // (default: the orchestrator's cwd, /srv/hub/repos, home, /tmp/claude-*) and never a secret (src/tgfile.ts).
+  private postFiles(caller: string, to: unknown, files: unknown, caption: string): SendFile[] {
+    if (!this.orchestratorId || caller !== this.orchestratorId) throw new Error('post --file yalnız orkestratörden');
+    if (typeof to !== 'string' || !(to === 'user' || to.startsWith('user:'))) throw new Error('post --file yalnız user / user:<ad> hedefine');
+    if (!Array.isArray(files) || !files.length) throw new Error('post --file: dosya yok');
+    if (files.length > MAX_FILES) throw new Error(`post --file: en çok ${MAX_FILES} dosya`);
+    if (caption.length > CAPTION_MAX) throw new Error(`post --file: açıklama en çok ${CAPTION_MAX} karakter (${caption.length})`);
+    const cfgRoots = this.cfg.telegram?.fileRoots;
+    const roots = resolveRoots(Array.isArray(cfgRoots) && cfgRoots.length ? cfgRoots : defaultRoots(this.agents.get(this.orchestratorId)?.cwd));
+    return files.map((f) => checkSendFile(f, roots, [secretsDir()]));
+  }
+
   callerFor(token: unknown): string {
     if (typeof token !== 'string' || !token) return 'anon';
     return this.tokens.get(token) ?? 'anon';
@@ -2295,7 +2319,10 @@ export class Hub extends EventEmitter {
         return { id: a.id, ...(this.jobs.get(a.id)?.worktree ? { worktree: this.jobs.get(a.id)!.worktree, branch: this.jobs.get(a.id)!.branch } : {}) };
       }
       case 'send':
-      case 'post': return { ok: true, id: this.post(this.postFrom(caller, p.as), p.to, p.text).id };
+      case 'post': {
+        if (p.files !== undefined) return { ok: true, id: this.post(caller, p.to, String(p.text ?? ''), this.postFiles(caller, p.to, p.files, String(p.text ?? ''))).id };
+        return { ok: true, id: this.post(this.postFrom(caller, p.as), p.to, p.text).id };
+      }
       case 'read': {
         if (this.crossOwner(caller, p.id)) throw new Error(`${p.id}: başka sahibin işi (runAs yalıtımı)`);
         const a = this.get(p.id);

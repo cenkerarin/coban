@@ -13,7 +13,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
-import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate } from './telegram-api.ts';
+import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate, type TgUpload } from './telegram-api.ts';
+import { mimeOf, readSendFile, type SendFile } from './tgfile.ts';
 import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
@@ -54,7 +55,7 @@ const RETRO_MAC = new Set(['kural', 'config']);
 export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[]; fileDir?: string };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
-type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'> & Partial<Pick<TgApi, 'fetchFile'>>;
+type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'> & Partial<Pick<TgApi, 'fetchFile' | 'sendPhoto' | 'sendDocument' | 'sendMediaGroup'>>;
 
 // Photos and documents from the users: kept under <fileDir>/<ad>/<date>-<update id>.<ext> (dir 700, file 600),
 // removed after FILE_KEEP_DAYS. Only images, PDFs and text, up to FILE_MAX bytes (Telegram's getFile limit).
@@ -276,6 +277,11 @@ export class Bridge extends EventEmitter {
       }
       this.sent.add(`m:${m.id}`);
       // the title is coban's (who wrote); the sender's text is the body, escaped, with the small markup (src/tgformat.ts)
+      if (Array.isArray(m.files) && m.files.length) {   // `coban post user --file`: the files, the caption under the first
+        const cap = m.from === 'coban' ? String(m.caption ?? '') : unquoteAgent(String(m.caption ?? ''));
+        void (async () => { for (const u of to) await this.sendFiles(u, m.files, redact(`💬 ${m.from}${cap ? `\n${cap}` : ''}`)); })();
+        return;
+      }
       const body = m.from === 'user' || m.from === 'coban' ? String(m.text ?? '') : unquoteAgent(String(m.text ?? ''));
       void this.say({ title: `💬 ${m.from}`, body, markup: true }, undefined, to, NOTIFY_MAX);
     });
@@ -437,6 +443,34 @@ export class Bridge extends EventEmitter {
   // is reported to the others once (until it takes a message again); the report itself never triggers another.
   // Sent as HTML, one message or (over Telegram's limit) several with the buttons on the last, whose id is returned.
   // Telegram refusing the HTML (400 can't parse entities) gets the same message as plain text: nothing is lost.
+  // Files the hub checked (src/tgfile.ts), each read again right before it goes (readSendFile). Photos: one → sendPhoto,
+  // more → one album; documents likewise; the caption goes with the first send. A failure tells that person in one
+  // line (the file's base name, never its path).
+  async sendFiles(u: TelegramUser, files: readonly SendFile[], caption: string): Promise<boolean> {
+    try {
+      const { sendPhoto, sendDocument, sendMediaGroup } = this.api;
+      if (!sendPhoto || !sendDocument || !sendMediaGroup) throw new Error('telegram: dosya gönderme yok');
+      const deny = [secretsDir()];
+      const load = (f: SendFile): TgUpload => ({ name: f.name, data: readSendFile(f, deny), mime: mimeOf(f.name) });
+      let cap: string | undefined = caption;
+      for (const kind of ['photo', 'document'] as const) {
+        const some = files.filter((f) => f.kind === kind);
+        if (!some.length) continue;
+        const ups = some.map(load);
+        if (ups.length === 1) await (kind === 'photo' ? sendPhoto : sendDocument).call(this.api, u.chatId, ups[0], cap);
+        else await sendMediaGroup.call(this.api, u.chatId, kind, ups, cap);
+        cap = undefined;
+      }
+      this.unreachable.delete(u.chatId);
+      return true;
+    } catch (e: any) {
+      this.emit('sendError', e);
+      const why = String(e?.message ?? e).split('\n')[0].slice(0, 200);
+      await this.sendTo(u, `⚠️ dosya gönderilemedi: ${why}`, undefined, false);
+      return false;
+    }
+  }
+
   async sendTo(u: TelegramUser, text: string | TgDoc, buttons?: TgButton[][], warn = true, max = MAX_OUT): Promise<number | null> {
     const d = docOf(text);
     const doc: TgDoc = { ...d, title: redact(d.title) };
