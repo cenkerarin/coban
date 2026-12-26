@@ -85,6 +85,9 @@ export function oneLine(s: string, max: number): string {
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
+// What a retro proposal would apply (everything but its decision state), to see it did not change while the box was open.
+const oneriIz = (x: Bekleyen) => JSON.stringify([x.hafta, x.n, x.tur, x.baslik, x.gerekce, x.icerik, x.kanit, x.ad, x.anahtar, x.cwd, x.profile]);
+
 // ── event log (src/olay.ts) helpers ──
 // §7.3: a path in the log is ~-relative or not written at all; repo/alt place it inside its repo.
 function olayYol(cwd: string, top: string | null): { cwd?: string; repo?: string; alt?: string } {
@@ -113,6 +116,16 @@ export function describeRequest(method: string, p: any): string[] {
     plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'], olay_ekle: ['olaylar'],
     retro_baslat: ['hafta', 'sahip'], retro_oner: ['hafta', 'oneriler'], retro_karar: ['hafta', 'n', 'karar', 'icerik'],
   };
+  // a retro decision: the hub's own record of the pending proposal (Hub.handle puts it in p.oneri), every field that
+  // decides what gets applied, the content line by line in full (the same fields the phone shows, telegram sendRetro)
+  if (method === 'retro_karar' && p?.oneri) {
+    const o = p.oneri;
+    out.push(`öneri: ${v(o.hafta)} #${v(o.n)}`, `karar: ${v(p.karar)}`, `tur: ${v(o.tur)}`, `başlık: ${v(o.baslik)}`);
+    if (o.ad !== undefined) out.push(`ad: ${v(o.ad)}`);
+    if (o.anahtar !== undefined) out.push(`anahtar: ${v(o.anahtar)}`);
+    out.push(`cwd: ${v(o.cwd)}`, `profil: ${v(o.profile)}`, `gerekçe: ${v(o.gerekce)}`, 'içerik (tam):', ...String(o.icerik ?? '').split('\n').map((l) => '  ' + v(l)));
+    return out;
+  }
   for (const k of fields[method] ?? Object.keys(p ?? {})) if (p?.[k] !== undefined) out.push(`${k}: ${v(p[k])}`);
   if (method === 'agent_token') out.push('(bu agent adına komut çalıştırma yetkisi verir)');
   return out;
@@ -1775,6 +1788,21 @@ export class Hub extends EventEmitter {
 
   // by: 'mac' or 'telegram:<ad>' (kural/config refused from the phone in retroKarar). An approved rule goes into the
   // live rules too, like rule_add.
+  // retro_karar from outside (anon): the pending proposal the request names (n, and hafta if given), else refused. An
+  // edited content (icerik) is refused here: the yes is for the proposal as shown, and a tokenless caller may be the
+  // orchestrator itself; edit from the TUI/Mac CLI without the hub, or reject and propose again.
+  private retroSabitle(p: any): Bekleyen {
+    const n = Number(p?.n);
+    if (!Number.isSafeInteger(n) || n < 1) throw new Error('retro_karar: n öneri numarası olmalı');
+    if (p.karar !== 'evet' && p.karar !== 'hayir') throw new Error('retro_karar: karar evet | hayir');
+    const hafta = typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined;
+    this.retroB = undefined;
+    const x = this.retroBekleyen().find((b) => b.n === n && (hafta === undefined || b.hafta === hafta));
+    if (!x) throw new Error(`retro_karar: bekleyen öneri yok: ${hafta ? hafta + ' ' : ''}#${n}`);
+    if (p.icerik !== undefined && p.icerik !== x.icerik) throw new Error(`retro_karar: içerik öneriyle aynı değil (${x.hafta} #${n}); dışarıdan düzenlenmiş içerik onaylatılamaz`);
+    return x;
+  }
+
   retroKararVer(p: any, by: string) {
     const n = Number(p.n);
     if (!Number.isSafeInteger(n) || n < 1) throw new Error('retro_karar: n öneri numarası olmalı');
@@ -2269,11 +2297,25 @@ export class Hub extends EventEmitter {
         shown = { plan: this.plan ? planSummary(this.plan, this.plan.warnings) : null };
         p = { seq: this.plan?.seq ?? 0 };
       }
+      // same for a retro proposal: show the pending one the hub has (not the request's words), bind the yes to it and,
+      // after the yes, apply it only if it is still pending with the very content shown
+      let retro: Bekleyen | undefined;
+      if (method === 'retro_karar') {
+        retro = this.retroSabitle(p);
+        shown = { oneri: retro, karar: p.karar };
+        p = { hafta: retro.hafta, n: retro.n, karar: p.karar };
+      }
       if (method === 'gate_decide') {   // same for a gate: show the hub's own record of it, not the request's words
         const g = this.gates.get(Number(p.seq));
         shown = { gate: g ? `#${g.seq} ${g.from}: ${g.title}` : null, decision: p.decision };
       }
       if (!(await this.requestConfirm(method, shown))) throw new Error(`${method}: kullanıcı arayüzde onaylamadı`);
+      if (retro) {   // no await from here to retroKararVer: nothing can change the file in between
+        this.retroB = undefined;
+        const simdi = this.retroBekleyen().find((x) => x.hafta === retro.hafta && x.n === retro.n);
+        if (!simdi) throw new Error(`retro_karar: ${retro.hafta} #${retro.n} artık bekleyen öneri değil (onay uygulanmadı)`);
+        if (oneriIz(simdi) !== oneriIz(retro)) throw new Error(`retro_karar: ${retro.hafta} #${retro.n} onay beklerken değişti (onay uygulanmadı)`);
+      }
       caller = 'user';
     }
     if (USER_ONLY.has(method) && caller !== 'user') throw new Error(`${method} yalnız kullanıcıdan (agent içinden değil)`);
