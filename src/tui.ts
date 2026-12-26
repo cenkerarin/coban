@@ -278,6 +278,7 @@ export class Tui {
   drawn = '';           // "W×H" of the last frame; a different size means a full repaint (resize event or not)
   winch = () => { this.prev = []; this.drawn = ''; this.schedule(); };
   scheduled = false;
+  renderedAt = 0;   // when the last scheduled frame was drawn
   animPending = false;
   prefix = false;
   mode: 'normal' | 'pick' = 'normal';
@@ -545,7 +546,7 @@ export class Tui {
     if (this.packets.length || this.doneCandidates.size) return true;
     for (const b of this.balloons.values()) if (now >= b.t0 && now < b.t0 + this.popMs(b)) return true;
     for (const g of this.leaving.values()) if (now >= g.t0 && now < g.t0 + LEAVE_MS) return true;
-    for (const a of this.hub.agents.values()) if (a.status === 'working' || a.status === 'starting' || a.status === 'blocked') return true;
+    for (const a of this.hub.agents.values()) if ((a.status === 'working' && !a.echoOnly) || a.status === 'starting' || a.status === 'blocked') return true;
     for (const t of this.bornAt.values()) if (now - t < 800) return true;
     for (const t of this.arrivedAt.values()) if (now - t < 700) return true;
     const last = this.hub.log.at(-1);
@@ -623,7 +624,7 @@ export class Tui {
       else if (d === '\x15' || d === '\x03' || d.startsWith('\x1b')) this.planTyped = '';
       else this.planTyped += d.replace(/[\x00-\x1f\x7f]/g, '');
     } else this.planTyped = '';
-    a.proc.write(d);
+    a.type(d);
   }
 
   command(c: string) {
@@ -927,14 +928,16 @@ export class Tui {
     return { mode: 'cols', fx: 0, fw, gx, gw, px: gx + gw + 1, pw, paneTop: 1, P: Hb - 3, cy: Hb - 2, p: this.plan(gw, Hb, true) };
   }
 
+  // The status as drawn: an agent that only echoes the user's typing looks idle (see Agent.echoOnly).
+  shown(a: Agent): Agent['status'] { return a.echoOnly && a.status === 'working' ? 'idle' : a.status; }
   glyph(a: Agent) {
-    if (a.status === 'working') return SPINNER[Math.floor(this.now / FRAME_MS + hash(a.id)) % SPINNER.length];
+    if (this.shown(a) === 'working') return SPINNER[Math.floor(this.now / FRAME_MS + hash(a.id)) % SPINNER.length];
     if (a.status === 'blocked') return Math.floor(this.now / 450) % 2 ? '!' : ' ';
-    return STATUS_STYLE[a.status][0];
+    return STATUS_STYLE[this.shown(a)][0];
   }
   label(a: Agent) {
-    const l = STATUS_STYLE[a.status][2];
-    return a.status === 'working' ? l + ['   ', '.  ', '.. ', '...'][Math.floor(this.now / 400) % 4] : l;
+    const l = STATUS_STYLE[this.shown(a)][2];
+    return this.shown(a) === 'working' ? l + ['   ', '.  ', '.. ', '...'][Math.floor(this.now / 400) % 4] : l;
   }
   marks(a: Agent) {
     const mail = a.inbox.filter((m) => !m.delivered).length;
@@ -950,7 +953,7 @@ export class Tui {
     if (a) {
       const born = this.bornAt.get(a.id);
       if (born !== undefined && now - born < 800) c = mix(BG_RGB, c, (now - born) / 800);
-      if (a.status === 'working' || a.status === 'starting') f = 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(now / 320 + (hash(a.id) % 7)));
+      if (this.shown(a) === 'working' || a.status === 'starting') f = 0.62 + 0.38 * (0.5 + 0.5 * Math.sin(now / 320 + (hash(a.id) % 7)));
       if (a.status === 'blocked' && Math.floor(now / 450) % 2) c = RED;
       if (a.status === 'exited') f = 0.45;
       const got = this.arrivedAt.get(a.id);
@@ -1025,10 +1028,10 @@ export class Tui {
   }
 
   workerLines(a: Agent, level: Level): Seg[][] {
-    const [, color] = STATUS_STYLE[a.status];
+    const [, color] = STATUS_STYLE[this.shown(a)];
     const pc = hex(a.profile.color);
     const id: Seg = [' ' + a.id, (a.id === this.hub.focus ? '1;' : '') + (level === 'mini' ? pc : '39')];
-    const head: Seg[] = [[this.faces(level) ? face(a.status, this.now, hash(a.id), this.mood(a.id)) : this.glyph(a), color], id, [this.marks(a), MARK]];
+    const head: Seg[] = [[this.faces(level) ? face(this.shown(a), this.now, hash(a.id), this.mood(a.id)) : this.glyph(a), color], id, [this.marks(a), MARK]];
     if (level === 'mini') return [head];
     if (level === 'compact') return [[...head, [' ' + a.profile.title, pc]]];
     const st = this.stats.get(a.id);
@@ -1052,7 +1055,7 @@ export class Tui {
 
   orchLines(a: Agent | undefined, compact: boolean): Seg[][] {
     if (!a) return compact ? [[['+ ', '1;38;5;214'], ['ORKESTRATÖR', `1;${GOLD}`]]] : [[['ORKESTRATÖR', `1;${GOLD}`]], [['+', '1;38;5;214']]];
-    const [, color] = STATUS_STYLE[a.status];
+    const [, color] = STATUS_STYLE[this.shown(a)];
     const main: Seg[] = [[this.glyph(a), color], [' ' + a.profile.title.replace(' ', ' · '), `1;${hex(a.profile.color)}`], [this.marks(a), MARK]];
     if (compact) return [[['★ ', GOLD], ...main]];
     return [[['ORKESTRATÖR', GOLD]], [...main, [' · ' + this.label(a), DIM]]];
@@ -1197,7 +1200,7 @@ export class Tui {
             this.box(c, x, y, p.bw, p.bh, this.workerLines(a, p.level), {
               style: focus ? 'heavy' : 'round', color: this.tint(a, rgbOf(a.profile.color) ?? [200, 200, 200], focus),
               bg: focus ? ';48;5;236' : '', label: num(a.id), hit: { kind: 'agent', id: a.id }, joint: ax,
-              tag: this.faces(p.level) && a.status === 'working' ? ['yazıyor' + '.'.repeat(Math.floor(this.now / 300) % 4), DIM] : undefined,
+              tag: this.faces(p.level) && this.shown(a) === 'working' ? ['yazıyor' + '.'.repeat(Math.floor(this.now / 300) % 4), DIM] : undefined,
             });
           } else if (it.kind === 'more') {
             this.box(c, x, y, p.bw, p.bh, [[[p.level === 'mini' ? `… +${it.n}` : `… +${it.n} işçi`, DIM]]], {
@@ -1626,15 +1629,18 @@ export class Tui {
   }
 
   paneTitle(f: Agent): Seg[] {
-    return [[this.glyph(f), STATUS_STYLE[f.status][1]], [' ' + f.id, '1'], [' · ', DIM], [f.profile.title, hex(f.profile.color)],
-      [f.model ? ' · ' + f.model.replace(/^claude-/, '') : '', DIM], [' · ' + STATUS_STYLE[f.status][2], DIM]];
+    return [[this.glyph(f), STATUS_STYLE[this.shown(f)][1]], [' ' + f.id, '1'], [' · ', DIM], [f.profile.title, hex(f.profile.color)],
+      [f.model ? ' · ' + f.model.replace(/^claude-/, '') : '', DIM], [' · ' + STATUS_STYLE[this.shown(f)][2], DIM]];
   }
 
   // ── render ───────────────────────────────────────────────────
   schedule() {
     if (this.scheduled) return;
     this.scheduled = true;
-    setTimeout(() => { this.scheduled = false; this.render(); }, 16);
+    // At most one frame per 16 ms, but the first after a pause is drawn almost at once: a typed key's echo must not wait
+    // a whole frame. The 2 ms gather the chunks of one write.
+    const wait = Math.max(2, 16 - (Date.now() - this.renderedAt));
+    setTimeout(() => { this.scheduled = false; this.renderedAt = Date.now(); this.render(); }, wait);
   }
 
   render() {
