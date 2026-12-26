@@ -141,6 +141,10 @@ export class Agent extends EventEmitter {
   lastBusy = 0;           // last time a BUSY marker was on screen
   lastChange = Date.now(); // last time the visible screen's significant text (SIGNIFICANT) changed, seen by tick()
   private lastSig = '';
+  private typedAt = 0;     // last key typed by the user that was not a submit (type())
+  // 'working' only because the CLI echoes what the user is typing. The status itself stays 'working' on purpose: 'idle'
+  // would let the hub type queued mail into the half-written line. The TUI just does not animate it.
+  echoOnly = false;
   cursorVisible = true;
   exitCode: number | null = null;
   inbox: Msg[] = [];
@@ -193,6 +197,14 @@ export class Agent extends EventEmitter {
     return out.join('\n');
   }
 
+  // Keys the user typed into this agent's own input line.
+  type(d: string) {
+    const submit = /[\r\n]/.test(d) && !d.startsWith('\x1b[200~');
+    this.typedAt = submit ? 0 : Date.now();
+    if (submit) this.echoOnly = false;
+    this.proc.write(d);
+  }
+
   tick() {
     if (this.status === 'exited') return;
     const tail = this.screenText(18);
@@ -215,7 +227,11 @@ export class Agent extends EventEmitter {
     else if (this.quietFor(tail, screen) < (this.status === 'working' ? RELEASE_MS : this.status === 'starting' ? STARTUP_QUIET_MS : QUIET_MS)) next = this.status === 'starting' ? 'starting' : 'working';
     else next = 'idle';
     this.error = next === 'error' ? err! : '';
+    const wasEcho = this.echoOnly;
+    if (next !== 'working' || BUSY.test(tail) || ACTIVITY.test(screen)) this.echoOnly = false;
+    else if (this.status === 'idle') this.echoOnly = Date.now() - this.typedAt < QUIET_MS;
     this.setStatus(next);
+    if (wasEcho && !this.echoOnly) this.emit('render');   // real work took over: start animating
   }
 
   // How long the screen has been quiet: output silence, or (input box waiting, no spinner line) no significant change.
@@ -241,6 +257,7 @@ export class Agent extends EventEmitter {
     this.proc.write(body);
     setTimeout(() => { if (this.exitCode === null) this.proc.write('\r'); }, 250);
     this.lastOutput = this.lastChange = Date.now();
+    this.echoOnly = false;
     this.setStatus('working');
     if (onCheck && probe) this.watchDelivery(probe, onCheck);
   }

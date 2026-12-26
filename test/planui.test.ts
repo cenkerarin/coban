@@ -8,7 +8,7 @@ import type { Hub } from '../src/hub.ts';
 function setup() {
   const calls: string[] = [];
   const writes: string[] = [];
-  const orch = { id: 'orkestra', role: 'orchestrator', status: 'idle', exitCode: null, term: { modes: { bracketedPasteMode: false } }, proc: { write: (s: string) => writes.push(s) }, profile: { id: 'p', title: 'Fake', color: '#88aaff', cmd: 'x' }, inbox: [], screenText: () => '' };
+  const orch = { id: 'orkestra', role: 'orchestrator', status: 'idle', exitCode: null, term: { modes: { bracketedPasteMode: false } }, proc: { write: (s: string) => writes.push(s) }, type: (s: string) => writes.push(s), profile: { id: 'p', title: 'Fake', color: '#88aaff', cmd: 'x' }, inbox: [], screenText: () => '' };
   const hub = Object.assign(new EventEmitter(), {
     cfg: { profiles: [] }, agents: new Map([['orkestra', orch]]), order: ['orkestra'], log: [], board: [], focus: 'orkestra', orchestratorId: 'orkestra',
     confirms: [], confirmUI: false, boardUnread: () => 0, record: () => {},
