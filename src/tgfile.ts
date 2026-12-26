@@ -2,7 +2,8 @@
 // The hub checks each one when the message is posted (checkSendFile) and the bridge again right before it reads the
 // bytes (readSendFile), so a path swapped for a symlink in between is still refused. A path is resolved with realpath
 // (no symlink escape), must lie under one of the allowed roots (config telegram.fileRoots) and must not be a secret
-// (DENY: ssh/claude/cloud dirs, keys, .env, keychains, credentials), whatever the roots say. Errors are one short line
+// (any dot-named directory or file, keychains, keys, credentials), whatever the roots say. The home folder is never a
+// default root: it is allowed only when fileRoots names it. Errors are one short line
 // naming only the file's base name: the full path never reaches a log or a chat.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -26,14 +27,18 @@ const DENY_NAMES: RegExp[] = [
   /^\.(netrc|npmrc|pypirc|pgpass|git-credentials)$/i,
 ];
 
-// Why this path must never be sent, or null. Checks every segment (so ~/.ssh/x.png and a repo's .claude/ are out),
-// the base name, and the extra denied directories (coban's own secrets dir).
+// Why this path must never be sent, or null. Checks every segment (so ~/.ssh/x.png, ~/.config/x/key and a repo's
+// .claude/ are out: any dot-named directory is hidden, so is any dot-named file), the base name, and the extra denied
+// directories (coban's own secrets dir).
 export function deniedPath(p: string, extraDirs: readonly string[] = []): string | null {
   const segs = p.split(/[\\/]+/).filter(Boolean);
-  for (const s of segs.slice(0, -1)) if (DENY_DIRS.test(s)) return 'gizli dizin';
+  const dirs = segs.slice(0, -1);
+  for (const s of dirs) if (DENY_DIRS.test(s)) return 'gizli dizin';
   const base = segs[segs.length - 1] ?? '';
   if (DENY_DIRS.test(base)) return 'gizli dizin';
   if (DENY_NAMES.some((re) => re.test(base))) return 'gizli dosya türü';
+  if (dirs.some((s) => s.startsWith('.'))) return 'gizli dizin';
+  if (base.startsWith('.')) return 'gizli dosya';
   for (const d of extraDirs) if (d && (p === d || p.startsWith(d.endsWith(path.sep) ? d : d + path.sep))) return 'gizli dizin';
   return null;
 }
@@ -71,9 +76,15 @@ export function inRoots(p: string, roots: readonly Root[]): boolean {
   });
 }
 
-// The default roots: the orchestrator's cwd, /srv/hub/repos, the user's home, Claude's scratch dirs.
+// The default roots: the orchestrator's cwd, /srv/hub/repos, Claude's scratch dirs. Never the home folder: an
+// orchestrator running in ~ itself (or in / or /Users, which hold it) adds no root; ~ goes in only via fileRoots.
 export function defaultRoots(orchCwd?: string, home = os.homedir()): string[] {
-  return [...(orchCwd ? [orchCwd] : []), '/srv/hub/repos', home, '/tmp/claude-*'];
+  return [...(orchCwd && !holdsHome(orchCwd, home) ? [orchCwd] : []), '/srv/hub/repos', '/tmp/claude-*'];
+}
+function holdsHome(dir: string, home: string): boolean {
+  const d = real(dir) ?? path.resolve(dir), h = real(home) ?? path.resolve(home);
+  const rel = path.relative(d, h);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
 const MAGIC: [RegExp, (b: Buffer) => boolean][] = [
