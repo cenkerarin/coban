@@ -47,7 +47,7 @@ export type BridgeHub = EventEmitter & {
 };
 // A retro proposal as the phone shows it. kural/config are only shown (decided at the Mac: they widen permissions or
 // touch gatePolicy); talimat/skill get buttons.
-type RetroView = { hafta: string; n: number; tur: string; baslik: string; gerekce: string; icerik: string; ad?: string; anahtar?: string };
+type RetroView = { hafta: string; n: number; tur: string; baslik: string; gerekce: string; icerik: string; ad?: string; anahtar?: string; cwd?: string; profile?: string };
 const RETRO_MAC = new Set(['kural', 'config']);
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
 // conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
@@ -405,7 +405,9 @@ export class Bridge extends EventEmitter {
   private sendRetro(r: RetroView, to?: TelegramUser[]) {
     const ek = r.tur === 'skill' && r.ad ? ` [${r.ad}]` : r.tur === 'config' && r.anahtar ? ` [${r.anahtar}]` : '';
     const mac = RETRO_MAC.has(r.tur);
-    const body = `${r.tur}${ek}: ${r.baslik}\n${r.gerekce}\n\n${r.icerik}${mac ? `\n\n(${r.tur} önerisi yalnız Mac'ten: coban retro karar ${r.n} evet|hayir)` : ''}`;
+    // the same fields the TUI's confirm box shows for an outside retro_karar (hub describeRequest): cwd/profil too
+    const yer = [r.cwd ? `cwd: ${r.cwd}` : '', r.profile ? `profil: ${r.profile}` : ''].filter(Boolean).join(' · ');
+    const body = `${r.tur}${ek}: ${r.baslik}${yer ? `\n${yer}` : ''}\n${r.gerekce}\n\n${r.icerik}${mac ? `\n\n(${r.tur} önerisi yalnız Mac'ten: coban retro karar ${r.n} evet|hayir)` : ''}`;
     return this.say({ title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body }, mac ? undefined : [[{ text: '✅ Onayla', data: `r:${r.hafta}:${r.n}:ok` }, { text: '❌ Reddet', data: `r:${r.hafta}:${r.n}:no` }]], to);
   }
 

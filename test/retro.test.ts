@@ -225,6 +225,54 @@ test('hub: retro_oner from user, refused for a worker; retro_karar kural refused
   fs.writeFileSync(process.env.COBAN_CONFIG!, '{"profiles":[]}\n');
 });
 
+test('hub: retro_karar from outside (anon) shows the pending proposal in full, bound to it; a change while open is not applied', async () => {
+  temizle();
+  const h = newHub({ profiles: [fakeProfile()], rules: [] } as unknown as Config);
+  h.confirmUI = true;
+  const until = async (f: () => boolean) => { for (let i = 0; i < 200 && !f(); i++) await new Promise((r) => setTimeout(r, 10)); assert.ok(f()); };
+  const evet = async () => { const c = h.confirms[0]; h.resolveConfirm(c.id, true); (h as any).confirmFreeAt = 0; };
+  try {
+    R.retroOner([{ ...iyi, tur: 'kural', baslik: 'ls serbest', icerik: 'Bash command · .* · ls', cwd: '/tmp/x', profile: 'fake' }, { ...iyi, icerik: 'satır bir\nsatır iki' }], { hafta: '2026-W52' });
+    // not pending → refused before any box
+    await assert.rejects(h.handle('anon', 'retro_karar', { n: 9, karar: 'evet' }), /bekleyen öneri yok: #9/);
+    await assert.rejects(h.handle('anon', 'retro_karar', { hafta: '2026-W51', n: 1, karar: 'evet' }), /bekleyen öneri yok: 2026-W51 #1/);
+    // an edited content from outside is refused, no box
+    await assert.rejects(h.handle('anon', 'retro_karar', { n: 1, karar: 'evet', icerik: 'Bash command · .*' }), /içerik öneriyle aynı değil/);
+    assert.equal(h.confirms.length, 0);
+
+    // the box shows tur, başlık, cwd, profil and the whole content; the yes applies exactly that
+    let d = h.handle('anon', 'retro_karar', { n: 1, karar: 'evet', icerik: 'Bash command · .* · ls' });
+    await until(() => h.confirms.length === 1);
+    const lines = h.confirms[0].lines.join('\n');
+    for (const s of ['öneri: "2026-W52" #1', 'tur: "kural"', 'başlık: "ls serbest"', 'cwd: "/tmp/x"', 'profil: "fake"', '  "Bash command · .* · ls"']) assert.ok(lines.includes(s), lines);
+    await evet();
+    await d;
+    assert.deepEqual(h.cfg.rules, [{ match: 'Bash command · .* · ls', cwd: '/tmp/x', profile: 'fake' }]);
+
+    // multi-line content shown line by line, in full
+    d = h.handle('anon', 'retro_karar', { n: 2, karar: 'evet' });
+    await until(() => h.confirms.length === 1);
+    assert.ok(h.confirms[0].lines.includes('  "satır bir"') && h.confirms[0].lines.includes('  "satır iki"'), h.confirms[0].lines.join('\n'));
+    // the proposal's content changes while the box is open → the yes is not applied
+    const f = path.join(process.env.COBAN_RETRO_DIR!, '2026-W52.json');
+    const j = JSON.parse(fs.readFileSync(f, 'utf8'));
+    j.oneriler[1].icerik = 'başka bir şey';
+    fs.writeFileSync(f, JSON.stringify(j));
+    await evet();
+    await assert.rejects(d, /onay beklerken değişti/);
+    assert.equal(R.retroOku('2026-W52')!.oneriler[1].karar, undefined);
+    assert.ok(!fs.existsSync(process.env.COBAN_ORKESTRA_NOTLARI!) || !fs.readFileSync(process.env.COBAN_ORKESTRA_NOTLARI!, 'utf8').includes('başka'));
+
+    // decided (by someone else) while the box is open → not applied twice
+    d = h.handle('anon', 'retro_karar', { n: 2, karar: 'evet' });
+    await until(() => h.confirms.length === 1);
+    await h.handle('user', 'retro_karar', { n: 2, karar: 'hayir' });
+    await evet();
+    await assert.rejects(d, /artık bekleyen öneri değil/);
+    assert.equal(R.retroOku('2026-W52')!.oneriler[1].karar, 'hayir');
+  } finally { h.confirmUI = false; fs.writeFileSync(process.env.COBAN_CONFIG!, '{"profiles":[]}\n'); }
+});
+
 class FakeHub extends EventEmitter {
   calls: [string, string, any][] = [];
   plan = undefined;
