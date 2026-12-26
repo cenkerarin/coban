@@ -7,7 +7,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { TgApi, type TgUpload } from '../src/telegram-api.ts';
-import { checkSendFile, deniedPath, inRoots, readSendFile, resolveRoots, PHOTO_MAX, type SendFile } from '../src/tgfile.ts';
+import { checkSendFile, defaultRoots, deniedPath, inRoots, readSendFile, resolveRoots, PHOTO_MAX, type SendFile } from '../src/tgfile.ts';
 import { Bridge, type BridgeHub } from '../src/telegram.ts';
 import { Hub } from '../src/hub.ts';
 import type { Config, TelegramUser } from '../src/config.ts';
@@ -95,6 +95,45 @@ test('deny list: ssh, claude dirs, keys, .env, keychains, credentials are refuse
   }
   assert.ok(deniedPath('/x/secrets/a.png', ['/x/secrets']), 'coban secrets dir');
   for (const p of ['/tmp/claude-1001/s/ekran.png', '/srv/hub/repos/x/docs/rapor.pdf', `${h}/foto.jpg`, '/r/environment.txt']) assert.equal(deniedPath(p), null, `allowed: ${p}`);
+});
+
+test('deny list: any dot-named directory or file is hidden (~/.config/x/key, ~/.npmrc, ~/.netrc, .git/config)', () => {
+  const h = '/home/u';
+  assert.equal(deniedPath(`${h}/.config/x/key`), 'gizli dizin');
+  assert.equal(deniedPath(`${h}/.config/gh/hosts.yml`), 'gizli dizin');
+  assert.equal(deniedPath('/srv/hub/repos/x/.git/config'), 'gizli dizin');
+  assert.equal(deniedPath(`${h}/.local/share/a.png`), 'gizli dizin');
+  assert.equal(deniedPath(`${h}/.bash_history`), 'gizli dosya');
+  assert.equal(deniedPath('/r/.gitconfig'), 'gizli dosya');
+  assert.ok(deniedPath(`${h}/.npmrc`));
+  assert.ok(deniedPath(`${h}/.netrc`));
+  assert.equal(deniedPath(`${h}/Library/Keychains/x.db`), 'gizli dizin', 'non-dot DENY_DIRS still apply');
+  assert.equal(deniedPath(`${h}/docs/a.b.c.pdf`), null, 'a dot inside a name is fine');
+});
+
+test('defaultRoots: never the home folder, nor an orchestrator cwd that is (or holds) home', () => {
+  const ev = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'ev-')));
+  const proj = path.join(ev, 'proje'); fs.mkdirSync(proj);
+  assert.deepEqual(defaultRoots(undefined, ev), ['/srv/hub/repos', '/tmp/claude-*']);
+  assert.deepEqual(defaultRoots(ev, ev), ['/srv/hub/repos', '/tmp/claude-*'], 'orchestrator in ~ → no cwd root');
+  assert.deepEqual(defaultRoots(ev + '/', ev), ['/srv/hub/repos', '/tmp/claude-*']);
+  assert.deepEqual(defaultRoots('/', ev), ['/srv/hub/repos', '/tmp/claude-*'], '/ holds home');
+  assert.deepEqual(defaultRoots(proj, ev), [proj, '/srv/hub/repos', '/tmp/claude-*'], 'a project dir under ~ is fine');
+  const f = put(path.join(ev, 'belge.pdf'), '%PDF');
+  const r = resolveRoots(defaultRoots(ev, ev), ev);
+  assert.throws(() => checkSendFile(f, r), /dışında/, 'a file in ~ is outside the default roots');
+});
+
+test('fileRoots with ~: a normal file in home is allowed, a dot segment still refused', () => {
+  const ev = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'ev-')));
+  const r = resolveRoots(['~'], ev);
+  const ok = put(path.join(ev, 'Belgeler', 'rapor.pdf'), '%PDF');
+  assert.equal(checkSendFile(ok, r).path, ok);
+  const key = put(path.join(ev, '.config', 'x', 'key'), 'secret');
+  assert.throws(() => checkSendFile(key, r), /^Error: dosya key: gizli dosya, gönderilmez$/);
+  for (const n of ['.npmrc', '.netrc', '.zsh_history']) assert.throws(() => checkSendFile(put(path.join(ev, n), 'x'), r), /gizli/, n);
+  fs.symlinkSync(key, path.join(ev, 'masum.txt'));
+  assert.throws(() => checkSendFile(path.join(ev, 'masum.txt'), r), /gizli/, 'through a symlink too');
 });
 
 test('checkSendFile: a denied file inside a root is still refused (also through a symlink)', () => {
