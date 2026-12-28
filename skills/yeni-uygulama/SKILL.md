@@ -56,13 +56,30 @@ Henüz konuşulmamış `var` adımının Karar hücresi boş kalır; "ilk açık
 
 | # | Adım | Konuşulacak sorular | Çıktı |
 |---|---|---|---|
-| 1 | **Fikir ve eleme** | Kim, hangi anda, neden açacak? Bugün bunu neyle çözüyor? **Eleme:** insanlar bunu mağazada arıyor mu, para ödeyen var mı, rakipler ne kazanıyor ve neyi kötü yapıyor, kullanıcıya reklam bütçesi olmadan nasıl ulaşırız? | 3-4 cümlelik tanım, kaynaklı pazar notu ve açık bir öneri: yap / değiştir / yapma (son söz kullanıcıda) |
+| 1 | **Fikir ve eleme** | Kim, hangi anda, neden açacak? Bugün bunu neyle çözüyor? **Eleme:** aşağıdaki 4 soru ve satıcı-alıcı denemesi. Ürün mobil olmak zorunda değil: web, bot ya da mobil hangisi uyuyor? | 3-4 cümlelik tanım, kaynaklı pazar notu ve açık bir öneri: yap / değiştir / yapma (son söz kullanıcıda) |
 | 2 | **Taslak** | Uygulama nasıl bir şey olabilir? Birbirinden gerçekten farklı 2-3 yön, her birinin ana ekranı ve zayıf yanı | Seçilen yön |
 | 3 | **Özellikler ve kapsam** | İlk sürümde ne var, ne yok? Onsuz olmaz denen tek özellik hangisi? | v1 / sonra listesi, ekran listesi |
 | 4 | **Ödeme** | Ücretsiz mi, tek seferlik mi, abonelik mi, karma mı? Ne ücretsiz, ne ücretli? Fiyat, deneme süresi, ödeme ekranı ne zaman çıkar? | Para modeli ve fiyatlar |
 | 5 | **Giriş** | Hesap gerekli mi? Gerekliyse mail, Apple, Google? Hesapsız ne yapılabilir? (Hesap varsa uygulama içinden hesap silme zorunlu) | Giriş kararı |
 | 6 | **Sunucu ve veri** | Her şey telefonda kalabilir mi? Yedekleme, eşitleme, yapay zekâ, ortak içerik gerekiyor mu? Aylık maliyet? Kişisel veri ve KVKK? | Sunucu var/yok, veri listesi, maliyet |
 | 7 | **Tutma** | Kullanıcı ertesi gün ve ertesi ay neden dönsün? Doğal kullanım sıklığı ne: günlük mü, haftalık mı, gerektikçe mi? Bildirim, widget, içerik temposu? Hedef süre ve geri dönüş oranı? | Tutma stratejisi ve ölçülecek 2-3 sayı |
+
+### 1. adım: fikir nasıl elenir?
+
+**Dolu pazar tek başına eleme nedeni değildir**; ödeyen müşteri olduğunu gösterir. Her fikre şu 4 soru sorulur, cevabın yanına kaynağı ya da "bilmiyoruz" yazılır:
+
+1. İnsanlar buna bugün para ödüyor mu?
+2. Mevcut ürünlerden memnun olmayan, tarif edebildiğimiz bir grup var mı?
+3. O gruba reklam bütçesi olmadan ulaşabiliyor muyuz? İlk 10 müşteri nereden gelecek?
+4. Onlar için tek bir şeyi belirgin daha iyi yapabilir miyiz?
+
+**Satıcı-alıcı denemesi.** İki ayrı agent karşılıklı konuşur, en fazla 6 tur:
+
+- **Alıcı** önce gerçek yorum ve şikâyetleri okur, kişiliğini onlardan kurar; kaynaksız özelliğe "varsayım" yazar. Varsayılan kararı "hayır"dır. Rakip varken neden biz, hata olursa ne olur, kaç lira diye sorar.
+- **Satıcı** fikri satar ve itiraza göre teklifi daraltabilir. Müşteri, sonuç ya da rakam uyduramaz.
+- **Çıktı:** konuşmanın tamamı, cevapsız kalan itirazlar, teklifin nasıl değiştiği ve gerçek müşteriye sorulacak 5 soru.
+
+**Sonuç nasıl okunur?** Satıcı ana itirazlara cevap veremediyse fikir değişir ya da elenir. Alıcı ikna olduysa bu "yap" demek değildir: yapay zekâ kolay ikna olur ve para ödemez. Sıradaki iş aynı soruları 5-10 gerçek kişiye sormaktır. Son söz kullanıcıda.
 
 ## B. Konuşma: nasıl görünüyor, nasıl hissettiriyor?
 
