@@ -5,8 +5,8 @@
 export type TgButton = { text: string; data: string };
 // chatType/fromId: the chat's kind ('private', 'group', …) and the sender's user id; the bridge only takes a private
 // chat whose id is the sender's own.
-// file: a photo (its largest size) or a document sent by the user; caption is the text under it.
-export type TgFile = { kind: 'photo' | 'document'; fileId: string; size?: number; name?: string; mime?: string };
+// file: a photo (its largest size), a video (video notes too) or a document sent by the user; caption is the text under it.
+export type TgFile = { kind: 'photo' | 'video' | 'document'; fileId: string; size?: number; name?: string; mime?: string };
 export type TgUpdate = { id: number; chatId: number; chatType?: string; fromId?: number; text?: string; caption?: string; file?: TgFile; callback?: { id: string; data: string; messageId: number } };
 
 const MAX_DATA = 64;          // Telegram's callback_data limit, in bytes
@@ -30,7 +30,8 @@ const who = (chat: any, from: any) => ({
   ...(Number.isSafeInteger(from?.id) ? { fromId: Number(from.id) } : {}),
 });
 
-// The file in a message: the largest photo size (by bytes, else pixels), or the document.
+// The file in a message: the largest photo size (by bytes, else pixels), the video or video note, or the document (an
+// animation comes as one too, an mp4).
 function fileOf(m: any): TgFile | undefined {
   const size = (x: any) => (Number.isSafeInteger(x?.file_size) && x.file_size >= 0 ? { size: Number(x.file_size) } : {});
   if (Array.isArray(m.photo) && m.photo.length) {
@@ -39,9 +40,10 @@ function fileOf(m: any): TgFile | undefined {
     const best = ps.reduce((a: any, p: any) => (a === undefined || Number(p.file_size ?? 0) > Number(a.file_size ?? 0) || (Number(p.file_size ?? 0) === Number(a.file_size ?? 0) && area(p) > area(a)) ? p : a), undefined);
     return best ? { kind: 'photo', fileId: best.file_id, ...size(best) } : undefined;
   }
-  const d = m.document;
+  const v = m.video ?? m.video_note;
+  const d = v ?? m.document;
   if (typeof d?.file_id !== 'string') return undefined;
-  return { kind: 'document', fileId: d.file_id, ...size(d), ...(typeof d.file_name === 'string' ? { name: d.file_name } : {}), ...(typeof d.mime_type === 'string' ? { mime: d.mime_type } : {}) };
+  return { kind: v ? 'video' : 'document', fileId: d.file_id, ...size(d), ...(typeof d.file_name === 'string' ? { name: d.file_name } : {}), ...(typeof d.mime_type === 'string' ? { mime: d.mime_type } : {}) };
 }
 
 // One raw Telegram Update (as getUpdates returns it, or an external source prints it) → TgUpdate.
