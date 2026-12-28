@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type Profile, type TelegramUser } from './config.ts';
 import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
@@ -234,6 +234,17 @@ export function launchFor(p: Profile, cwd?: string, sock = SOCK): { args: string
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ permission: { bash } });
   }
   return { args, env };
+}
+
+// Skills shipped with coban (skills/<name>/SKILL.md), for the orchestrator only: Claude Code loads each folder as a
+// plugin for that session, nothing is written to the user's ~/.claude*. The folder of the skill itself, not skills/:
+// Claude Code lists nothing for the parent (checked with 2.1.358). Other CLIs, or a folder that is missing: no flag.
+export function orchSkillArgs(p: Pick<Profile, 'cmd'>, root = ROOT): string[] {
+  if (!isClaudeCmd(p)) return [];
+  const dir = path.join(root, 'skills');
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir).sort(); } catch {}
+  return names.filter((n) => fs.existsSync(path.join(dir, n, 'SKILL.md'))).map((n) => `--plugin-dir ${q(path.join(dir, n))}`);
 }
 
 // ── account rule (multi-user spec §5.9): which account an owner's job may run on ──
@@ -698,6 +709,7 @@ export class Hub extends EventEmitter {
     let task = o.task?.trim() ?? '';
     if (o.role === 'orchestrator') {
       const brief = ORCH_PROMPT(id, this.cfg.profiles, orkestraNotlari());
+      parts.push(...orchSkillArgs(p));
       if (p.cmd.startsWith('claude')) parts.push(`--append-system-prompt ${q(brief)}`);
       // Any other CLI (codex, opencode, cursor, gemini, ...) has no portable system-prompt flag: brief it as its first message.
       else task = brief + '\n\nBu talimatı oku ve yalnızca "hazır" de; kullanıcının isteğini bekle.' + (task ? '\n\n' + task : '');

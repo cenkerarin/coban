@@ -50,6 +50,7 @@
   "files": [
     "bin/",
     "dist/",
+    "skills/",
     "README.md",
     "LICENSE"
   ],
