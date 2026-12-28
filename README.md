@@ -229,7 +229,11 @@ warning.
 
 **From the phone:** plain text goes to the orchestrator as `[<name>] <text>` (the prefix is always the real sender);
 the orchestrator answers one person with `coban post user:<name>` and everyone with `coban post user`. A photo or a
-document (image, PDF, text; up to 20 MB) is saved as `~/.coban/telegram-dosya/<name>/<date>-<id>.<ext>` (mode 600, removed after 30 days; `COBAN_TG_DOSYA` moves it) and goes on as `[<name>] <caption> (görsel|dosya: <path>)`. Command answers
+document (image, PDF, text; up to 20 MB) is saved as `~/.coban/telegram-dosya/<name>/<date>-<id>.<ext>` (mode 600, removed after 30 days; `COBAN_TG_DOSYA` moves it) and goes on as `[<name>] <caption> (görsel|dosya: <path>)`. A video
+(mp4/mov, up to 20 MB, sound ignored) is saved the same way and turned into at most 12 pictures (scene changes plus a
+fixed interval, longest side 1280 px, the second in the name) in `<date>-<id>-kareler/`; the orchestrator gets
+`[<name>] <caption> (video: <length>, N kare: <dir>, <names>)`. This needs `ffmpeg` and `ffprobe` (5.1 or newer) on the
+machine; without them, or if they fail or take over 4 minutes, the video is kept and its path goes on with the reason. Command answers
 go only to who asked (`/dur` is told to everyone); commands: `/durum` (agents), `/maliyet` (cost),
 `/oku <id>` (last 30 lines of a worker's screen, redacted), `/onaylar` (re-sends what is pending, with buttons),
 `/dur <id>` (kill). The phone can only call `gate_decide`, `approve` (yes/no), `plan_approve`, `plan_reject`, `post`,

@@ -16,6 +16,7 @@ import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } 
 import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate, type TgUpload } from './telegram-api.ts';
 import { mimeOf, readSendFile, type SendFile } from './tgfile.ts';
 import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
+import { durationText, extractFrames, type VideoTools } from './tgvideo.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
@@ -51,25 +52,30 @@ type RetroView = { hafta: string; n: number; tur: string; baslik: string; gerekc
 const RETRO_MAC = new Set(['kural', 'config']);
 // source: updates from an external command (config telegram.source, src/update-source.ts) instead of getUpdates.
 // conflictWaits: pollLoop's waits between 409s (tests shorten them; default CONFLICT_WAITS).
-// fileDir: where files the users send are kept (default fileDir()).
-export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[]; fileDir?: string };
+// fileDir: where files the users send are kept (default fileDir()). video: ffmpeg/ffprobe and their time limit (tests).
+export type BridgeCfg = { users: TelegramUser[]; notifyDelay: number; source?: { cmd: string[]; maxAgeSec: number }; conflictWaits?: readonly number[]; fileDir?: string; video?: VideoTools };
 // A gate as the phone shows it: class badge, the exact command, and (approvers set) who may decide.
 type GateView = { seq: number; from: string; title: string; detail: string; cls?: string; run?: string[]; owner?: string; approvers?: string[] };
 type Api = Pick<TgApi, 'send' | 'edit' | 'answer' | 'getUpdates'> & Partial<Pick<TgApi, 'fetchFile' | 'sendPhoto' | 'sendDocument' | 'sendMediaGroup'>>;
 
 // Photos and documents from the users: kept under <fileDir>/<ad>/<date>-<update id>.<ext> (dir 700, file 600),
-// removed after FILE_KEEP_DAYS. Only images, PDFs and text, up to FILE_MAX bytes (Telegram's getFile limit).
+// removed after FILE_KEEP_DAYS. Only images, PDFs, text and mp4/mov videos, up to FILE_MAX bytes (Telegram's getFile
+// limit). A video's frames (src/tgvideo.ts) are in <date>-<update id>-kareler/ next to it.
 export const FILE_MAX = 20 * 1024 * 1024;
 export const FILE_KEEP_DAYS = 30;
 export const fileDir = () => process.env.COBAN_TG_DOSYA || path.join(STATE_DIR, 'telegram-dosya');
 const FILE_TYPES = /^(image\/|text\/|application\/(pdf|json|xml)$)/i;
 const FILE_EXTS = /^(jpe?g|png|gif|webp|heic|bmp|tiff?|svg|pdf|txt|md|csv|tsv|log|json|xml|ya?ml|html?)$/i;
+const VIDEO_TYPES = /^video\/(mp4|quicktime|x-m4v)$/i;
+const VIDEO_EXTS = /^(mp4|mov|m4v)$/i;
+const FRAMES_DIR = /-kareler$/;
 const extOf = (s?: string) => { const m = /\.([A-Za-z0-9]{1,8})$/.exec(s ?? ''); return m ? m[1].toLowerCase() : ''; };
-// Photos always pass; a document by its mime type, else by its name's extension.
-const fileOk = (f: TgFile) => f.kind === 'photo' || (f.mime ? FILE_TYPES.test(f.mime) : FILE_EXTS.test(extOf(f.name)));
+// A document is judged by its mime type, else by its name's extension; a photo or video always passes.
+const isVideo = (f: TgFile) => f.kind === 'video' || (f.kind === 'document' && (f.mime && f.mime !== 'application/octet-stream' ? VIDEO_TYPES.test(f.mime) : VIDEO_EXTS.test(extOf(f.name))));
+const fileOk = (f: TgFile) => isVideo(f) || f.kind === 'photo' || (f.mime ? FILE_TYPES.test(f.mime) : FILE_EXTS.test(extOf(f.name)));
 const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 15);   // 20261224-153012
 
-// Removes files older than `days` under dir/<ad>/ (and a <ad> dir left empty). Never throws.
+// Removes files and frame directories older than `days` under dir/<ad>/ (and a <ad> dir left empty). Never throws.
 export function pruneFiles(dir: string, now: number, days = FILE_KEEP_DAYS): number {
   let n = 0;
   let ads: string[];
@@ -80,7 +86,12 @@ export function pruneFiles(dir: string, now: number, days = FILE_KEEP_DAYS): num
       if (!fs.lstatSync(sub).isDirectory()) continue;
       for (const f of fs.readdirSync(sub)) {
         const p = path.join(sub, f);
-        try { const st = fs.lstatSync(p); if (st.isFile() && now - st.mtimeMs > days * 86_400_000) { fs.unlinkSync(p); n++; } } catch {}
+        try {
+          const st = fs.lstatSync(p);
+          if (now - st.mtimeMs <= days * 86_400_000) continue;
+          if (st.isFile()) { fs.unlinkSync(p); n++; }
+          else if (st.isDirectory() && FRAMES_DIR.test(f)) { fs.rmSync(p, { recursive: true, force: true }); n++; }
+        } catch {}
       }
       if (!fs.readdirSync(sub).length) fs.rmdirSync(sub);
     } catch {}
@@ -149,6 +160,9 @@ export class Bridge extends EventEmitter {
   private resumeTimer?: ReturnType<typeof setTimeout>;
   private seenIds = new Set<number>();              // update ids handed on (poll restarted after a pause may repeat some)
   private prunedAt = 0;                             // last pruneFiles (at most hourly)
+  private stopSignal?: AbortSignal;                 // start()'s: ends a running ffmpeg too
+  /** Settles when every video taken so far has been turned into frames (one at a time) and passed on. */
+  videos: Promise<void> = Promise.resolve();
   /** Last time a listed user wrote or pressed a button (ms; 0 = never). */
   lastUserActivityAt = 0;
 
@@ -179,6 +193,7 @@ export class Bridge extends EventEmitter {
   // bridge detaches from the hub and emits 'conflict'. A source's problems are emitted as 'sourceError', and
   // 'sourceHealthy' once it works again after one.
   start(signal: AbortSignal) {
+    this.stopSignal = signal;
     this.attach();
     this.kick();
     signal.addEventListener('abort', () => { this.detach(); if (this.resumeTimer) clearTimeout(this.resumeTimer); }, { once: true });
@@ -673,13 +688,15 @@ export class Bridge extends EventEmitter {
     await this.sendTo(user, '✓ orkestratör temizlendi');
   }
 
-  // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)".
+  // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)". A video is
+  // saved here too, but its frames are made in the background: the update loop goes on meanwhile.
   private async onFile(user: TelegramUser, u: TgUpdate, f: TgFile) {
     const answer = (s: string) => this.sendTo(user, s);
-    const orch = this.hub.orchestratorId;
+    const orch = this.hub.orchestratorId, video = isVideo(f);
+    const tooBig = `⚠️ video çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB): videoyu kısalt ya da ekran kaydını küçült (düşük çözünürlük)`;
     if (!orch) { await answer('orkestratör açık değil; dosya iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
-    if (!fileOk(f)) { await answer('⚠️ bu dosya türü alınmıyor (yalnız görsel, PDF, metin)'); return; }
-    if ((f.size ?? 0) > FILE_MAX) { await answer(`⚠️ dosya çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB)`); return; }
+    if (!fileOk(f)) { await answer('⚠️ bu dosya türü alınmıyor (yalnız görsel, PDF, metin, mp4/mov video)'); return; }
+    if ((f.size ?? 0) > FILE_MAX) { await answer(video ? tooBig : `⚠️ dosya çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB)`); return; }
     if (!this.api.fetchFile) { await answer('⚠️ dosya alınamıyor'); return; }
     try {
       const { path: tgPath, data } = await this.api.fetchFile(f.fileId, FILE_MAX);
@@ -687,17 +704,47 @@ export class Bridge extends EventEmitter {
       const dir = path.join(base, user.ad);
       fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
       try { fs.chmodSync(base, 0o700); fs.chmodSync(dir, 0o700); } catch {}
-      const ext = extOf(f.name) || extOf(tgPath) || (f.kind === 'photo' ? 'jpg' : 'bin');
+      const ext = extOf(f.name) || extOf(tgPath) || (f.kind === 'photo' ? 'jpg' : video ? 'mp4' : 'bin');
       const file = path.join(dir, `${stamp(this.now())}-${u.id}.${ext}`);
       fs.writeFileSync(file, data, { mode: 0o600, flag: 'wx' });
       if (this.now() - this.prunedAt > 3_600_000) { this.prunedAt = this.now(); pruneFiles(base, this.now()); }
       const image = f.kind === 'photo' || /^image\//i.test(f.mime ?? '');
       const caption = (u.caption ?? '').trim();
+      if (video) {
+        await answer('🎬 video alındı, kareler çıkarılıyor');
+        this.videos = this.videos.then(() => this.onVideo(user, caption, file)).catch(() => {});
+        return;
+      }
       await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file})` });
       await answer(`📎 ${image ? 'görsel' : 'dosya'} orkestratöre iletildi`);
     } catch (e: any) {
+      if (video && /too big|çok büyük|20 MB/i.test(String(e?.message))) { await answer(tooBig); return; }
       await answer(`⚠️ dosya alınamadı: ${e?.message ?? e}`);
     }
+  }
+
+  // A saved video: its frames, then one message "[ad] <caption> (video: <length>, N kare: <dir>, <names>)". Without
+  // frames (no ffmpeg, an error, too slow) the video's path and the reason go on instead.
+  private async onVideo(user: TelegramUser, caption: string, file: string) {
+    const dir = file.replace(/\.[^.]+$/, '') + '-kareler';
+    let note: string, done: string;
+    try {
+      const { duration, names } = await extractFrames(file, dir, this.cfg.video, this.stopSignal);
+      note = `video: ${durationText(duration)}, ${names.length} kare: ${dir}, ${names.join(' ')}`;
+      done = `🎬 video orkestratöre iletildi (${names.length} kare, ses yok)`;
+    } catch (e: any) {
+      if (this.stopSignal?.aborted) return;
+      note = `video: ${file}, kare çıkarılamadı: ${e?.message ?? e}`;
+      done = `⚠️ video kaydedildi ama kare çıkarılamadı (${e?.message ?? e}); orkestratöre yalnız dosya yolu iletildi, videoyu izleyemez: ekran görüntüsü at`;
+    }
+    try {
+      const orch = this.hub.orchestratorId;   // it may have changed meanwhile
+      if (!orch) throw new Error('orkestratör açık değil');
+      await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${note})` });
+    } catch (e: any) {
+      done = `⚠️ video kaydedildi ama orkestratöre iletilemedi: ${e?.message ?? e}`;
+    }
+    await this.sendTo(user, done);
   }
 
   private async onText(user: TelegramUser, raw: string) {
