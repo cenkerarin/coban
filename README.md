@@ -394,6 +394,18 @@ orchestrator — dashed, dimmed nodes by depth, `after` edges, warnings in red �
 tells it `plan reddedildi`. Only the orchestrator (or you) may propose; only you decide — in the window, or with
 `coban plan --approve|--reject` from your own terminal (confirmed in the window like other user-rights requests).
 
+## Shipped skills
+
+`skills/<name>/SKILL.md` folders come with coban and are given to a Claude Code orchestrator at launch
+(`claude --plugin-dir <coban>/skills/<name>`, for that session only; nothing is written to `~/.claude*`). Workers don't
+get them, and an orchestrator on another CLI starts as before, without them.
+
+- **yeni-uygulama** — tell the orchestrator a new app or game idea in plain words (here or on Telegram; no command). It
+  proposes which of 20 steps the idea needs, talks them through one per message, and writes each decision to
+  `docs/kararlar.md` in the app's repo (until there is one: `~/.coban/uygulamalar/<slug>/kararlar.md`), where a later
+  session picks it up. No coding worker is opened before you answer the one-page summary with "başla". That is an
+  instruction to the orchestrator, not a lock in the hub.
+
 ## Gates (`coban gate`)
 
 A gate is the human's word on an irreversible step, for tools that run inside a worker (e.g. a release script before submitting
