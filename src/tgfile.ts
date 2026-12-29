@@ -143,6 +143,27 @@ export function readSendFile(f: SendFile, extraDeny: readonly string[] = []): Bu
   } finally { fs.closeSync(fd); }
 }
 
+// `coban dosya <name>`: a file a person sent on Telegram, for that person's own runAs agents (they can't open coban's
+// private directory). By name only, within base/<ad>: no separators or dots-only names, neither the directory nor the
+// file a symlink, a regular file, at most `max` bytes. "Not there" and "someone else's" read the same.
+export function readPersonFile(base: string, ad: string, input: unknown, max: number): Buffer {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input) || path.basename(input) !== input) throw new Error('dosya: yalnız dosya adı verilir (yol değil)');
+  if (!/^[a-z0-9-]{1,20}$/.test(ad)) throw new Error('dosya: geçersiz sahip');
+  const root = real(base), dir = root && path.join(root, ad);
+  if (!dir || real(dir) !== dir || real(path.join(dir, input)) !== path.join(dir, input)) return fail(input, 'bulunamadı');
+  let fd: number;
+  try { fd = fs.openSync(path.join(dir, input), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)); } catch { return fail(input, 'bulunamadı'); }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) fail(input, 'düzenli dosya değil');
+    if (st.size > max) fail(input, `çok büyük (en çok ${mb(max)})`);
+    const b = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < b.length) { const n = fs.readSync(fd, b, off, b.length - off, off); if (n <= 0) break; off += n; }
+    return b.subarray(0, off);
+  } finally { fs.closeSync(fd); }
+}
+
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', zip: 'application/zip', html: 'text/html', svg: 'image/svg+xml', gif: 'image/gif', mp4: 'video/mp4' };
 export function mimeOf(name: string): string {
   return MIME[path.extname(name).slice(1).toLowerCase()] ?? 'application/octet-stream';

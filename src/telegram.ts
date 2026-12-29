@@ -40,6 +40,7 @@ export type BridgeHub = EventEmitter & {
   gates: { list(): GateView[] };
   plan?: { seq: number; title: string; nodes: any[]; warnings?: string[]; from?: string };
   orchestratorId: string;
+  orchestratorOf?(ad: string): { id: string; kapali: boolean; kendi?: boolean };   // whose messages go where: a person's own orchestrator, or the main one
   list?(): { id: string; role: string; status: string; task?: string }[];
   record?(e: HistoryEntry): void;
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
@@ -100,6 +101,7 @@ const clip = (s: string, max = MAX_OUT) => (s.length > max ? cutText(s, max - 1)
 const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id> · /temizle (orkestratörün hafızasını sıfırlar)\n/ ile başlamayan mesaj orkestratöre gider.';
 // /temizle: the orchestrator's CLI gets one '/clear' (the hub types a user's slash command as is), after a button press.
 const CLEAR_ASK = 'Orkestratörün hafızası (bu konuşma) sıfırlanacak; Trello, memory ve raporlar kalır. Emin misin?';
+const ANA_ORK = 'ana orkestratöre iletildi (kendi orkestratörün açık değil)';
 const CLEAR_TTL = 5 * 60_000;                     // an unanswered question expires
 const CLEAR_OK = new Set(['idle', 'blocked']);    // working → never; starting/limited/error/exited → not either
 const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
@@ -628,25 +630,29 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  // The orchestrator's status, or undefined (none open / not listed).
-  private async orchStatus(): Promise<string | undefined> {
-    const orch = this.hub.orchestratorId;
+  // The orchestrator a user's messages go to. kapali: they have one of their own but it isn't open (id = the main one).
+  private orchOf(user: TelegramUser): { id: string; kapali: boolean; kendi?: boolean } { return this.hub.orchestratorOf?.(user.ad) ?? { id: this.hub.orchestratorId, kapali: false }; }
+
+  // That orchestrator's status, or undefined (none open / not listed).
+  private async orchStatus(orch: string): Promise<string | undefined> {
     if (!orch) return undefined;
     const all = this.hub.list ? this.hub.list() : ((await this.call('agents')).agents ?? []);
     return all.find((a: any) => a.id === orch)?.status;
   }
 
   // Why the orchestrator can't be cleared now, or undefined if it can.
-  private async clearBlocker(): Promise<string | undefined> {
-    if (!this.hub.orchestratorId) return 'orkestratör açık değil';
-    const st = await this.orchStatus();
+  private async clearBlocker(user: TelegramUser): Promise<string | undefined> {
+    const o = this.orchOf(user);
+    if (o.kapali) return 'kendi orkestratörün açık değil';   // never the main one's memory instead
+    if (!o.id) return 'orkestratör açık değil';
+    const st = await this.orchStatus(o.id);
     if (st === 'working') return 'orkestratör şu an çalışıyor, bitince dene';
     if (!st || !CLEAR_OK.has(st)) return `orkestratör temizlenemez (durum: ${st ?? 'bilinmiyor'})`;
     return undefined;
   }
 
   private async askClear(user: TelegramUser) {
-    const no = await this.clearBlocker();
+    const no = await this.clearBlocker(user);
     if (no) { await this.sendTo(user, `⚠️ ${no}`); return; }
     const k = String(++this.clearSeq);
     this.clearAsk.set(k, { chatId: user.chatId, at: this.now() });
@@ -664,10 +670,12 @@ export class Bridge extends EventEmitter {
     }
     this.clearAsk.delete(k);
     if (!ok) { await this.reply(cb.id, 'vazgeçildi'); await this.edit(user.chatId, cb.messageId, '✖ vazgeçildi'); return; }
-    const no = await this.clearBlocker();
+    const no = await this.clearBlocker(user);
     if (no) { await this.reply(cb.id, no); await this.edit(user.chatId, cb.messageId, `⚠️ ${no}; temizlenmedi`); return; }
-    await this.call('post', { to: this.hub.orchestratorId, text: '/clear' });
-    try { this.hub.record?.({ ts: this.now(), kind: 'event', id: 'telegram_temizle', text: `telegram_temizle: ${this.hub.orchestratorId} /clear — telegram:${user.ad}`, by: `telegram:${user.ad}` }); } catch {}
+    const { id: orch, kapali } = this.orchOf(user);   // again: it may have closed during the check
+    if (kapali) { await this.reply(cb.id, 'kendi orkestratörün açık değil'); return; }
+    await this.call('post', { to: orch, text: '/clear' });
+    try { this.hub.record?.({ ts: this.now(), kind: 'event', id: 'telegram_temizle', text: `telegram_temizle: ${orch} /clear — telegram:${user.ad}`, by: `telegram:${user.ad}` }); } catch {}
     await this.reply(cb.id, '✓ temizlendi');
     await this.edit(user.chatId, cb.messageId, `✓ ${user.ad} onayladı ${this.hhmm()}`);
     await this.sendTo(user, '✓ orkestratör temizlendi');
@@ -676,7 +684,7 @@ export class Bridge extends EventEmitter {
   // A photo or document: saved for the orchestrator, then posted as "[ad] <caption> (görsel|dosya: <path>)".
   private async onFile(user: TelegramUser, u: TgUpdate, f: TgFile) {
     const answer = (s: string) => this.sendTo(user, s);
-    const orch = this.hub.orchestratorId;
+    const { id: orch, kapali, kendi } = this.orchOf(user);
     if (!orch) { await answer('orkestratör açık değil; dosya iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
     if (!fileOk(f)) { await answer('⚠️ bu dosya türü alınmıyor (yalnız görsel, PDF, metin)'); return; }
     if ((f.size ?? 0) > FILE_MAX) { await answer(`⚠️ dosya çok büyük (en çok ${FILE_MAX / 1024 / 1024} MB)`); return; }
@@ -693,8 +701,8 @@ export class Bridge extends EventEmitter {
       if (this.now() - this.prunedAt > 3_600_000) { this.prunedAt = this.now(); pruneFiles(base, this.now()); }
       const image = f.kind === 'photo' || /^image\//i.test(f.mime ?? '');
       const caption = (u.caption ?? '').trim();
-      await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file})` });
-      await answer(`📎 ${image ? 'görsel' : 'dosya'} orkestratöre iletildi`);
+      await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file}${kendi ? ` · almak için: coban dosya ${path.basename(file)}` : ''})` });
+      await answer(`📎 ${image ? 'görsel' : 'dosya'} ${kapali ? ANA_ORK : 'orkestratöre iletildi'}`);
     } catch (e: any) {
       await answer(`⚠️ dosya alınamadı: ${e?.message ?? e}`);
     }
@@ -706,11 +714,11 @@ export class Bridge extends EventEmitter {
     const answer = (s: string) => this.sendTo(user, s);
     try {
       if (!text.startsWith('/')) {
-        const orch = this.hub.orchestratorId;
+        const { id: orch, kapali } = this.orchOf(user);
         if (!orch) { await answer('orkestratör açık değil; mesaj iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
         // The prefix is always the real sender's; a "[name]" inside the text is only text.
         await this.call('post', { to: orch, text: `[${user.ad}] ${text}` });
-        await answer('📨 orkestratöre iletildi');
+        await answer(`📨 ${kapali ? ANA_ORK : 'orkestratöre iletildi'}`);
         return;
       }
       const [head, ...args] = text.split(/\s+/);

@@ -608,6 +608,33 @@ not other users. A sudoers line limits what alice may run as bob, e.g.
 `env_keep += COBAN_TOKEN` for that command (e.g. `Defaults!/usr/local/bin/coban-worker env_keep += "COBAN_TOKEN"`),
 or the worker reaches coban without its token. `coban doctor` reports each runAs user whose `workerSocket` is missing or whose wrapper can't be run.
 
+**A person's own orchestrator (`orchestrator`).** By default everyone's messages go to the one orchestrator. Give a
+linked person an `orchestrator` (a profile id) and they get their own: id `orkestra-<ad>`, on their accounts, through
+their `runAs` wrapper if they have one. Their Telegram messages, files and `/temizle` then go to it, and so do the
+notices about their jobs. Without the field nothing changes.
+
+```json
+{ "ad": "bob", "chatId": 222222222, "rol": "dev", "profiller": ["h2", "h3"], "sonCare": ["h4"],
+  "runAs": "sudo -n -u bob -- /usr/local/bin/coban-worker",
+  "orchestrator": "h2", "cwd": "/home/bob/work" }
+```
+
+- **`cwd`:** where it starts. Required with `runAs` (an absolute path; coban doesn't look inside), otherwise coban's own directory.
+- **Opening.** It opens with the main orchestrator (`autoOrchestrator`, or the picker) and when the config changes. A
+  profile outside the person's `profiller`, a missing `cwd` or `workerSocket`: it isn't opened and the feed says why;
+  fixing the config tries again. After a crash it is reopened after 5 s, 30 s and 2 min, then left closed. Closing it on
+  purpose (`coban kill`, `/dur`) also leaves it closed until the config changes or coban restarts.
+- **Closed.** Messages and notices go to the main orchestrator and the person is told. `/temizle` is refused then.
+- **Limit.** It moves to the least spent account the person may use (`profiller`, then `sonCare`; same kind of CLI), never
+  to the main orchestrator's account. With none free it waits and the person is told.
+- **Rights.** It is not privileged like the main one. The hub lets it spawn, plan, send, read, wait, approve, key and kill
+  only for its own person's workers; the owner of what it opens is always that person. It can't see or change anyone
+  else's workers, messages, gates or plans, write to anyone else, send files, merge, decide gates, or touch rules, config
+  and retro. With `runAs`, `--worktree`/`--verify` stay refused. Without `runAs` it runs as coban's own OS user, which is
+  no wall against a hostile process: use `runAs` when the separation has to hold.
+- **Files.** What the person sends is kept in coban's private directory. `coban dosya <name>` (their orchestrator and their
+  runAs workers only, only their own files, up to 20 MB) copies one to the caller's temporary directory and prints its path.
+
 **Running without a terminal.** coban is a TUI; on a server keep it in tmux and attach when you want to look:
 
 ```sh

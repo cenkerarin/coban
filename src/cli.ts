@@ -97,6 +97,7 @@ Agent'ların içinden (veya başka bir terminalden):
                                       (varsayılan ~/.coban/eval/<zaman>/, 0600); bitmiş, basSha'lı, metni tam görevler, %70 iyi / %30 kötü;
                                       tüm sahipler dahil, olay.haric hariç, --sahip: yalnız sahipsizler + bunlar; ‹gizli›'li metin --maskeli ile
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
+  coban dosya <dosya-adı>            (kişinin kendi orkestratörü / runAs işçisi) o kişinin Telegram'dan gönderdiği dosyayı geçici dizine kopyalar, yolunu basar
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
   coban telegram list                   bağlı kişiler (ad · sohbetin son 4 hanesi)
@@ -498,6 +499,14 @@ async function main() {
       if (ms !== undefined && !(Number.isFinite(ms) && ms >= 0)) { console.error('coban gate-report: --ms negatif olmayan bir sayı olmalı'); process.exit(64); }
       const r = await call('gate_report', { seq, ok: !!flags.ok, summary: flags.summary, ...(typeof flags.undo === 'string' ? { undo: flags.undo } : {}), ...(ms !== undefined ? { ms } : {}) });
       return print(r, () => `gate #${seq}: sonuç bildirildi`);
+    }
+    case 'dosya': {
+      const name = pos[0] ?? '';
+      if (!name || path.basename(name) !== name) { console.error('kullanım: coban dosya <dosya-adı>'); process.exit(2); }
+      const r = await call('dosya', { ad: name });
+      const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coban-dosya-')), name);   // 0700, this user's
+      fs.writeFileSync(file, Buffer.from(r.data, 'base64'), { mode: 0o600, flag: 'wx' });
+      return print({ path: file }, () => file);
     }
     case 'idle': {
       let r: any;

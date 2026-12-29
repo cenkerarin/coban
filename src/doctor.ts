@@ -4,7 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CONFIG_PATH, SOCK } from './config.ts';
+import { CONFIG_PATH, orkCwd, orkUsers, SOCK } from './config.ts';
 import { claudeTokenName, hasSecret, readSecret, secretBackend, secretsDir, secretWrittenAt, setupHint, type Exec } from './secrets.ts';
 import { readToken, type TokenRead } from './usage-fetch.ts';
 import type { Profile } from './config.ts';
@@ -109,6 +109,16 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
     });
     if (bad.length) add(name, 'fail', `sarmalayıcı çalıştırılamaz: ${bad.join(', ')}`, 'yolu ve çalıştırma iznini kontrol et');
     else add(name, 'ok', `${words[words.length - 1]} çalıştırılabilir; işçi soketi ${cfg.workerSocket.path}`);
+  }
+
+  // People with an orchestrator of their own: a profile they may use, and a directory to start it in.
+  for (const u of orkUsers(cfg)) {
+    const pid = u.orchestrator.trim(), problems: string[] = [];
+    if (!cfg.profiles.some((p: Profile) => p.id === pid)) problems.push(`profil "${pid}" yok`);
+    else if (u.profiller && !u.profiller.includes(pid)) problems.push(`profil ${pid}, ${u.ad} için kapalı (profiller: ${u.profiller.join(', ')})`);
+    try { orkCwd(cfg, u); } catch (e: any) { problems.push(e.message); }
+    if (problems.length) add(`orkestratör ${u.ad}`, 'fail', problems.join('; '), 'telegram.users kaydındaki orchestrator / cwd / profiller alanlarını düzelt');
+    else add(`orkestratör ${u.ad}`, 'ok', `profil ${pid}`);
   }
 
   // Secret backend, and whether the bot token is readable — only its state, never its value.

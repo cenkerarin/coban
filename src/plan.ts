@@ -17,7 +17,8 @@ export type PlanNode = {
 };
 export type Plan = { title: string; nodes: PlanNode[]; cwd?: string };
 // The one plan waiting for the user's decision (hub.plan); `from` is who sent it, `seq` binds a decision to it.
-export type PendingPlan = Plan & { warnings: string[]; order: string[]; from: string; at: number; seq: number };
+// sahip: set when a person's own orchestrator sent it (that person; the decision is told to that orchestrator).
+export type PendingPlan = Plan & { warnings: string[]; order: string[]; from: string; at: number; seq: number; sahip?: string };
 export type PlanCheck = { errors: string[]; warnings: string[]; order: string[]; plan?: Plan };
 // killed: agents killed before finishing; a node may depend on one (it waits for a respawn under that name) or be it.
 // users: the Telegram users a node's `for` may name; a user's profiller/sonCare limit that node's profile.
