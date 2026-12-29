@@ -425,3 +425,43 @@ test('e2e: gerçek coban ikisini de açar; agents ve ekran ikisini gösterir; co
     assert.match(await c.cli('orkestra', 'dosya', 'not.txt'), /^ERR .*yalnız bir kişinin/);
   } finally { await c.stop(); }
 });
+
+// ── independent audit (kisi-denet) ──
+test('çökme: sinyalle ölen (OOM, SIGSEGV) orkestratör temiz çıkış sayılmaz, yeniden açılır', async () => {
+  const h = await open();
+  h.kisiBekleMs = [30, 30];
+  const eski = h.get('orkestra-b');
+  h.post('user', 'orkestra-b', '[b] bekleyen');
+  process.kill(eski.proc.pid, 'SIGKILL');   // node-pty: { exitCode: 0, signal: 9 }
+  await until(() => h.agents.get('orkestra-b') !== eski && h.agents.get('orkestra-b')?.exitCode === null, 5000, 20);
+  assert.ok(h.get('orkestra-b').inbox.some((m) => m.text === '[b] bekleyen'), 'mesajı yeni oturuma geçer');
+  assert.match(texts(h, 'user:b').join('\n'), /yeniden açılacak/);
+});
+
+test('isim taklidi: kişinin orkestratörü orkestra… adıyla işçi ya da plan düğümü açamaz (henüz orkestratörü olmayan kişinin adı dahil)', async () => {
+  const { h, call } = await setup();
+  for (const name of ['orkestra', 'orkestra-a', 'Orkestra-a', 'orkestra-c', 'orkestra-2']) {
+    await assert.rejects(call('spawn', { profile: 's1', task: 't', name }), /bu ad kullanılamaz/, name);
+    await assert.rejects(call('plan_set', { title: 'p', nodes: [{ id: name, profile: 's1', task: 't' }] }), /bu ad kullanılamaz/, name);
+  }
+  assert.deepEqual(h.order.filter((id) => /^orkestra/i.test(id)).sort(), ['orkestra', 'orkestra-b']);
+});
+
+test('isim taklidi: sayı eki de ayrılmış orkestra-<ad> adına denk gelmez', async () => {
+  const c = mk();
+  c.telegram!.users!.push({ ...B, ad: '2', chatId: 4, orchestrator: 'x', profiller: ['s1'] });   // orkestra-2: not opened (closed profile)
+  const h = await open(c);
+  assert.ok(!h.agents.has('orkestra-2'));
+  assert.equal(h.spawn({ profile: 'x', role: 'worker', name: 'orkestra', cwd: tmp }).id, 'orkestra-3');
+});
+
+test('limit: CLAUDE_CONFIG_DIR yazmayan ana hesap ile ~/.claude yazan profil aynı hesaptır', async () => {
+  const c = mk({ sonCare: [], profiller: ['s1', 's2'] });
+  const env = { s1: path.join(tmp, 'acc-s1'), s2: path.join(os.homedir(), '.claude') } as Record<string, string>;
+  for (const p of c.profiles) if (/^(o|s1|s2)$/.test(p.id)) Object.assign(p, { cmd: 'claude', promptArg: undefined, env: env[p.id] ? { CLAUDE_CONFIG_DIR: env[p.id] } : {} });
+  c.profiles.find((p) => p.id === 'o')!.cmd = 'claude --version';
+  const h = await open(c);
+  setStatus(h, 'orkestra-b', 'limited'); await tick();
+  assert.equal(h.get('orkestra-b').profile.id, 's1');
+  assert.match(texts(h, 'user:b').join('\n'), /başka uygun hesabın yok/);
+});

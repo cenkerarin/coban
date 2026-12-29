@@ -8,7 +8,7 @@ import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
 import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, orkCwd, orkId, orkUsers, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, type ApprovalRule, type Config, type OrkUser, type Profile, type TelegramUser } from './config.ts';
-import { agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
+import { accountKey, agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, isPermission, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
@@ -26,6 +26,7 @@ import { CAPTION_MAX, checkSendFile, defaultRoots, MAX_FILES, readPersonFile, re
 
 const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
 const CLEAN_EXIT = [0, 130, 143];
+const CLEAN_SIGNAL = [0, 1, 2, 15];   // none, HUP, INT, TERM
 const SETTLED: Status[] = ['idle', 'blocked', 'limited', 'error', 'exited'];
 
 // What each non-Claude CLI needs to cooperate with coban, added at launch unless the profile already decides it:
@@ -390,7 +391,7 @@ const handoffKind = (p: Profile) => (isClaude(p) ? 'claude' : p.cmd.trim().split
 // The login behind a profile: two Claude (or Codex) profiles with one config dir are one account.
 const hesapKey = (p: Profile) => {
   const k = handoffKind(p);
-  return k === 'claude' ? `claude:${p.env?.CLAUDE_CONFIG_DIR ?? ''}` : k === 'codex' ? `codex:${p.env?.CODEX_HOME ?? ''}` : p.id;
+  return k === 'claude' ? `claude:${accountKey(p)}` : k === 'codex' ? `codex:${p.env?.CODEX_HOME ?? ''}` : p.id;
 };
 // A reset time for a notice: "14:05" today-ish, with the date when it is further away.
 const when = (t: number) => {
@@ -813,14 +814,15 @@ export class Hub extends EventEmitter {
   private kisiCikti(a: Agent) {
     const ad = a.owner!, d = this.kisiDurum.get(ad);
     if (this.kapaniyor || !d || this.agents.get(a.id) !== a) return;
-    const temiz = CLEAN_EXIT.includes(a.exitCode as number);
+    const temiz = CLEAN_EXIT.includes(a.exitCode as number) && CLEAN_SIGNAL.includes(a.exitSignal);   // killed by OOM or SIGSEGV: exit code 0
+    const kod = a.exitSignal ? `sinyal ${a.exitSignal}` : `kod ${a.exitCode ?? '?'}`;
     if (Date.now() - d.acildi > KISI_SAGLAM_MS) d.deneme = 0;
     if (!temiz && d.deneme < this.kisiBekleMs.length) {
       const ms = this.kisiBekleMs[d.deneme++];
       d.timer = setTimeout(() => { d.timer = undefined; if (this.kisiDurum.get(ad) === d) this.kisiAc(ad); }, ms);
       d.timer.unref?.();
       this.kisiSoylendi.add(ad);
-      this.kisiyeYaz(ad, `orkestratörün beklenmedik şekilde kapandı (kod ${a.exitCode ?? '?'}); ${fmtDuration(ms)} sonra yeniden açılacak (deneme ${d.deneme}/${this.kisiBekleMs.length}). O sırada mesajların ana orkestratöre gider`);
+      this.kisiyeYaz(ad, `orkestratörün beklenmedik şekilde kapandı (${kod}); ${fmtDuration(ms)} sonra yeniden açılacak (deneme ${d.deneme}/${this.kisiBekleMs.length}). O sırada mesajların ana orkestratöre gider`);
       return;
     }
     d.dur = true;
@@ -828,7 +830,7 @@ export class Hub extends EventEmitter {
     a.inbox = a.inbox.filter((m) => m.delivered);
     this.kisiPosta(ad, posta);
     this.kisiSoylendi.add(ad);
-    const neden = temiz ? 'kapandı' : `${d.deneme} denemede de çöktü (kod ${a.exitCode ?? '?'}); yeniden denenmeyecek`;
+    const neden = temiz ? 'kapandı' : `${d.deneme} denemede de çöktü (${kod}); yeniden denenmeyecek`;
     this.kisiyeYaz(ad, `orkestratörün ${neden}; mesajların ana orkestratöre gidiyor`);
     if (!temiz) this.tellOrch(`${a.id} (${ad}'in orkestratörü) ${neden}; o kişinin mesajları ve bildirimleri sana gelecek`);
   }
@@ -899,7 +901,7 @@ export class Hub extends EventEmitter {
     const taken = (x: string) => this.agents.has(x) || this.queue.some((j) => j.id === x) || (kisi && this.killed.has(x) && this.eskiSahip.get(x) !== owner);
     checkName(base);
     if (!taken(base) && !RESERVED_IDS.has(base) && (ork || !this.orkIds().includes(base))) return base;
-    for (let n = 2; ; n++) if (!taken(`${base}-${n}`)) return `${base}-${n}`;
+    for (let n = 2; ; n++) if (!taken(`${base}-${n}`) && !this.orkIds().includes(`${base}-${n}`)) return `${base}-${n}`;
   }
 
   // ── owners: a job `for` a Telegram user runs only on that user's accounts (profilSec). Throws the refusal; "no
@@ -1530,7 +1532,7 @@ export class Hub extends EventEmitter {
       if (SLASH_CMD.test(text) && (this.privileged(from) || (!!this.kisiSahip(from) && this.kisiIsi(this.kisiSahip(from)!, to)))) { m.raw = true; m.text = text.trim(); }
       // First coban message to an agent that never got the worker brief (opened by hand): brief it now.
       else if (!a.briefed && a.role !== 'orchestrator') {
-        m.text = WORKER_PREAMBLE(a.id, a.owner ? this.hedef(a.owner) : this.orchestratorId || from) + m.text;
+        m.text = WORKER_PREAMBLE(a.id, (a.owner && this.orchestratorOf(a.owner).id) || this.orchestratorId || from) + m.text;
         a.briefed = true;
       }
       a.inbox.push(m);
@@ -2636,8 +2638,10 @@ export class Hub extends EventEmitter {
   // A file this owner sent on Telegram (src/tgfile.ts readPersonFile); the owner is the caller's, never the request's.
   private dosyaVer(ad: string, name: unknown) { return { ad: name, data: readPersonFile(fileDir(), ad, name, FILE_MAX).toString('base64') }; }
 
-  // A name left by another owner's unfinished job: whatever waits on it would take this one's end for its own.
+  // A name left by another owner's unfinished job: whatever waits on it would take this one's end for its own. And no
+  // orkestra…: the main orchestrator would read that worker's mail as some person's orchestrator's.
   private kisiAd(ad: string, name: unknown) {
+    if (typeof name === 'string' && /^orkestra/i.test(name)) throw new Error(`${name}: bu ad kullanılamaz, başka ad seç`);
     if (typeof name === 'string' && this.killed.has(name) && this.eskiSahip.get(name) !== ad) throw new Error(`${name}: bu ad kullanılamaz, başka ad seç`);
   }
 

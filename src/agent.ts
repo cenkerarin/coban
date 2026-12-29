@@ -147,6 +147,7 @@ export class Agent extends EventEmitter {
   echoOnly = false;
   cursorVisible = true;
   exitCode: number | null = null;
+  exitSignal = 0;       // the signal that ended it (exitCode is then 0), or 0
   inbox: Msg[] = [];
   model = '';
   error = '';           // the error line while status is 'error'
@@ -179,8 +180,9 @@ export class Agent extends EventEmitter {
     });
     // Replies to terminal queries (DA, DSR, ...) go back to the program.
     this.term.onData((d) => { if (this.exitCode === null) this.proc.write(d); });
-    this.proc.onExit(({ exitCode }) => {
+    this.proc.onExit(({ exitCode, signal }) => {
       this.exitCode = exitCode;
+      this.exitSignal = signal ?? 0;
       this.setStatus('exited');
       this.emit('render');
     });
