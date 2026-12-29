@@ -34,13 +34,19 @@ export function phoneAllowed(method: string, p: any): boolean {
   return true;
 }
 
+type BridgePlan = { seq: number; title: string; nodes: any[]; warnings?: string[]; from?: string; sahip?: string };
 export type BridgeHub = EventEmitter & {
   approvals(): { id: string; profile: string; title: string; prompt: Prompt | null }[];
   handle(caller: string, method: string, p: any): Promise<unknown>;
   gates: { list(): GateView[] };
-  plan?: { seq: number; title: string; nodes: any[]; warnings?: string[]; from?: string };
+  plan?: BridgePlan;
   orchestratorId: string;
-  orchestratorOf?(ad: string): { id: string; kapali: boolean; kendi?: boolean };   // whose messages go where: a person's own orchestrator, or the main one
+  planlar?: ReadonlyMap<string, BridgePlan>;   // every pending plan, one per side (hub.ts); absent = only `plan`
+  orchestratorOf?(ad: string): { id: string; kapali: boolean; kendi?: boolean; hata?: string };   // whose messages go where: a person's own orchestrator, or the main one
+  // Whose work a person's phone shows and acts on (absent = everyone's); telefon: handle(), held to that.
+  telefonGorur?(ad: string, sahip?: string): boolean;
+  telefonGorurIs?(ad: string, id: string): boolean;
+  telefon?(ad: string, method: string, p: any): Promise<unknown>;
   list?(): { id: string; role: string; status: string; task?: string }[];
   record?(e: HistoryEntry): void;
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
@@ -101,7 +107,7 @@ const clip = (s: string, max = MAX_OUT) => (s.length > max ? cutText(s, max - 1)
 const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id> · /temizle (orkestratörün hafızasını sıfırlar)\n/ ile başlamayan mesaj orkestratöre gider.';
 // /temizle: the orchestrator's CLI gets one '/clear' (the hub types a user's slash command as is), after a button press.
 const CLEAR_ASK = 'Orkestratörün hafızası (bu konuşma) sıfırlanacak; Trello, memory ve raporlar kalır. Emin misin?';
-const ANA_ORK = 'ana orkestratöre iletildi (kendi orkestratörün açık değil)';
+const BASKASI = 'bu senin işin değil';
 const CLEAR_TTL = 5 * 60_000;                     // an unanswered question expires
 const CLEAR_OK = new Set(['idle', 'blocked']);    // working → never; starting/limited/error/exited → not either
 const verb = (ok: boolean) => (ok ? 'onayladı' : 'reddetti');
@@ -171,7 +177,7 @@ export class Bridge extends EventEmitter {
     for (const u of users) {
       if (old.has(u.chatId)) continue;
       const others = users.filter((x) => x.chatId !== u.chatId).map((x) => x.ad);
-      void this.sendTo(u, `Çoban'a bağlandın (${u.ad}).${others.length ? ` ${others.join(', ')} ile aynı yetkilerin var.` : ''}\n${HELP}`);
+      void this.sendTo(u, `Çoban'a bağlandın (${u.ad}).${others.length && !users.some((x) => x.orchestrator) ? ` ${others.join(', ')} ile aynı yetkilerin var.` : ''}\n${HELP}`);
     }
   }
 
@@ -250,7 +256,7 @@ export class Bridge extends EventEmitter {
     on('config', () => { if (this.hub.cfg) this.setUsers(telegramUsers(this.hub.cfg)); });
     on('plan', (e: any) => {
       if (e?.kind === 'approved' || e?.kind === 'rejected') {
-        for (const seq of [...this.planMsg.keys()]) if (!this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, e.kind === 'approved');
+        for (const seq of [...this.planMsg.keys()]) if ((e.seq === undefined || e.seq === seq) && !this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, e.kind === 'approved');
       }
       this.kick();
     });
@@ -267,11 +273,12 @@ export class Bridge extends EventEmitter {
       }
       this.kick();
     });
-    on('stuck', (e: any) => { void this.say(`⏳ ${e?.id} ${e?.minutes} dakikadır ilerlemiyor — takılmış olabilir`); });
+    on('stuck', (e: any) => { void this.say(`⏳ ${e?.id} ${e?.minutes} dakikadır ilerlemiyor — takılmış olabilir`, undefined, this.gorenler(String(e?.id))); });
     on('notify', (m: any) => {
       if (!m || m.from === 'user' || this.sent.has(`m:${m.id}`)) return;
       // to "user" = everyone; to "user:<ad>" = that person only (a name nobody has: nobody)
-      let to: TelegramUser[] = this.cfg.users;
+      let to: TelegramUser[] = Array.isArray(m.kime) ? this.cfg.users.filter((x) => m.kime.includes(x.ad)) : this.cfg.users;
+      const kim = m.adina ? `${m.adina} (orkestratöründen)` : m.from;   // a person's message, sent through their orchestrator
       if (typeof m.to === 'string' && m.to.startsWith('user:')) {
         const u = this.cfg.users.find((x) => x.ad === m.to.slice(5));
         if (!u) return;
@@ -281,11 +288,11 @@ export class Bridge extends EventEmitter {
       // the title is coban's (who wrote); the sender's text is the body, escaped, with the small markup (src/tgformat.ts)
       if (Array.isArray(m.files) && m.files.length) {   // `coban post user --file`: the files, the caption under the first
         const cap = m.from === 'coban' ? String(m.caption ?? '') : unquoteAgent(String(m.caption ?? ''));
-        void (async () => { for (const u of to) await this.sendFiles(u, m.files, redact(`💬 ${m.from}${cap ? `\n${cap}` : ''}`)); })();
+        void (async () => { for (const u of to) await this.sendFiles(u, m.files, redact(`💬 ${kim}${cap ? `\n${cap}` : ''}`)); })();
         return;
       }
       const body = m.from === 'user' || m.from === 'coban' ? String(m.text ?? '') : unquoteAgent(String(m.text ?? ''));
-      void this.say({ title: `💬 ${m.from}`, body, markup: true }, undefined, to, NOTIFY_MAX);
+      void this.say({ title: `💬 ${kim}`, body, markup: true }, undefined, to, NOTIFY_MAX);
     });
   }
 
@@ -315,6 +322,11 @@ export class Bridge extends EventEmitter {
     this.timer.unref?.();
   }
 
+  private gorur(u: TelegramUser, sahip?: string): boolean { return this.hub.telefonGorur?.(u.ad, sahip) ?? true; }
+  // The people whose phones hear about this agent's work.
+  private gorenler(id: string): TelegramUser[] { return this.cfg.users.filter((u) => this.hub.telefonGorurIs?.(u.ad, id) ?? true); }
+  private planlar(): BridgePlan[] { return this.hub.planlar ? [...this.hub.planlar.values()] : this.hub.plan ? [this.hub.plan] : []; }
+
   private async sync() {
     const now = this.now();
     const delay = Math.max(0, this.cfg.notifyDelay) * 1000;
@@ -326,17 +338,18 @@ export class Bridge extends EventEmitter {
       const ids = await this.sendGate(g);
       if (!ids.size) this.sent.delete(k); else this.gateMsg.set(g.seq, ids);
     }
-    const pl = this.hub.plan;
-    for (const seq of [...this.planMsg.keys()]) if ((!pl || pl.seq !== seq) && !this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, null);
-    if (pl && !this.sent.has(`p:${pl.seq}`)) {
+    const planlar = this.planlar();
+    for (const seq of [...this.planMsg.keys()]) if (!planlar.some((pl) => pl.seq === seq) && !this.decided.has(`p:${seq}`)) void this.close(this.planMsg, seq, null);
+    for (const pl of planlar) {
+      if (this.sent.has(`p:${pl.seq}`)) continue;
       this.sent.add(`p:${pl.seq}`);
-      const ids = await this.sendPlan(pl); if (!ids.size) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, ids);
+      const ids = await this.sendPlan(pl, this.cfg.users.filter((u) => this.gorur(u, pl.sahip))); if (!ids.size) this.sent.delete(`p:${pl.seq}`); else this.planMsg.set(pl.seq, ids);
     }
     for (const r of this.hub.retroBekleyen?.() ?? []) {
       const k = `r:${r.hafta}:${r.n}`;
       if (this.sent.has(k)) continue;
       this.sent.add(k);
-      const ids = await this.sendRetro(r);
+      const ids = await this.sendRetro(r, this.cfg.users.filter((u) => this.gorur(u)));
       if (!ids.size) this.sent.delete(k); else this.retroMsg.set(k, ids);
     }
     const live = new Set<string>(), liveD = new Set<string>();
@@ -350,7 +363,7 @@ export class Bridge extends EventEmitter {
       this.firstSeen.set(k, first);
       if (now - first < delay) { next = Math.min(next, first + delay); continue; }
       this.sentPrompts.set(k, now);
-      const ids = await this.sendApproval(a);
+      const ids = await this.sendApproval(a, this.gorenler(a.id));
       if (!ids.size) this.sentPrompts.delete(k); else this.approvalMsg.set(dk, ids);
     }
     for (const k of this.firstSeen.keys()) if (!live.has(k)) this.firstSeen.delete(k);
@@ -361,7 +374,7 @@ export class Bridge extends EventEmitter {
       const prev = this.status.get(a.id);
       this.status.set(a.id, a.status);
       if (a.status === 'limited') {
-        if (!this.sent.has(`l:${a.id}`)) { this.sent.add(`l:${a.id}`); void this.say(`⛽ ${a.id} kullanım limitine takıldı`); }
+        if (!this.sent.has(`l:${a.id}`)) { this.sent.add(`l:${a.id}`); void this.say(`⛽ ${a.id} kullanım limitine takıldı`, undefined, this.gorenler(a.id)); }
       } else this.sent.delete(`l:${a.id}`);
       if (a.role !== 'worker') continue;
       if (a.status === 'working') { this.idleSince.delete(a.id); this.sent.delete(`d:${a.id}`); continue; }
@@ -372,7 +385,7 @@ export class Bridge extends EventEmitter {
       if (now - since < delay) { next = Math.min(next, since + delay); continue; }
       this.sent.add(`d:${a.id}`);
       this.idleSince.delete(a.id);
-      void this.say(`✔ ${a.id} bitti${a.task ? `: ${a.task}` : ''}`);
+      void this.say(`✔ ${a.id} bitti${a.task ? `: ${a.task}` : ''}`, undefined, this.gorenler(a.id));
     }
     if (next < Infinity) this.wakeAt(next);
   }
@@ -413,7 +426,7 @@ export class Bridge extends EventEmitter {
     return this.say({ title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body }, mac ? undefined : [[{ text: '✅ Onayla', data: `r:${r.hafta}:${r.n}:ok` }, { text: '❌ Reddet', data: `r:${r.hafta}:${r.n}:no` }]], to);
   }
 
-  private sendPlan(pl: NonNullable<BridgeHub['plan']>, to?: TelegramUser[]) {
+  private sendPlan(pl: BridgePlan, to?: TelegramUser[]) {
     let sum: string;
     try { sum = planSummary(pl as any, pl.warnings ?? []); } catch { sum = pl.title; }
     return this.say({ title: `📋 plan onay bekliyor${pl.from ? ` (${pl.from})` : ''}`, body: sum }, [[{ text: '✅ Onayla', data: `p:${pl.seq}:ok` }, { text: '❌ Reddet', data: `p:${pl.seq}:no` }]], to);
@@ -546,8 +559,10 @@ export class Bridge extends EventEmitter {
   }
 
   // The phone's only way into the hub.
-  async call(method: string, p: any = {}): Promise<any> {
+  // user: who asks; the hub then serves only what is theirs.
+  async call(method: string, p: any = {}, user?: TelegramUser): Promise<any> {
     if (!phoneAllowed(method, p)) throw new Error(`${method}: telefondan izin verilmiyor`);
+    if (user && this.hub.telefon) return this.hub.telefon(user.ad, method, p);
     return this.hub.handle('user', method, p);
   }
 
@@ -600,16 +615,18 @@ export class Bridge extends EventEmitter {
         return await decide(dk, this.gateMsg, seq, parts[2] === 'yes', () => this.call('gate_decide', { seq, decision: parts[2], by }));
       }
       if (parts[0] === 'p' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) {
-        const seq = Number(parts[1]), dk = `p:${seq}`;
-        if (this.decided.has(dk) || this.hub.plan?.seq !== seq) return stale(dk);
-        return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }));
+        const seq = Number(parts[1]), dk = `p:${seq}`, pl = this.planlar().find((x) => x.seq === seq);
+        if (this.decided.has(dk) || !pl) return stale(dk);
+        if (!this.gorur(user, pl.sahip)) return this.reply(cb.id, BASKASI);   // an older copy, sent before the work was split
+        return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }, user));
       }
       if (parts[0] === 'r' && parts.length === 4 && (parts[3] === 'ok' || parts[3] === 'no')) {
         const hafta = parts[1], n = Number(parts[2]), dk = `r:${hafta}:${n}`;
         const r = this.hub.retroBekleyen?.().find((x) => x.hafta === hafta && x.n === n);
         if (this.decided.has(dk) || !r) return stale(dk);
+        if (!this.gorur(user)) return this.reply(cb.id, BASKASI);
         if (RETRO_MAC.has(r.tur)) return this.reply(cb.id, `${r.tur} önerisi yalnız Mac'ten`);
-        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }));
+        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }, user));
       }
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
@@ -617,11 +634,12 @@ export class Bridge extends EventEmitter {
         const index = Number(choice);
         const p = this.hub.approvals().find((a) => a.id === id)?.prompt;
         if (this.decided.has(dk) || !p || keyHash(p.key) !== hash) return stale(dk);
+        if (!this.gorenler(id).some((x) => x.chatId === user.chatId)) return this.reply(cb.id, BASKASI);
         if (choice !== 'yes' && choice !== 'no') {
           if (!Number.isInteger(index) || index < 0 || index >= p.options.length || /always|auto mode|bypass|yes,? and/i.test(p.options[index].label)) return this.reply(cb.id, 'Bu seçenek telefondan verilemez.');
-          return await decide(dk, this.approvalMsg, dk, true, () => this.call('approve_option', { id, index, key: p.key, by }));
+          return await decide(dk, this.approvalMsg, dk, true, () => this.call('approve_option', { id, index, key: p.key, by }, user));
         }
-        return await decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }));
+        return await decide(dk, this.approvalMsg, dk, choice === 'yes', () => this.call('approve', { id, choice, key: p.key, by }, user));
       }
       if (parts[0] === 'c' && parts.length === 3 && (parts[2] === 'ok' || parts[2] === 'no')) return await this.onClear(user, cb, parts[1], parts[2] === 'ok');
       return this.reply(cb.id, 'bilinmeyen buton');
@@ -630,8 +648,15 @@ export class Bridge extends EventEmitter {
     }
   }
 
-  // The orchestrator a user's messages go to. kapali: they have one of their own but it isn't open (id = the main one).
-  private orchOf(user: TelegramUser): { id: string; kapali: boolean; kendi?: boolean } { return this.hub.orchestratorOf?.(user.ad) ?? { id: this.hub.orchestratorId, kapali: false }; }
+  // The orchestrator a user's messages go to. kapali: their own one isn't open (the hub keeps what is posted to it, and
+  // opens it when they write).
+  private orchOf(user: TelegramUser): { id: string; kapali: boolean; kendi?: boolean; hata?: string } { return this.hub.orchestratorOf?.(user.ad) ?? { id: this.hub.orchestratorId, kapali: false }; }
+
+  // What became of a message posted while it was closed (asked after the post).
+  private kapaliNot(user: TelegramUser): string {
+    const o = this.orchOf(user);
+    return o.kapali ? `saklandı: orkestratörün açılamadı${o.hata ? ` (${o.hata})` : ''}; açılınca iletilecek` : 'saklandı: orkestratörün kapalıydı, açıyorum; açılınca iletilecek';
+  }
 
   // That orchestrator's status, or undefined (none open / not listed).
   private async orchStatus(orch: string): Promise<string | undefined> {
@@ -702,7 +727,7 @@ export class Bridge extends EventEmitter {
       const image = f.kind === 'photo' || /^image\//i.test(f.mime ?? '');
       const caption = (u.caption ?? '').trim();
       await this.call('post', { to: orch, text: `[${user.ad}] ${caption ? caption + ' ' : ''}(${image ? 'görsel' : 'dosya'}: ${file}${kendi ? ` · almak için: coban dosya ${path.basename(file)}` : ''})` });
-      await answer(`📎 ${image ? 'görsel' : 'dosya'} ${kapali ? ANA_ORK : 'orkestratöre iletildi'}`);
+      await answer(`📎 ${image ? 'görsel' : 'dosya'} ${kapali ? this.kapaliNot(user) : 'orkestratöre iletildi'}`);
     } catch (e: any) {
       await answer(`⚠️ dosya alınamadı: ${e?.message ?? e}`);
     }
@@ -718,21 +743,21 @@ export class Bridge extends EventEmitter {
         if (!orch) { await answer('orkestratör açık değil; mesaj iletilmedi — Çoban ekranında orkestratörü başlat (Enter)'); return; }
         // The prefix is always the real sender's; a "[name]" inside the text is only text.
         await this.call('post', { to: orch, text: `[${user.ad}] ${text}` });
-        await answer(`📨 ${kapali ? ANA_ORK : 'orkestratöre iletildi'}`);
+        await answer(`📨 ${kapali ? this.kapaliNot(user) : 'orkestratöre iletildi'}`);
         return;
       }
       const [head, ...args] = text.split(/\s+/);
       const cmd = head.replace(/@\w+$/, '').toLowerCase();
       switch (cmd) {
         case '/durum': {
-          const r = await this.call('agents');
+          const r = await this.call('agents', {}, user);
           const lines = (r.agents ?? []).map((a: any) => `${a.role === 'orchestrator' ? '★ ' : ''}${a.id} · ${a.profile} · ${a.status}${a.stuckMin ? ` (takıldı ${a.stuckMin}dk)` : ''}${a.task ? ` — ${a.task}` : ''}`);
           for (const q of r.queued ?? []) lines.push(`⧗ ${q.id} · ${q.profile} · kuyrukta (${(q.after ?? []).join(',')})`);
           await answer(lines.length ? lines.join('\n') : 'açık agent yok');
           return;
         }
         case '/maliyet': {
-          const r = await this.call('cost');
+          const r = await this.call('cost', {}, user);
           let s: string;
           try { s = renderCost(r); } catch { s = JSON.stringify(r); }
           await answer(s);
@@ -740,29 +765,30 @@ export class Bridge extends EventEmitter {
         }
         case '/oku': {
           if (!args[0]) { await answer('kullanım: /oku <id>'); return; }
-          const r = await this.call('read', { id: args[0], lines: 30 });
+          const r = await this.call('read', { id: args[0], lines: 30 }, user);
           await answer(`📄 ${r.id} (${r.status})\n${r.screen}`);
           return;
         }
         case '/onaylar': {
-          const [ap, gs] = await Promise.all([this.call('approvals'), this.call('gates')]);
+          const [ap, gs] = await Promise.all([this.call('approvals', {}, user), this.call('gates', {}, user)]);
           const items = (ap.approvals ?? []).filter((a: any) => a.prompt);
           const gates = gs.gates ?? [];
-          const pl = this.hub.plan;
-          const retro = this.hub.retroBekleyen?.() ?? [];
-          if (!items.length && !gates.length && !pl && !retro.length) { await answer('bekleyen onay yok'); return; }
+          const planlar = this.planlar().filter((x) => this.gorur(user, x.sahip));
+          const retro = this.gorur(user) ? this.hub.retroBekleyen?.() ?? [] : [];
+          if (!items.length && !gates.length && !planlar.length && !retro.length) { await answer('bekleyen onay yok'); return; }
           // the asker's fresh copy joins that notice's copies: a decision edits it like the others
           const join = <K>(map: Map<K, Group>, key: K, ids: Group) => { for (const [c, id] of ids) { const g = map.get(key) ?? new Map(); g.set(c, id); map.set(key, g); } };
           for (const g of gates) join(this.gateMsg, g.seq, await this.sendGate(g, [user]));
-          if (pl) join(this.planMsg, pl.seq, await this.sendPlan(pl, [user]));
+          for (const pl of planlar) join(this.planMsg, pl.seq, await this.sendPlan(pl, [user]));
           for (const r of retro) join(this.retroMsg, `r:${r.hafta}:${r.n}`, await this.sendRetro(r, [user]));
           for (const a of items) join(this.approvalMsg, `a:${a.id}:${keyHash(a.prompt.key)}`, await this.sendApproval(a, [user]));
           return;
         }
         case '/dur': {
           if (!args[0]) { await answer('kullanım: /dur <id>'); return; }
-          await this.call('kill', { id: args[0], by: `telegram:${user.ad}` });
-          await this.say(`🛑 ${user.ad} ${ek(args[0], 'i')} durdurdu`);
+          const kime = this.gorenler(args[0]);
+          await this.call('kill', { id: args[0], by: `telegram:${user.ad}` }, user);
+          await this.say(`🛑 ${user.ad} ${ek(args[0], 'i')} durdurdu`, undefined, kime);
           return;
         }
         case '/temizle': case '/clear': await this.askClear(user); return;

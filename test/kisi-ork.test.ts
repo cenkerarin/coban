@@ -33,7 +33,7 @@ const mk = (b: Partial<TelegramUser> = {}, extra: Partial<Config> = {}): Config 
   profiles: [prof('o'), prof('s1'), prof('s2'), prof('s3'), prof('x'), prof('ana2'), prof('cok', 'sh -c "exit 7"')], ...extra,
 });
 const hubs: Hub[] = [];
-const newHub = (c: Config = mk()) => { const h = new Hub(c); h.kisiBekleMs = [30, 30]; hubs.push(h); return h; };
+const newHub = (c: Config = mk()) => { const h = new Hub(c); h.kisiBekleMs = [30, 30]; h.kisiYavasMs = 60_000; hubs.push(h); return h; };
 after(() => { for (const h of hubs) h.shutdown(); });
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 const tokenOf = async (h: Hub, id: string) => ((await h.handle('user', 'agent_token', { id })) as any).token as string;
@@ -104,15 +104,24 @@ test('config: alan sonradan gelince açılır, kaldırılınca kapanır ve okunm
   assert.ok(h.get('orkestra').inbox.some((m) => m.text === '[b] merhaba'));
 });
 
-test('çökme: sınırlı sayıda yeniden açılır, sonra vazgeçilir; bilinçli kapatma yeniden açılmaz', async () => {
-  const h = await open(mk({ orchestrator: 'cok', profiller: ['cok'] }));
-  await until(() => texts(h, 'user:b').some((t) => /yeniden denenmeyecek/.test(t)), 8000, 20);
+test('çökme: birkaç kez hemen, sonra seyrek yeniden denenir; bilerek kapatılan (kill, temiz çıkış) kapalı kalır', async () => {
+  const h = newHub(mk({ orchestrator: 'cok', profiller: ['cok'] }));
+  h.kisiYavasMs = 60;
+  h.autoStartOrchestrator();
+  await until(() => texts(h, 'user:b').some((t) => /bundan sonra .* bir denenecek/.test(t)), 8000, 20);
   assert.equal(texts(h, 'user:b').filter((t) => /yeniden açılacak/.test(t)).length, 2);
-  h.kisiDenetle(); await tick(100);
-  assert.notEqual(h.get('orkestra-b').exitCode, null);
-  const h2 = await open();
-  h2.kill('orkestra-b'); h2.kisiDenetle(); await tick();
-  assert.ok(!h2.agents.has('orkestra-b'));
+  const once = h.get('orkestra-b');
+  await until(() => h.agents.has('orkestra-b') && h.get('orkestra-b') !== once, 5000, 10);   // still tried, without another word
+  await tick(200);
+  assert.equal(texts(h, 'user:b').filter((t) => /denenecek/.test(t)).length, 1);
+  h.shutdown();
+  for (const kapat of ['kill', 'cikis']) {
+    const h2 = await open(kapat === 'kill' ? mk() : mk({ orchestrator: 'temiz', profiller: ['temiz'] }, { profiles: [prof('o'), prof('temiz', 'sh -c "exit 0"')] }));
+    if (kapat === 'kill') h2.kill('orkestra-b'); else await until(() => h2.get('orkestra-b').exitCode === 0, 5000, 20);
+    await tick(100); h2.kisiDenetle(); await tick();
+    assert.equal(h2.kisiOrk('b'), undefined, kapat);
+    assert.ok(texts(h2, 'user:b').some((t) => /kapatıldı.*mesaj yazınca yeniden açılır/.test(t)), kapat);
+  }
 });
 
 test('limit: izinli sıradaki hesaba geçer; ana orkestratörün hesabına (başka adla da) asla', async () => {
@@ -163,31 +172,46 @@ test("claude cmd'si --mcp-config ile bitince: orkestratörde seçenek ayrı kal�
   assert.match(w[3], /görev metni$/);
 });
 
-test("yönlendirme: b'nin işinin bildirimi orkestra-b'ye, başkasınınki ana orkestratöre; kapalıyken ana + kişiye bilgi", async () => {
-  const { h } = await setup();
+test("yönlendirme: b'nin işinin bildirimi orkestra-b'ye; kapalıyken ana orkestratöre düşmez, saklanır, b yazınca açılır ve hepsi teslim edilir", async () => {
+  const { h, as } = await setup();
   const bitti = (id: string, orch: string) => texts(h, orch).some((t) => t.startsWith(`${id} bitmeden kapatıldı ama`));
   h.kill('b1', { done: true }); h.kill('c1', { done: true });
   assert.ok(bitti('b1', 'orkestra-b') && !bitti('b1', 'orkestra'));
   assert.ok(bitti('c1', 'orkestra') && !bitti('c1', 'orkestra-b'));
+  h.post('user', 'orkestra-b', '[b] okunmamış');
   h.kill('orkestra-b'); await tick();
+  const ana = () => JSON.stringify([texts(h, 'orkestra'), h.get('orkestra').inbox]);
   h.spawn({ profile: 's1', role: 'worker', name: 'b2', for: 'b', cwd: tmp });
   h.kill('b2', { done: true });
-  assert.ok(bitti('b2', 'orkestra'));
-  assert.ok(texts(h, 'user:b').some((t) => /orkestratörün şu an açık değil/.test(t)));
-  h.post('coban', 'orkestra-b', 'işçiden');
-  assert.ok(texts(h, 'orkestra').includes('işçiden'));
-  assert.throws(() => h.post('user', 'orkestra-b', '/clear'), /agent yok/, 'komut ana orkestratöre düşmez');
+  h.spawn({ profile: 's1', role: 'worker', name: 'b3', for: 'b', cwd: tmp });
+  await as('b3', 'post', { to: 'orkestra-b', text: 'isciden-1' });
+  await as('b3', 'post', { to: 'orkestra', text: 'isciden-2' });   // "the orchestrator" of a b worker is orkestra-b
+  assert.equal((await h.handle('orkestra', 'post', { to: 'orkestra-b', text: 'anadan' }) as any).bekliyor, true);
+  assert.throws(() => h.post('user', 'orkestra-b', '/clear'), /açık değil/, 'komut saklanmaz');
+  assert.doesNotMatch(ana(), /b2 bitmeden|isciden|okunmamış/);
+  assert.equal(h.kisiOrk('b'), undefined, 'bildirim, işçi ve ana orkestratör açmaz');
+  h.post('user', 'orkestra-b', '[b] orada mısın');
+  assert.deepEqual(h.get('orkestra-b').inbox.map((m) => m.text).filter((t) => !/^b2 .*başladı/.test(t)),
+    ['b1 bitmeden kapatıldı ama bitti sayıldı.', '[b] okunmamış', 'b2 bitmeden kapatıldı ama bitti sayıldı.', 'isciden-1', 'isciden-2', 'anadan', '[b] orada mısın']);
+  assert.doesNotMatch(ana(), /b2 bitmeden|isciden|okunmamış|orada mısın/);
   h.closeWorker();
 });
 
-test("ana orkestratörün wait'i kişinin orkestratörüne ve işçilerine uyanmaz; adıyla sorarsa görür", async () => {
+test('açılamıyorsa kişiye söylenir, mesaj saklanır; düzelince teslim edilir', async () => {
+  const h = await open(mk({ cwd: undefined }));
+  h.post('user', 'orkestra-b', '[b] bekle');
+  assert.ok(texts(h, 'user:b').some((t) => /açılamadı.*cwd yok.*saklanıyor/.test(t)));
+  assert.match(h.orchestratorOf('b').hata!, /cwd yok/);
+  assert.ok(!h.get('orkestra').inbox.some((m) => /bekle/.test(m.text)));
+  h.cfg.telegram!.users![1].cwd = tmp; h.emit('config'); await tick();
+  assert.ok(h.get('orkestra-b').inbox.some((m) => m.text === '[b] bekle'));
+});
+
+test("ana orkestratörün wait'i kişinin orkestratörüne ve işçilerine uyanmaz", async () => {
   const { h } = await setup();
   setStatus(h, 'b1', 'idle'); setStatus(h, 'orkestra-b', 'idle');
   const r: any = await h.handle('orkestra', 'wait', { timeout: 0.05 });
   assert.ok(!(r.settled ?? []).some((x: any) => /b1|orkestra-b/.test(x.id)), JSON.stringify(r.settled));
-  const r2: any = await h.handle('orkestra', 'wait', { ids: ['b1'], timeout: 0.05 });
-  assert.equal(r2.settled[0].id, 'b1');
-  assert.ok(await h.handle('orkestra', 'read', { id: 'orkestra-b' }), 'ana orkestratör panelini görebilir');
   h.closeWorker();
 });
 
@@ -228,7 +252,7 @@ test('soket RET: başkasının işçisine, ana orkestratöre ve kendine read/app
       await assert.rejects(call(m, { id, ...p }), /senin işçin değil/, `${m} ${id}`);
     await assert.rejects(call('wait', { ids: [id], timeout: 0 }), /senin işçin değil/);
   }
-  for (const to of ['c1', 'm1', 'user:a', 'user:c', 'yok', '']) for (const m of ['send', 'post']) await assert.rejects(call(m, { to, text: 'sizinti' }), /değil/, to);
+  for (const to of ['c1', 'm1', 'user:yok', 'user:', 'yok', '']) for (const m of ['send', 'post']) await assert.rejects(call(m, { to, text: 'sizinti' }), /değil|böyle bir kişi yok/, to);
   assert.ok(!h.log.some((m) => m.text === 'sizinti'));
   for (const id of ['c1', 'm1', 'orkestra']) assert.ok(h.agents.has(id));
   h.closeWorker();
@@ -282,22 +306,26 @@ test('soket: başkasının işçisi, mesajı, kutu notu, gate detayı, planı, g
   h.closeWorker();
 });
 
-test("soket: plan b'nin olur; for=başkası, başkasının işine after ve bekleyen yabancı planı değiştirmek RET", async () => {
+test("soket: plan b'nin olur; for=başkası ve başkasının işine after RET; iki tarafın planı birbirini silmez, karar gönderene döner", async () => {
   const { h, call } = await setup();
   const plan = (x: object = {}) => ({ title: 'p', cwd: tmp, nodes: [{ id: 'n1', profile: 's2', task: 't', ...x }] });
   await assert.rejects(call('plan_set', plan({ for: 'c' })), /yalnız b olabilir/);
   await assert.rejects(call('plan_set', plan({ after: ['c1'] })), /senin işçin değil/);
   await assert.rejects(call('plan_set', plan({ verify: 'true' })), /runAs/);
   await assert.rejects(call('plan_set', plan({ profile: 'x' })), /kapalı/);
+  h.setPlan({ title: 'ana plan', nodes: [{ id: 'z', profile: 'x', task: 't' }] }, 'orkestra');
   await call('plan_set', plan());
-  assert.equal(h.plan!.nodes[0].for, 'b');
+  assert.deepEqual([...h.planlar.values()].map((p) => p.title), ['ana plan', 'p']);
   assert.equal((await call('plan_show')).plan.title, 'p');
-  h.approvePlan();
+  assert.equal((await h.handle('orkestra', 'plan_show', {}) as any).plan.title, 'ana plan');
+  const pl = h.planlar.get('b')!;
+  assert.equal(pl.nodes[0].for, 'b');
+  h.approvePlan(pl.seq);
   assert.equal(h.get('n1').owner, 'b');
   assert.ok(texts(h, 'orkestra-b').some((t) => /plan onaylandı/.test(t)) && !texts(h, 'orkestra').some((t) => /plan onaylandı/.test(t)));
-  h.setPlan({ title: 'ana plan', nodes: [{ id: 'z', profile: 'x', task: 't' }] }, 'orkestra');
-  await assert.rejects(call('plan_set', plan({ id: 'n2' })), /başka bir plan onay bekliyor/);
   assert.equal(h.plan!.title, 'ana plan');
+  h.rejectPlan();
+  assert.ok(texts(h, 'orkestra').some((t) => /plan reddedildi: ana plan/.test(t)));
   h.closeWorker();
 });
 
@@ -320,7 +348,7 @@ test("sıradan runAs işçisinin yetkisi artmaz: spawn/kill/approve/key/plan RET
   assert.ok(texts(h, 'orkestra-b').includes('bitti'));
   h.kill('orkestra-b');
   await as('b1', 'post', { to: 'orkestra-b', text: 'bitti2' });
-  assert.ok(texts(h, 'orkestra').includes('bitti2'), 'kapalıyken ana orkestratöre');
+  assert.ok(texts(h, 'orkestra-b').includes('bitti2') && !texts(h, 'orkestra').includes('bitti2'), 'kapalıyken saklanır');
   h.closeWorker();
 });
 
@@ -350,7 +378,7 @@ test("dosya: yalnız kendi sahibinin dosyası, yalnız adıyla; ../, symlink, ba
 test("runAs'sız kişide de sınırlar ana sokette aynı", async () => {
   const h = await open(mk({ runAs: undefined }));
   h.spawn({ profile: 'x', role: 'worker', name: 'c1', for: 'c', cwd: tmp });
-  for (const [m, p] of [['kill', { id: 'c1' }], ['read', { id: 'c1' }], ['send', { to: 'c1', text: 'x' }], ['spawn', { profile: 's2', for: 'c', task: 't' }], ['post', { to: 'user:c', text: 'x' }],
+  for (const [m, p] of [['kill', { id: 'c1' }], ['read', { id: 'c1' }], ['send', { to: 'c1', text: 'x' }], ['spawn', { profile: 's2', for: 'c', task: 't' }], ['post', { to: 'user:yok', text: 'x' }],
     ['post', { to: 'user:b', files: ['/etc/hosts'] }], ['gate_decide', { seq: 1, decision: 'yes' }], ['merge', { id: 'c1' }], ['cost', {}]] as const)
     await assert.rejects(h.handle('orkestra-b', m, p), /b'in orkestratörü/, m);
   await assert.rejects(h.handle('c1', 'post', { to: 'orkestra-b', text: 'x' }), /başka sahibin/);
@@ -365,12 +393,12 @@ test('gate: kişinin orkestratörünün açtığı gate o kişinin ve rolünün;
   h.closeWorker();
 });
 
-test('telegram: mesaj, dosya ve /temizle kişinin orkestratörüne; kapalıyken mesaj anaya, /temizle hiçbirine', async () => {
+test('telegram: mesaj, dosya ve /temizle kişinin orkestratörüne; kapalıyken de ona yazılır ve söylenir, /temizle yapılmaz', async () => {
   const posts: any[] = [], sent: string[] = [];
   let kapali = false, btn = '';
   const hub: any = Object.assign(new EventEmitter(), {
     orchestratorId: 'orkestra', gates: { list: () => [] }, approvals: () => [],
-    orchestratorOf: (ad: string) => (ad === 'b' ? (kapali ? { id: 'orkestra', kapali } : { id: 'orkestra-b', kapali, kendi: true }) : { id: 'orkestra', kapali: false }),
+    orchestratorOf: (ad: string) => (ad === 'b' ? (kapali ? { id: 'orkestra-b', kapali, kendi: true, hata: 'cwd yok' } : { id: 'orkestra-b', kapali, kendi: true }) : { id: 'orkestra', kapali: false }),
     list: () => ['orkestra', 'orkestra-b'].map((id) => ({ id, role: 'orchestrator', status: 'idle' })),
     handle: async (_c: string, m: string, p: any) => { if (m === 'post') posts.push(p); return {}; },
   });
@@ -392,8 +420,8 @@ test('telegram: mesaj, dosya ve /temizle kişinin orkestratörüne; kapalıyken 
   assert.deepEqual(posts.at(-1), { to: 'orkestra-b', text: '/clear' });
   kapali = true;
   await from(2, { text: 'orada mısın' });
-  assert.equal(posts.at(-1).to, 'orkestra');
-  assert.match(sent.at(-1)!, /ana orkestratöre iletildi/);
+  assert.equal(posts.at(-1).to, 'orkestra-b');
+  assert.match(sent.at(-1)!, /saklandı: orkestratörün açılamadı \(cwd yok\); açılınca iletilecek/);
   const k = posts.length;
   await from(2, { text: '/temizle' });
   assert.equal(posts.length, k); assert.match(sent.at(-1)!, /kendi orkestratörün açık değil/);
@@ -422,6 +450,9 @@ test('e2e: gerçek coban ikisini de açar; agents ve ekran ikisini gösterir; co
     const file = await c.cli('orkestra-b', 'dosya', 'not.txt');
     assert.equal(fs.readFileSync(file, 'utf8'), 'merhaba ç');
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    assert.equal(await c.cli('orkestra-b', 'post', 'user:b', '--dosya', 'not.txt', '--caption', 'bak'), 'gönderildi → user:b (not.txt)');
+    assert.match(await c.cli('orkestra-b', 'post', 'user:b', '--dosya', '../b/not.txt'), /^ERR .*yalnız dosya adı/);
+    assert.match(await c.cli('orkestra', 'read', 'w1'), /^ERR .*b'in işi/); assert.match(await c.cli('orkestra', 'agents'), /^w1 {2}\w+ {2}@b {2}\S+$/m);
     assert.match(await c.cli('orkestra', 'dosya', 'not.txt'), /^ERR .*yalnız bir kişinin/);
   } finally { await c.stop(); }
 });

@@ -406,6 +406,7 @@ export type CostInput = {
   id: string; profile: string; model: string; role: string; status: string; startedAt: number; endedAt?: number;
   tok: Tok | null;    // null = unknown (non-Claude CLI)
   plan?: string;      // title of the approved plan this worker came from
+  sahip?: string;     // whose job it was
 };
 export type CostRow = CostInput & { ms: number; tokens: number | null; usd?: number };
 export type CostGroup = { key: string; agents: number; tokens: number; tok: Tok; usd?: number };
