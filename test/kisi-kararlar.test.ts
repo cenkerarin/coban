@@ -174,6 +174,7 @@ test('alan tanımsızken telefon, ana orkestratör, kutu ve talimat bugünkü gi
 });
 
 test("ana orkestratör b'nin işinde yalnız ad, durum, repo görür; read/kill/send/approve/key/merge ve --for b RET", async () => {
+  const t0 = Date.now();
   const { h, as, call } = await setup();
   h.spawn({ profile: 's1', role: 'worker', name: 'b2', for: 'b', cwd: tmp, task: 'B-GIZLI' });
   h.enqueue({ profile: 's1', task: 'B-GIZLI', name: 'bq', after: ['b1'], for: 'b', cwd: tmp });
@@ -184,7 +185,8 @@ test("ana orkestratör b'nin işinde yalnız ad, durum, repo görür; read/kill/
   await call('plan_set', { title: 'B-GIZLI', cwd: tmp, nodes: [{ id: 'n1', profile: 's2', task: 't' }] });
   h.openGate('b1', 'B-GIZLI', 'B-GIZLI'); izin(h, 'b1');
   for (const caller of ['orkestra', 'm1', 'c1']) for (const m of ['agents', 'board', 'log', 'inbox', 'history', 'olay', 'approvals', 'gates', 'plan_show', 'cost']) {
-    const s = JSON.stringify(await h.handle(caller, m, { limit: 500 }));
+    const x: any = await h.handle(caller, m, { limit: 500 });
+    const s = JSON.stringify(m === 'history' ? x.history.filter((e: any) => e.ts >= t0) : x);   // npm test: one history for every file
     assert.ok(!/B-GIZLI/.test(s), `${caller} ${m}: ${/\{[^{]*B-GIZLI[^}]*/.exec(s)?.[0].slice(0, 300)}`);
     if (m !== 'agents') assert.ok(!/"id":"b1"/.test(s), `${caller} ${m}`);
   }
