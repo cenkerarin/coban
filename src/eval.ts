@@ -1,7 +1,7 @@
 // Event log stage 5 (docs/specs/2026-12-24-olay-kaydi-design.md §9): an eval set out of the past. Folded tasks
 // (gorevKatla) → candidates (finished, basSha known, full task text available, privacy exclusions) → a label from the
 // recorded outcome (iyi / kotu / belirsiz) → a deterministic, stratified sample → <out>/manifest.json + gorevler.jsonl.
-// The output format is the stable interface a replayer reads (§9.2); coban itself does not replay.
+// The output format is the stable interface a replayer reads (§9.2); `coban eval oynat` (src/oynat.ts) is one.
 import fs from 'node:fs';
 import path from 'node:path';
 import { olayAyar, STATE_DIR, type Config } from './config.ts';
@@ -16,7 +16,7 @@ const KOTU_SONUC = new Set(['oldurildu', 'coktu']);
 export type Etiket = 'iyi' | 'kotu' | 'belirsiz';
 export type EvalAday = { g: GorevKatli; gorev: string; etiket: Etiket; plan?: { baslik?: string; dugum?: string; after: string[] } };
 export type EvalSatir = {
-  is: string; repo?: string; basSha: string; dal?: string; gorev: string; verify?: string;
+  is: string; repo?: string; alt?: string; basSha: string; dal?: string; gorev: string; verify?: string;
   plan?: { baslik?: string; dugum?: string; after: string[] }; profil?: string; model?: string;
   beklenen: { etiket: Etiket; sonuc?: string; verifyDeneme: number; pr?: { durum: string } };
   olcum: { ms?: number; usd?: number; token: number; devir: number; gateBeklemeMs: number; elleOnay: number };
@@ -169,7 +169,7 @@ export function ornekle(xs: EvalAday[], n: number, tohum = 1, o: { belirsiz?: bo
 export function evalSatir(a: EvalAday): EvalSatir {
   const g = a.g, m = g.maliyet;
   return {
-    is: g.is, ...(g.repo ? { repo: g.repo } : {}), basSha: g.basSha!, ...(g.dal ? { dal: g.dal } : {}), gorev: a.gorev,
+    is: g.is, ...(g.repo ? { repo: g.repo } : {}), ...(g.alt && g.alt !== '.' ? { alt: g.alt } : {}), basSha: g.basSha!, ...(g.dal ? { dal: g.dal } : {}), gorev: a.gorev,
     ...(g.verify ? { verify: g.verify } : {}), ...(a.plan ? { plan: a.plan } : {}),
     ...(g.profil ? { profil: g.profil } : {}), ...(g.model ? { model: g.model } : {}),
     beklenen: { etiket: a.etiket, ...(g.sonuc ? { sonuc: g.sonuc } : {}), verifyDeneme: g.verifyDeneme,

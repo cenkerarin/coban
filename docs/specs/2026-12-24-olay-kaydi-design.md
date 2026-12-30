@@ -205,7 +205,7 @@ Retro'nun özet çıkarması geneldir; "hangi önerinin işe yaradığı" analiz
   "beklenen": { "etiket": "iyi", "sonuc": "bitti", "verifyDeneme": 1, "pr": { "durum": "birlesti" } },
   "olcum": { "ms": 1260000, "usd": 1.82, "token": 812345, "devir": 0, "gateBeklemeMs": 0, "elleOnay": 2 } }
 ```
-Tekrar oynatma için gereken: `repo` + `basSha` (checkout), `gorev`, `verify` (başarı ölçütü), `olcum` (karşılaştırma tabanı). Repo'nun kendisi kopyalanmaz; oynatıcı yerel klonu kullanır. Çoban oynatıcıyı bu spec'te yazmaz (§2 hedef dışı) ama biçimi buna göre sabitler.
+Tekrar oynatma için gereken: `repo` + `basSha` (checkout), `gorev`, `verify` (başarı ölçütü), `olcum` (karşılaştırma tabanı). Repo'nun kendisi kopyalanmaz; oynatıcı yerel klonu kullanır. Çoban oynatıcıyı bu spec'te yazmaz (§2 hedef dışı) ama biçimi buna göre sabitler. (Sonradan eklendi: `coban eval oynat`, README "Eval oynatma"; satıra isteğe bağlı `alt` — repo içi klasör — girdi.)
 
 ## 10. Export arayüzü
 
