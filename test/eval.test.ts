@@ -79,7 +79,7 @@ test('adaylar: finished, basSha, whole text; repeats keep the latest; plan title
   ];
   const r = E.adaylar(katla(ev), { olaylar: ev, dir: OLAY });
   assert.deepEqual(r.adaylar.map((a) => a.gorev).sort(), ['aynı iş', 'plandan', 'tamam']);
-  assert.deepEqual(r.dislanan, { bitmedi: 1, basSha: 1, metin: 2, maskeli: 1, sahip: 0, tekrar: 1 });
+  assert.deepEqual(r.dislanan, { bitmedi: 1, basSha: 1, metin: 2, maskeli: 1, sahip: 0, repo: 0, tekrar: 1 });
   assert.equal(r.adaylar.find((a) => a.gorev === 'aynı iş')!.etiket, 'kotu', 'the later run of the same text is kept');
   assert.deepEqual(r.adaylar.find((a) => a.gorev === 'plandan')!.plan, { baslik: 'Arayüz', dugum: 'ui-2', after: ['ui-1'] });
   assert.equal(E.adaylar(katla(ev), { olaylar: ev, maskeli: true, dir: OLAY }).adaylar.length, 4, '--maskeli');
