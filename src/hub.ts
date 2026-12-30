@@ -12,7 +12,7 @@ import { accountKey, agentBreakdown, agentLimit, agentLogAge, agentTokens, allUs
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
 import { answerIndexKeys, answerKeys, isPermission, parsePrompt, pickOption, type Choice, type Prompt } from './prompt.ts';
-import { addWorktree, checkVerify, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, workFingerprint, type Job, type Queued } from './orch.ts';
+import { addWorktree, checkVerify, checkVerifyTimeout, gitSonuc, gitStart, gitTop, handoffGit, mergeWorktree, removeWorktree, runVerify, tail, verifyTimeoutS, workFingerprint, type Job, type Queued } from './orch.ts';
 import { appendOlay, eskiOlaylariSil, gorevMetni, historyIceAktar, IS_RE, newIs, readOlay, sonradanHazirla, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { planSummary, validatePlan, type PendingPlan } from './plan.ts';
 import { Gates, runLine, runSha, type Gate } from './gate.ts';
@@ -100,7 +100,7 @@ function olayYol(cwd: string, top: string | null): { cwd?: string; repo?: string
 }
 // A permission question in the log: only a short digest of its key, never its text (§7.1).
 const soruOzet = (key: string) => createHash('sha256').update(key).digest('hex').slice(0, 16);
-const VERIFY_SON: Record<string, string> = { pass: 'gecti', fail: 'kaldi', gaveup: 'vazgecti' };
+const VERIFY_SON: Record<string, string> = { pass: 'gecti', fail: 'kaldi', gaveup: 'vazgecti', timeout: 'sure-doldu' };
 
 // shownAt: when the TUI first drew it; keys before shownAt + guard don't count (a box that was slow to appear must not
 // catch a "y" typed for something else).
@@ -113,7 +113,7 @@ export function describeRequest(method: string, p: any): string[] {
   const v = (x: unknown) => JSON.stringify(x ?? null).replace(/[\u0000-\u001f\u007f-\u009f\p{Cf}\u2028\u2029]/gu, (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, '0')}`);
   const out = [`istek: ${method}`];
   const fields: Record<string, string[]> = {
-    spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'task'],
+    spawn: ['profile', 'name', 'cwd', 'after', 'worktree', 'verify', 'verifyTimeout', 'task'],
     approve: ['id', 'choice'], key: ['id', 'keys'], kill: ['id', 'done', 'force', 'removeWorktree'], merge: ['id', 'cwd', 'test', 'remove'],
     rule_add: ['match', 'cwd', 'profile'], rule_rm: ['n'], agent_token: ['id'],
     plan_set: ['title', 'cwd', 'nodes'], plan_approve: ['plan'], plan_reject: ['plan'], gate_decide: ['gate', 'decision'], olay_ekle: ['olaylar'],
@@ -297,7 +297,7 @@ const ORCH_PROMPT = (id: string, profiles: Profile[], notlar = '') => `Sen "coba
   coban map [alt-dizin]                repo haritası: dosya (satır sayısı) ve sembol:satır listesi — repoyu tanımak için BUNU kullan
   coban spawn <profil> "<görev>" [--name ad] [--cwd dizin] [--ctx yer]...
                                        --ctx "dosya#sembol1,sembol2" | "dosya:10-80" | "dosya": o kodu satır numaralı olarak görevin içine ekler
-                                       --after id1,id2: onlar bitince başlar (kuyruk) · --worktree[=dal]: ayrı git worktree'de çalışır · --verify "<komut>": işçi durunca coban komutu koşar, başarısızsa çıktıyı işçiye geri yollar
+                                       --after id1,id2: onlar bitince başlar (kuyruk) · --worktree[=dal]: ayrı git worktree'de çalışır · --verify "<komut>": işçi durunca coban komutu koşar, başarısızsa çıktıyı işçiye geri yollar · --verify-timeout <sn>: bu komutun süre sınırı (uzun testlerde artır)
                                        --for <ad>: iş o Telegram kullanıcısının; coban yalnız onun izinli hesaplarını kullanır (profili boş bırakabilirsin: coban spawn --for <ad> "<görev>" en az harcamış izinli hesabı seçer)
   coban plan <plan.json | ->            görev grafiğini kullanıcı onayına sunar; JSON: {"title":"…","nodes":[{"id","profile","task","after":[id],"files":[yol],"worktree":true|"dal","verify":"…","cwd":"dizin","ctx":["dosya#sembol"],"for":"ad"}]} (after/files/worktree/verify/cwd/ctx/for isteğe bağlı; cwd verilmezse senin dizinin — işçiyi işin repo'sunda aç, ev klasöründe "trust this folder" sorusunda takılır) · coban plan --show
   coban send <id> "<mesaj>" [--ctx yer]...   meşgulse boşalınca iletilir; tek satırlık "/komut" (ör. "/model claude-opus-5-5") işçinin CLI'ına olduğu gibi yazılır
@@ -1010,12 +1010,13 @@ export class Hub extends EventEmitter {
   // (its task text holds the old screen, which never goes into the event log). haric (hub-internal): accounts left out when
   // judging whether a sonCare one may be used (a person's orchestrator changing accounts). kimlik (hub-internal): the runAs
   // wrapper of the agent this work comes from; the job is refused if it would now start as anyone else (coban itself).
-  spawn(o: { profile?: string; role: Role; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string; is?: string; devir?: boolean; haric?: string[]; kimlik?: string }): Agent {
+  spawn(o: { profile?: string; role: Role; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; verifyTimeout?: number; for?: string; is?: string; devir?: boolean; haric?: string[]; kimlik?: string }): Agent {
     const p = this.profile(this.hesap(o.for, o.profile, 'spawn', o.haric));
     const runAs = this.runAsCheck(o.for, o);
     if (o.kimlik && o.kimlik !== runAs) throw new Error(`${o.for}: runAs ayarı bu iş istendikten sonra değişti; iş açılmadı, yeniden iste`);
     if (o.role === 'worker' && o.for && !o.devir && this.isciDolu(o.for)) throw new Error(this.isciDolu(o.for));   // a takeover replaces one
     checkVerify(o.verify, this.cfg.verifyAllow);
+    checkVerifyTimeout(o.verifyTimeout, o.verify);
     const id = this.newId(o.name || (o.role === 'orchestrator' ? 'orkestra' : p.id), o.role === 'orchestrator', o.for);
     this.killed.delete(id);   // respawned under a killed agent's name: it is the one dependents now wait for
     this.doneSeen.delete(id);
@@ -1173,7 +1174,7 @@ export class Hub extends EventEmitter {
       is = o.is ?? (c && o.name === id && c.for === o.for ? c.is : undefined) ?? newIs();
       if (c?.is === is) this.carriedIs.delete(id);
     }
-    if (wt || o.verify || is) this.jobs.set(id, { worktree: wt?.dir, branch: wt?.branch, verify: o.verify, verifyTries: 0, ...(is ? { is } : {}) });
+    if (wt || o.verify || is) this.jobs.set(id, { worktree: wt?.dir, branch: wt?.branch, verify: o.verify, ...(o.verifyTimeout ? { verifyTimeout: o.verifyTimeout } : {}), verifyTries: 0, ...(is ? { is } : {}) });
     this.tokens.set(token, id);
     this.agents.set(id, a);
     if (is && !o.devir) {
@@ -1352,7 +1353,7 @@ export class Hub extends EventEmitter {
   // Done = settled idle/exited after having worked (and its verify gate passed or gave up), or no longer exists.
   // An owner's job is checked now against the account list (a closed profile is refused at once) and again when it
   // starts (spawn: by then the accounts may be full; no profile = the least spent allowed one at that moment).
-  enqueue(o: { profile?: string; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; after: string[]; for?: string; kimlik?: string }): string {
+  enqueue(o: { profile?: string; task?: string; name?: string; cwd?: string; worktree?: string | true; verify?: string; verifyTimeout?: number; after: string[]; for?: string; kimlik?: string }): string {
     if (o.profile) this.profile(o.profile);
     if (o.for) {
       this.refreshConfig();
@@ -1362,12 +1363,13 @@ export class Hub extends EventEmitter {
       if ('red' in r && !/uygun hesap yok/.test(r.red)) throw new Error(r.red);
     } else if (!o.profile) throw new Error('profil gerekli');
     checkVerify(o.verify, this.cfg.verifyAllow);
+    checkVerifyTimeout(o.verifyTimeout, o.verify);
     for (const d of o.after) if (!this.agents.has(d) && !this.queue.some((j) => j.id === d) && !this.killed.has(d)) throw new Error(`agent yok: ${d}`);
     const id = this.newId(o.name || o.profile || o.for!, false, o.for);
     const c = this.carriedIs.get(id);
     const is = c && o.name === id && c.for === o.for ? c.is : newIs();
     if (c?.is === is) this.carriedIs.delete(id);
-    this.queue.push({ id, after: o.after, is, spawn: { profile: o.profile, task: o.task, cwd: o.cwd, worktree: o.worktree, verify: o.verify, ...(o.for ? { for: o.for, kimlik: o.kimlik ?? runAsOf(this.cfg, o.for) } : {}) } });
+    this.queue.push({ id, after: o.after, is, spawn: { profile: o.profile, task: o.task, cwd: o.cwd, worktree: o.worktree, verify: o.verify, ...(o.verifyTimeout ? { verifyTimeout: o.verifyTimeout } : {}), ...(o.for ? { for: o.for, kimlik: o.kimlik ?? runAsOf(this.cfg, o.for) } : {}) } });
     const rol = roleOf(this.cfg, o.for);
     this.olay({ t: 'gorev.kuyruk', is, id, after: [...o.after], profil: o.profile, ...(o.for ? { sahip: o.for } : {}), ...(rol ? { rol } : {}),
       ...gorevMetni(o.task?.trim() ?? '', this.cfg, { sahip: o.for }) });
@@ -1517,15 +1519,30 @@ export class Hub extends EventEmitter {
     const fp = workFingerprint(a.cwd), wasPass = job.verifyState === 'pass';
     // Woke up (a message, a status question) but changed nothing since the last pass: nothing to verify or report again.
     if (wasPass && fp !== null && fp === job.passedFp) return;
-    if (wasPass) job.verifyTries = 0; // worked again after passing: a fresh round
+    if (wasPass) job.verifyTries = job.verifyTimeouts = 0; // worked again after passing: a fresh round
     const seq = a.settledSeq, max = this.cfg.verifyTries ?? 3;
     job.verifyState = 'running';
+    job.verifyUnknown = false;
     job.verifyTries++;
     const tell = (text: string) => { try { this.post('coban', this.hedef(a.owner), text); } catch {} };
-    const t0 = Date.now();
-    runVerify(job.verify, a.cwd).then(({ code, out }) => {
+    const t0 = Date.now(), sn = verifyTimeoutS(job.verifyTimeout, this.cfg.verifyTimeout);
+    runVerify(job.verify, a.cwd, sn * 1000).then(({ code, out, timedOut }) => {
       if (this.jobs.get(a.id) !== job) return; // killed meanwhile
       if (a.settledSeq !== seq && a.status !== 'exited') { job.verifyState = undefined; job.verifyTries--; this.verify(a); return; } // it moved on: check again later
+      if (timedOut) {   // no verdict: not a failed try, but bounded the same way
+        job.verifyTries--;
+        const n = job.verifyTimeouts = (job.verifyTimeouts ?? 0) + 1, son = a.status === 'exited' || n >= max;
+        job.verifyUnknown = son;
+        job.verifyState = son ? 'gaveup' : 'timeout';
+        this.olay({ t: 'verify', is: job.is, id: a.id, deneme: n, max, ms: Date.now() - t0, sonuc: 'sure-doldu' });
+        const ne = `süre doldu (${sn} sn), test hatası bilinmiyor: \`${job.verify}\` bitmeden durduruldu`;
+        tell(`${a.id} doğrulama ${ne} (süre aşımı ${n}/${max}${son ? `; yeniden denenmeyecek${a.status === 'exited' ? ', işçi kapanmış' : ''}` : ''}). ` +
+          `Süreyi artır: config verifyTimeout ya da spawn --verify-timeout <sn>.\n${tail(out, 15, 1200)}`);
+        if (!son) this.post('coban', a.id, `DOĞRULAMA SÜRESİ DOLDU (${n}/${max}): ${ne}. Bu bir test hatası değil: aşağıdaki çıktıda açık bir hata yoksa kodda hata arama, bir şey değiştirme. ` +
+          `Sen durunca coban komutu yeniden çalıştırır. Çıktının sonu:\n${tail(out)}`);
+        this.emit('change');
+        return;
+      }
       this.olay({ t: 'verify', is: job.is, id: a.id, deneme: job.verifyTries, max, kod: code, ms: Date.now() - t0,
         sonuc: code === 0 ? 'gecti' : a.status === 'exited' || job.verifyTries >= max ? 'vazgecti' : 'kaldi' });
       if (code === 0) {
@@ -2340,7 +2357,7 @@ export class Hub extends EventEmitter {
     const ts = Date.now(), m = this.msgCount.get(is);
     this.msgCount.delete(is);
     const e: OlayGirdi = { t: 'gorev.bitti', ts, is, id: a.id, sonuc, ms: ts - (this.taskStart.get(a) ?? a.startedAt),
-      verifySon: job.verify ? VERIFY_SON[job.verifyState ?? ''] ?? 'calismadi' : undefined, msgIn: m?.in ?? 0, msgOut: m?.out ?? 0, ...this.tagOf({ id: a.id }) };
+      verifySon: job.verify ? VERIFY_SON[job.verifyUnknown ? 'timeout' : job.verifyState ?? ''] ?? 'calismadi' : undefined, msgIn: m?.in ?? 0, msgOut: m?.out ?? 0, ...this.tagOf({ id: a.id }) };
     const since = this.startHead.get(a.id);
     if (o.git === false || this.runAsAgents.has(a) || !since) { this.olay(e); return; }
     gitSonuc(a.cwd, since).then((g) => this.olay({ ...e, ...g }), () => this.olay(e));
@@ -2994,7 +3011,7 @@ export class Hub extends EventEmitter {
         // Redundant with PRIVILEGED today, but --worktree/--verify run git/shell as coban: keep the check next to them.
         if ((p.worktree || p.verify) && !kisi && !this.privileged(caller)) throw new Error('--worktree/--verify yalnız kullanıcıdan veya orkestratörden');
         if (p.for !== undefined && (typeof p.for !== 'string' || !TG_AD_RE.test(p.for))) throw new Error(`geçersiz --for: ${JSON.stringify(p.for)}`);
-        const o = { profile: p.profile || undefined, task: p.task, name: p.name, cwd: p.cwd, worktree: p.worktree, verify: p.verify, for: p.for as string | undefined, ...(kisi && typeof p.kimlik === 'string' ? { kimlik: p.kimlik } : {}) };
+        const o = { profile: p.profile || undefined, task: p.task, name: p.name, cwd: p.cwd, worktree: p.worktree, verify: p.verify, verifyTimeout: p.verifyTimeout, for: p.for as string | undefined, ...(kisi && typeof p.kimlik === 'string' ? { kimlik: p.kimlik } : {}) };
         if (p.after?.length) {
           const id = this.enqueue({ ...o, after: p.after });
           if (!o.for && caller === this.orchestratorId) this.warnNoFor(id);
@@ -3068,7 +3085,7 @@ export class Hub extends EventEmitter {
         const ma = this.agents.get(p.id);
         if (ma && this.runAsAgents.has(ma)) throw new Error(`${p.id}: ${RUNAS_RED}`);
         if (!job?.worktree) throw new Error(`${p.id}: worktree'li işçi değil`);
-        const r = await mergeWorktree(path.resolve(p.cwd || process.cwd()), job, { test: p.test !== false, remove: !!p.remove });
+        const r = await mergeWorktree(path.resolve(p.cwd || process.cwd()), job, { test: p.test !== false, remove: !!p.remove, timeoutS: this.cfg.verifyTimeout });
         if (r.merged && !r.upToDate) this.olay({ t: 'birlesti', is: job.is, id: p.id, dal: r.branch, sha: r.head, test: r.tested === 'pass' ? 'gecti' : 'atlandi' });
         return r;
       }
