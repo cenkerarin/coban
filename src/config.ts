@@ -49,8 +49,9 @@ export type Config = {
 // COBAN_ROL (coban only carries it; what a role may do is up to whoever reads it). runAs: a wrapper command their
 // workers are started through, as another OS user (`<runAs> <cwd> env K=V… -- <cmd…>`, e.g. "sudo -n -u <user> -- <wrapper>").
 // orchestrator: a profile id → this person gets an orchestrator of their own (hub "personal orchestrator"), started in
-// `cwd` (required with runAs); absent = their messages go to the main one.
-export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string; runAs?: string; orchestrator?: string; cwd?: string };
+// `cwd` (required with runAs); absent = their messages go to the main one. enCokIsci: how many of their workers may be
+// open at once; absent = no limit.
+export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string; runAs?: string; orchestrator?: string; cwd?: string; enCokIsci?: number };
 export const TG_AD_RE = /^[a-z0-9-]{1,20}$/;
 export const TG_ROL_RE = /^[a-z0-9-]{1,20}$/;
 const validRol = (r: unknown): string | undefined => (typeof r === 'string' && TG_ROL_RE.test(r) ? r : undefined);
@@ -117,6 +118,18 @@ export type OrkUser = TelegramUser & { orchestrator: string };
 export const orkUsers = (cfg: Config): OrkUser[] =>
   telegramUsers(cfg).filter((u): u is OrkUser => typeof u.orchestrator === 'string' && !!u.orchestrator.trim() && TG_AD_RE.test(u.ad));
 export const orkId = (ad: string) => `orkestra-${ad}`;
+
+// The people who run what has no owner (the main orchestrator, its workers, coban's own notices) once someone has an
+// orchestrator of their own: the 'kurucu' users; none → everyone who has none of their own.
+export function yoneticiler(cfg: Config): string[] {
+  const all = telegramUsers(cfg), kurucu = all.filter((u) => u.rol === 'kurucu'), ork = new Set(orkUsers(cfg).map((u) => u.ad));
+  return (kurucu.length ? kurucu : all.filter((u) => !ork.has(u.ad))).map((u) => u.ad);
+}
+
+export function enCokIsci(cfg: Config, ad: string): number | undefined {
+  const n = telegramUsers(cfg).find((u) => u.ad === ad)?.enCokIsci;
+  return Number.isInteger(n) && n! >= 1 ? n : undefined;
+}
 
 // Where a person's orchestrator starts. runAs: an absolute path, required, not looked at (the directory may be closed to
 // coban, and ~ would be coban's home). Otherwise an existing directory, default coban's own. Throws what is wrong.

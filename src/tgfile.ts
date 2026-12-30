@@ -15,7 +15,7 @@ export const DOC_MAX = 50 * 1024 * 1024;        // sendDocument
 export const CAPTION_MAX = 1024;                // Telegram's caption limit, in characters
 export const PHOTO_EXT = /\.(png|jpe?g|webp)$/i;
 
-export type SendFile = { path: string; name: string; kind: 'photo' | 'document'; size: number };
+export type SendFile = { path: string; name: string; kind: 'photo' | 'document'; size: number; kisi?: { base: string; ad: string } };   // kisi: that person's own Telegram file (personSendFile)
 
 // Directory names never sent from (anywhere in the path), and base names that are secrets.
 const DENY_DIRS = /^(\.ssh|\.claude.*|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|Keychains|\.coban-secrets)$/i;
@@ -127,6 +127,7 @@ export function checkSendFile(input: unknown, roots: readonly Root[], extraDeny:
 // Right before sending: the same file, unchanged in kind (still its own real path, still not a secret, still within
 // the limit), read through a descriptor opened without following a symlink.
 export function readSendFile(f: SendFile, extraDeny: readonly string[] = []): Buffer {
+  if (f.kisi) return readPersonFile(f.kisi.base, f.kisi.ad, f.name, f.size);
   const name = path.basename(f.path);
   if (real(f.path) !== f.path || deniedPath(f.path, extraDeny)) fail(name, 'yol değişmiş ya da gizli');
   let fd: number;
@@ -162,6 +163,14 @@ export function readPersonFile(base: string, ad: string, input: unknown, max: nu
     while (off < b.length) { const n = fs.readSync(fd, b, off, b.length - off, off); if (n <= 0) break; off += n; }
     return b.subarray(0, off);
   } finally { fs.closeSync(fd); }
+}
+
+// `coban post user:<ad> --dosya <name>`: that same file, to be sent on to another person. Read once now with every check
+// above; readSendFile does so again right before it goes.
+export function personSendFile(base: string, ad: string, input: unknown, max: number): SendFile {
+  const b = readPersonFile(base, ad, input, max), name = input as string;
+  if (!b.length) fail(name, 'boş');
+  return { path: path.join(base, ad, name), name, kind: PHOTO_EXT.test(name) && b.length <= PHOTO_MAX ? kindOf(name, b) : 'document', size: b.length, kisi: { base, ad } };
 }
 
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', zip: 'application/zip', html: 'text/html', svg: 'image/svg+xml', gif: 'image/gif', mp4: 'video/mp4' };
