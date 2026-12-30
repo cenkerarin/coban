@@ -127,7 +127,8 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
 
   if (cfg?.gece !== undefined) {
     const a = geceAyar(cfg), sorun = geceSorunlari(cfg, a);
-    if (sorun.length) add('gece vardiyası', a ? 'warn' : 'fail', sorun.join('; '), 'config\'teki "gece" alanını düzelt (README: Gece vardiyası)');
+    if (!a && !sorun.length) add('gece vardiyası', 'ok', 'kapalı (gece.saat yok; saat ve dilim haftalık retro için)');
+    else if (sorun.length) add('gece vardiyası', a ? 'warn' : 'fail', sorun.join('; '), 'config\'teki "gece" alanını düzelt (README: Gece vardiyası)');
     else add('gece vardiyası', 'ok', `her gece ${a!.saat}, özet ${a!.sabah}${a!.tz ? ` (${a!.tz})` : ' (sistem saati)'}, en çok ${a!.enCokIs} iş`);
   }
 

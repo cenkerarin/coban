@@ -19,7 +19,7 @@ import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
-import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, RETRO_SAAT, retroAdim, retroDurumOku, retroDurumYaz, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen, type RetroDurum } from './retro.ts';
+import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, oneriIz, orkestraNotlari, reddedilenler, RETRO_SAAT, retroAdim, retroDurumOku, retroDurumYaz, retroHedef, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen, type RetroDurum } from './retro.ts';
 import { geceAdim, geceDurAc, geceDurdurMetni, geceDurumOku, geceDurumYaz, geceElle, geceGorunum, geceSorunlari, geceTalimat, sabahAn, sabahTalimat, type GeceDurum, type GeceGorunum } from './gece.ts';
 import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync, secretsDir } from './secrets.ts';
 import { fileDir, FILE_MAX } from './telegram.ts';
@@ -89,8 +89,6 @@ export function oneLine(s: string, max: number): string {
   return t.length > max ? t.slice(0, max - 1) + '…' : t;
 }
 
-// What a retro proposal would apply (everything but its decision state), to see it did not change while the box was open.
-const oneriIz = (x: Bekleyen) => JSON.stringify([x.hafta, x.n, x.tur, x.baslik, x.gerekce, x.icerik, x.kanit, x.ad, x.anahtar, x.cwd, x.profile, x.ozet]);
 
 // ── event log (src/olay.ts) helpers ──
 // §7.3: a path in the log is ~-relative or not written at all; repo/alt place it inside its repo.
@@ -2174,11 +2172,11 @@ export class Hub extends EventEmitter {
     const { ozet, metin } = this.retroHazirla(hafta, sahip);
     const orch = this.orchestratorId;
     if (orch) {
-      this.post('coban', orch, metin);
-      if (!sahip && retroOto(this.cfg)) {   // that week's automatic review has nothing left to do
-        const st = this.retroDurum;
-        try { this.retroKaydet({ ...st, hafta: st.hafta && st.hafta > hafta ? st.hafta : hafta, hemen: hafta }); } catch {}
+      if (!sahip && retroOto(this.cfg)) {   // a full week has had its review; one still going on gets the automatic one too
+        const st = this.retroDurum, now = this.now(), bitti = haftaAralik(hafta).to < now && !(st.hafta && st.hafta > hafta);
+        try { this.retroKaydet({ ...st, ...(bitti ? { hafta } : {}), hemen: hafta, acik: { hafta, at: now, deneme: 1 } }); this.retroOrk = this.agents.get(orch); } catch {}
       }
+      this.post('coban', orch, metin);
     }
     this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${hafta}: özet ${orch ? `${orch}'a gönderildi` : 'hazır (orkestratör yok)'}` });
     return { hafta, ozet, gonderildi: !!orch };
@@ -2199,20 +2197,25 @@ export class Hub extends EventEmitter {
   private retroHata = 0;                           // the last failure (said once); tried again RETRO_ARA_MS later
   private retroAt = 0;                             // last start by hand from the phone (a double press)
   private get retroDurum(): RetroDurum { return (this.retroSt ??= retroDurumOku()); }
+  private retroOrk?: Agent;                        // the session that got the open review
   private retroKaydet(st: RetroDurum) { retroDurumYaz(st); this.retroSt = st; }
 
   // The instruction to send at this moment, or undefined; the new state is on disk before it is returned. bekle: why
   // the orchestrator can't take it. Never throws: the night shift goes on without it.
-  private retroTik(now: number, saat: { saat: string; tz?: string }, bekle?: string): string | undefined {
+  private retroTik(now: number, saat: { saat: string; sabah: string; tz?: string }, bekle?: string): string | undefined {
     this.retroBekler = false;
     if (this.retroHata && Math.abs(now - this.retroHata) < RETRO_ARA_MS) return;
     try {
-      const eski = this.retroDurum, r = retroAdim(eski, retroOto(this.cfg), saat, now, bekle);
+      const eski = this.retroDurum, a = eski.acik, ork = this.agents.get(this.orchestratorId);
+      const geldi = a && (retroOku(a.hafta)?.oneriler ?? []).some((x) => x.ts >= a.at), kopuk = !ork || ork !== this.retroOrk || ork.exitCode !== null;
+      const r = retroAdim(geldi ? { ...eski, acik: undefined } : eski, retroOto(this.cfg), saat, now, bekle, kopuk);
       const metin = r.hafta ? this.retroHazirla(r.hafta).metin : undefined;   // first: a week must not be lost to an unreadable log
       if (JSON.stringify(r.st) !== JSON.stringify(eski)) this.retroKaydet(r.st);
       this.retroBekler = !!r.sirada;
       this.retroHata = 0;
-      if (r.hafta) this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${r.hafta}: haftalık değerlendirme kendiliğinden başladı` });
+      if (r.hafta) this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${r.hafta}: haftalık değerlendirme ${r.st.acik?.deneme === 2 ? 'yarıda kalmıştı, bir kez daha başladı' : 'kendiliğinden başladı'}` });
+      if (r.hafta) this.retroOrk = ork;
+      if (r.haber) this.geceHaber(r.haber);
       return metin;
     } catch (e: any) {
       if (!this.retroHata) this.geceHaber(`haftalık değerlendirme başlatılamadı, yeniden denenecek: ${e?.code ?? e?.message ?? e}`);
@@ -2239,8 +2242,9 @@ export class Hub extends EventEmitter {
   }
   retroBul(hafta: string, n: number): Bekleyen | undefined {
     const x = retroOku(hafta)?.oneriler.find((y) => y.n === n);
-    return x && { ...x, hafta };
+    return x && { ...x, hafta, hedef: x.hedef ?? retroHedef(x, hafta, { cfg: this.cfg }) };
   }
+  retroIz(x: Bekleyen): string { return oneriIz(x, x.hafta, { cfg: this.cfg }); }
 
   // ── night shift (src/gece.ts) ──
   // Only the hub that owns the socket runs it (startGece, like the session record). geceBekler: a message is due and the
@@ -2299,7 +2303,7 @@ export class Hub extends EventEmitter {
       // the weekly review: part of the shift that starts now; while tonight's is still to start, it waits for that; else on
       // its own, when nothing else goes to the orchestrator in this step
       const vardiya = isler.some((x) => x.t === 'basla');
-      const retro = this.retroTik(now, { saat: a?.saat ?? RETRO_SAAT, tz: sabahAyar(this.cfg).tz },
+      const retro = this.retroTik(now, { saat: a?.saat ?? RETRO_SAAT, ...sabahAyar(this.cfg) },
         vardiya ? undefined : engel ?? (isler.some((x) => x.t === 'sabah') || (a && !st.dur && st.son?.durum === 'bekliyor') ? 'sırada başka mesaj var' : undefined));
       for (const x of isler) {
         if (x.t === 'kayit') this.geceKayit(x.metin);
@@ -2340,7 +2344,15 @@ export class Hub extends EventEmitter {
   }
 
   retroOnerle(p: any, caller: string): { hafta: string; eklenen: number[]; silinen: number } {
-    const r = retroOner(Array.isArray(p.oneriler) ? p.oneriler : p, { hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, by: caller, olay: (e) => this.olay(e) });
+    const bos = Array.isArray(p.oneriler) && !p.oneriler.length;   // "no proposals": the review is done; what is pending stays
+    if (bos) {
+      const st = this.retroDurum, hafta = typeof p.hafta === 'string' && p.hafta ? p.hafta : st.acik?.hafta ?? gecenHafta(this.now());
+      haftaAralik(hafta);
+      if (st.acik?.hafta === hafta) { const { acik: _, ...kalan } = st; this.retroKaydet(kalan); }
+      this.record({ ts: Date.now(), kind: 'event', id: caller, text: `retro ${hafta}: değerlendirme bitti, öneri yok` });
+      return { hafta, eklenen: [], silinen: 0 };
+    }
+    const r = retroOner(Array.isArray(p.oneriler) ? p.oneriler : p, { hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, by: caller, now: this.now(), olay: (e) => this.olay(e) });
     this.retroB = undefined;
     this.record({ ts: Date.now(), kind: 'event', id: caller, text: `retro ${r.hafta}: ${r.eklenen.length} öneri onay bekliyor (#${r.eklenen.join(', #')})` });
     this.emit('retro', { kind: 'oner', hafta: r.hafta, n: r.eklenen, from: caller });
@@ -2368,7 +2380,7 @@ export class Hub extends EventEmitter {
   retroKararVer(p: any, by: string) {
     const n = Number(p.n);
     if (!Number.isSafeInteger(n) || n < 1) throw new Error('retro_karar: n öneri numarası olmalı');
-    const r = retroKarar({ hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, n, karar: p.karar, by, ...(typeof p.icerik === 'string' ? { icerik: p.icerik } : {}) }, {
+    const r = retroKarar({ hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, n, karar: p.karar, by, ...(typeof p.icerik === 'string' ? { icerik: p.icerik } : {}), ...(typeof p.iz === 'string' ? { iz: p.iz } : {}) }, {
       cfg: this.cfg, olay: (e) => this.olay(e),
       kuralEkle: (rule) => { ruleRegex(rule.match); this.cfg.rules = [...(this.cfg.rules ?? []), rule]; saveRules(this.cfg.rules); return this.cfg.rules.length; },
     });
@@ -2999,9 +3011,10 @@ export class Hub extends EventEmitter {
       }
       // same for a retro proposal: show the pending one the hub has (not the request's words), bind the yes to it and,
       // after the yes, apply it only if it is still pending with the very content shown
-      let retro: Bekleyen | undefined;
+      let retro: Bekleyen | undefined, iz = '';
       if (method === 'retro_karar') {
         retro = this.retroSabitle(p);
+        iz = oneriIz(retro, retro.hafta, { cfg: this.cfg });
         shown = { oneri: retro, karar: p.karar };
         p = { hafta: retro.hafta, n: retro.n, karar: p.karar };
       }
@@ -3014,7 +3027,7 @@ export class Hub extends EventEmitter {
         this.retroB = undefined;
         const simdi = this.retroBekleyen().find((x) => x.hafta === retro.hafta && x.n === retro.n);
         if (!simdi) throw new Error(`retro_karar: ${retro.hafta} #${retro.n} artık bekleyen öneri değil (onay uygulanmadı)`);
-        if (oneriIz(simdi) !== oneriIz(retro)) throw new Error(`retro_karar: ${retro.hafta} #${retro.n} onay beklerken değişti (onay uygulanmadı)`);
+        if (oneriIz(simdi, simdi.hafta, { cfg: this.cfg }) !== iz) throw new Error(`retro_karar: ${retro.hafta} #${retro.n} onay beklerken değişti (onay uygulanmadı)`);
       }
       caller = 'user';
     }

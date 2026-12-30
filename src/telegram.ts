@@ -21,7 +21,7 @@ import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { geceCevap, geceIs } from './gece.ts';
-import { LISTE_MAX, maddeAdi, retroDugmeler, retroListe, retroMesajlar, retroMesajlarYaz, YALNIZ_MAC, type Bekleyen, type RetroMesaj } from './retro.ts';
+import { DEGISTI, hepsiIz, hepsiMaddeleri, LISTE_MAX, maddeAdi, metinGoster, retroAyrinti, retroDugmeler, retroListe, retroMesajlar, retroMesajlarYaz, SINIRLAR, telefondan, YALNIZ_MAC, type Bekleyen, type RetroMesaj } from './retro.ts';
 import { renderCost } from './usage.ts';
 import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import { isPermission, type Prompt } from './prompt.ts';
@@ -54,6 +54,7 @@ export type BridgeHub = EventEmitter & {
   cfg?: Config;   // re-read on the hub's 'config' event: users added or removed take effect without a restart
   retroBekleyen?(): RetroView[];   // weekly review proposals waiting for a decision (src/retro.ts)
   retroBul?(hafta: string, n: number): Bekleyen | undefined;                      // one of them, decided or not
+  retroIz?(x: Bekleyen): string;                                                  // digest of what approving it would write
   retroTelefonAni?(x: { hafta: string; ts: number }): number | undefined;         // when it may be shown; undefined = each on its own, at once
   telefonYonetici?(ad: string): boolean;                                          // a manager (absent = everyone is)
 };
@@ -444,13 +445,13 @@ export class Bridge extends EventEmitter {
   }
 
   // The raw proposal, everything that would be applied.
-  private retroDoc(r: RetroView, kanit?: string[]): TgDoc {
+  private retroDoc(r: RetroView): TgDoc {
     const ek = r.tur === 'skill' && r.ad ? ` [${r.ad}]` : r.tur === 'config' && r.anahtar ? ` [${r.anahtar}]` : '';
     const mac = RETRO_MAC.has(r.tur);
     // the same fields the TUI's confirm box shows for an outside retro_karar (hub describeRequest): cwd/profil too
     const yer = [r.cwd ? `cwd: ${r.cwd}` : '', r.profile ? `profil: ${r.profile}` : ''].filter(Boolean).join(' · ');
     const body = `${r.tur}${ek}: ${r.baslik}${yer ? `\n${yer}` : ''}\n${r.gerekce}\n\n${r.icerik}${mac ? `\n\n(${r.tur} önerisi yalnız Mac'ten: coban retro karar ${r.n} evet|hayir)` : ''}`;
-    return { title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body: kanit?.length ? `${body}\n\nişler: ${kanit.join(', ')}` : body };
+    return { title: `🔁 retro önerisi #${r.n} (${r.hafta})`, body };
   }
 
   private sendRetro(r: RetroView, to?: TelegramUser[]) {
@@ -462,11 +463,11 @@ export class Bridge extends EventEmitter {
   private retroListeleri(): RetroMesaj[] { return (this.retroList ??= retroMesajlar()); }
   private retroYaz() { try { retroMesajlarYaz(this.retroListeleri()); } catch (e) { this.emit('sendError', e); } }   // in memory it still holds
   private retroMaddeler(m: Pick<RetroMesaj, 'maddeler'>) {
-    return m.maddeler.map((ad) => { const i = ad.indexOf(':'); return { ad, x: this.hub.retroBul?.(ad.slice(0, i), Number(ad.slice(i + 1))) }; });
+    return m.maddeler.map((ad) => { const i = ad.indexOf(':'); const x = this.hub.retroBul?.(ad.slice(0, i), Number(ad.slice(i + 1))); return { ad, x, iz: x && this.hub.retroIz?.(x) }; });
   }
-  private retroGorunum(m: Pick<RetroMesaj, 'maddeler' | 'gorulen'>): { doc: TgDoc; buttons: TgButton[][]; iz: string } {
-    const maddeler = this.retroMaddeler(m), l = retroListe(maddeler, m.gorulen.length - m.maddeler.length);
-    const doc = { title: redact(l.title), body: redact(l.body), duz: true }, buttons = retroDugmeler(maddeler);
+  private retroGorunum(m: Pick<RetroMesaj, 'maddeler' | 'gorulen' | 'sinir'>): { doc: TgDoc; buttons: TgButton[][]; iz: string } {
+    const maddeler = this.retroMaddeler(m), l = retroListe(maddeler, m.gorulen.length - m.maddeler.length, m.sinir);
+    const doc = { title: redact(l.title), body: redact(l.body), duz: true }, buttons = retroDugmeler(maddeler, m.sinir);
     return { doc, buttons, iz: keyHash(JSON.stringify([doc, buttons])) };
   }
 
@@ -475,8 +476,12 @@ export class Bridge extends EventEmitter {
   private async sendRetroListe(u: TelegramUser): Promise<boolean | null> {
     const gorulen = (this.hub.retroBekleyen?.() ?? []).map(maddeAdi);
     if (!gorulen.length) return false;
-    let m = { maddeler: gorulen.slice(-LISTE_MAX), gorulen };
-    while (m.maddeler.length > 1 && renderTg(this.retroGorunum(m).doc).length > 1) m = { ...m, maddeler: m.maddeler.slice(1) };
+    const sigar = (x: Pick<RetroMesaj, 'maddeler' | 'gorulen' | 'sinir'>) => renderTg(this.retroGorunum(x).doc).length === 1;
+    let m = { maddeler: gorulen.slice(-LISTE_MAX), gorulen, sinir: SINIRLAR[0] };
+    for (;; m = { ...m, maddeler: m.maddeler.slice(1) }) {   // all of them with their texts cut shorter, before leaving one out
+      const sinir = SINIRLAR.find((s) => sigar({ ...m, sinir: s }));
+      if (sinir !== undefined || m.maddeler.length === 1) { m.sinir = sinir ?? SINIRLAR.at(-1)!; break; }
+    }
     const g = this.retroGorunum(m);
     const id = await this.sendTo(u, g.doc, g.buttons, true, NOTIFY_MAX);
     if (id === null) return null;
@@ -505,33 +510,45 @@ export class Bridge extends EventEmitter {
     }).catch(() => {}));
   }
 
-  // A press on a list: R:<hafta>:<n>:ok|no|ay, or R:hepsi (every proposal still open in that very message, except those
-  // decided only at the computer).
+  // A press on a list: R:<hafta>:<n>:ok|no:<iz>, R:<hafta>:<n>:ay, or R:hepsi:<iz> (every proposal of that very message
+  // whose whole text it shows and the phone may decide); D:<hafta>:<n>:ok|no:<iz> under one proposal in full. iz is the
+  // digest of what was shown: anything else now is not applied but shown again.
   private async onRetro(user: TelegramUser, cb: NonNullable<TgUpdate['callback']>, parts: string[]) {
     if (!this.yonetici(user)) return this.reply(cb.id, 'haftalık değerlendirme yalnız yöneticinin');
+    const tekli = parts[0] === 'D', hepsi = !tekli && parts[1] === 'hepsi', is = hepsi ? 'ok' : parts[3], iz = hepsi ? parts[2] : parts[4];
+    if (is !== 'ok' && is !== 'no' && (is !== 'ay' || tekli)) return this.reply(cb.id, 'bilinmeyen buton');
     const m = this.retroListeleri().find((x) => x.chatId === user.chatId && x.id === cb.messageId);
-    if (!m) return this.reply(cb.id, `${STALE}; güncel liste için /retro`);
-    const maddeler = this.retroMaddeler(m), hepsi = parts.length === 2 && parts[1] === 'hepsi';
-    const is = parts[3], secilen = hepsi ? maddeler.filter(({ x }) => x && !x.karar && !RETRO_MAC.has(x.tur)) : maddeler.filter((y) => parts.length === 4 && y.ad === `${parts[1]}:${parts[2]}`);
-    if (!hepsi && is !== 'ok' && is !== 'no' && is !== 'ay') return this.reply(cb.id, 'bilinmeyen buton');
-    const ilk = secilen[0]?.x;
-    if (!hepsi && is === 'ay') {
+    if (!tekli && !m) return this.reply(cb.id, `${STALE}; güncel liste için /retro`);
+    const ad = `${parts[1]}:${parts[2]}`, maddeler = this.retroMaddeler(tekli ? { maddeler: [ad] } : m!);
+    const secilen = hepsi ? hepsiMaddeleri(maddeler, m!.sinir) : maddeler.filter((y) => y.ad === ad), ilk = secilen[0]?.x;
+    const ayrinti = (x: Bekleyen) => { const { buttons, ...doc } = retroAyrinti({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }); return this.sendTo(user, { ...doc, duz: true }, buttons, true, NOTIFY_MAX); };
+    if (is === 'ay') {
       if (!ilk) return this.reply(cb.id, STALE);
-      await this.reply(cb.id, `${m.maddeler.indexOf(secilen[0].ad) + 1}. önerinin ayrıntısı`);
-      await this.sendTo(user, this.retroDoc(ilk, ilk.kanit), undefined, true, NOTIFY_MAX);
+      await this.reply(cb.id, `${maddeler.findIndex((y) => y.ad === ad) + 1}. önerinin tamamı`);
+      await ayrinti(ilk);
       return;
     }
-    if (!hepsi && ilk && RETRO_MAC.has(ilk.tur)) return this.reply(cb.id, 'bu öneri yalnız bilgisayardan onaylanır ya da reddedilir');
-    const ok = hepsi || is === 'ok', hata: string[] = [];
+    if (!hepsi && ilk && !ilk.karar) {
+      if (RETRO_MAC.has(ilk.tur) || !telefondan(ilk)) return this.reply(cb.id, 'bu öneri yalnız bilgisayardan onaylanır ya da reddedilir');
+      if (iz !== secilen[0].iz) {
+        await this.reply(cb.id, `⚠️ ${DEGISTI}; güncel hali gösteriliyor`);
+        if (tekli) { await this.edit(user.chatId, cb.messageId, '⏹ öneri değişti; güncel hali aşağıda'); await ayrinti(ilk); }
+        return this.retroTazele();
+      }
+      if (!tekli && is === 'ok' && !metinGoster(ilk, m!.sinir).tam) return this.reply(cb.id, 'metin burada kesik; onaylamak için önce Ayrıntı\'yı aç');
+    }
+    if (hepsi && iz !== hepsiIz(secilen)) { await this.reply(cb.id, '⚠️ liste değişmiş; hiçbiri uygulanmadı, güncel hali gösteriliyor'); return this.retroTazele(); }
+    const ok = is === 'ok', hata: string[] = [];
     let n = 0, once: { ad: string; ok: boolean } | undefined;
-    for (const { ad, x } of secilen) {
+    for (const { ad, x, iz } of secilen) {
       const dk = `r:${ad}`;
       if (!x || x.karar || this.decided.has(dk)) { once ??= this.decided.get(dk); continue; }
       this.remember(dk, { ad: user.ad, ok });   // claimed before the hub is asked, like decide()
-      try { await this.call('retro_karar', { hafta: x.hafta, n: x.n, karar: ok ? 'evet' : 'hayir', by: `telegram:${user.ad}` }, user); n++; await this.close(this.retroMsg, dk, ok, user); }
-      catch (e: any) { this.decided.delete(dk); hata.push(`${m.maddeler.indexOf(ad) + 1}: ${e?.message ?? e}`); }
+      try { await this.call('retro_karar', { hafta: x.hafta, n: x.n, karar: ok ? 'evet' : 'hayir', iz, by: `telegram:${user.ad}` }, user); n++; await this.close(this.retroMsg, dk, ok, user); }
+      catch (e: any) { this.decided.delete(dk); hata.push(`${maddeler.findIndex((y) => y.ad === ad) + 1}: ${e?.message ?? e}`); }
     }
     await this.reply(cb.id, hata.length ? `⚠️ ${n ? `${n} öneri onaylandı; ` : ''}${hata.join(' · ')}` : !n ? `${STALE}${once ? ` — ${once.ad} ${verb(once.ok)}` : ''}` : hepsi ? `✅ ${n} öneri onaylandı` : ok ? '✅ onaylandı' : '❌ reddedildi');
+    if (tekli && !hata.length) await this.edit(user.chatId, cb.messageId, n ? this.tail(ok, user, user.chatId) : `⏹ ${STALE}`);
     await this.retroTazele();
   }
 
@@ -737,7 +754,7 @@ export class Bridge extends EventEmitter {
         if (RETRO_MAC.has(r.tur)) return this.reply(cb.id, `${r.tur} önerisi yalnız Mac'ten`);
         return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }, user));
       }
-      if (parts[0] === 'R') return await this.onRetro(user, cb, parts);
+      if (parts[0] === 'R' || parts[0] === 'D') return await this.onRetro(user, cb, parts);
       if (parts[0] === 'a' && parts.length >= 4) {
         const choice = parts.at(-1)!, hash = parts.at(-2)!, id = parts.slice(1, -2).join(':');
         const dk = `a:${id}:${hash}`;

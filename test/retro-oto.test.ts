@@ -16,7 +16,7 @@ process.env.COBAN_OLAY_DIR = path.join(DIR, 'olay');
 process.env.COBAN_ORKESTRA_NOTLARI = path.join(DIR, 'notlar.md');
 process.env.COBAN_CONFIG = path.join(DIR, 'config.json');
 const R = await import('../src/retro.ts');
-const { retroOto, retroUyarilari, sabahAyar } = await import('../src/config.ts');
+const { geceUyarilari, retroOto, retroUyarilari, sabahAyar } = await import('../src/config.ts');
 const { appendOlay, newIs } = await import('../src/olay.ts');
 const { Hub } = await import('../src/hub.ts');
 const { Bridge, phoneAllowed } = await import('../src/telegram.ts');
@@ -88,6 +88,8 @@ test('ayar: oto + gun; eksik ya da hatalı olan başlatmaz ve söylenir; sabah s
   assert.deepEqual(sabahAyar(c({}, { sabah: '07:30', tz: TZ })), { sabah: '07:30', tz: TZ });
   assert.deepEqual(sabahAyar(c({}, { sabah: '7', tz: 'Mars/Bir' })), { sabah: '09:00' });
   const doktor = async (retro: unknown) => { const f = path.join(DIR, 'd.json'); fs.writeFileSync(f, JSON.stringify({ orchestrator: 'a', profiles: [{ id: 'a', title: 'A', cmd: 'sh' }], retro })); return (await runDoctor({ configPath: f, sock: path.join(DIR, 'yok') })).find((x) => x.name === 'haftalık retro')?.status; };
+  for (const [g, n] of [[{ tz: TZ }, 0], [{ sabah: '08:00', tz: TZ }, 0], [{ sabah: '8' }, 1], [{ enCokIs: 3 }, 1]] as const) assert.equal(geceUyarilari(c({ oto: true, gun: 'paz' }, g)).length, n, JSON.stringify(g));
+  assert.equal(geceUyarilari(c({ gun: 'paz' }, { tz: TZ })).length, 1);
   assert.deepEqual([await doktor({ gun: 'paz' }), await doktor({ oto: true, gun: 'paz' }), await doktor({ oto: true })], [undefined, 'ok', 'fail']);
 });
 
@@ -113,9 +115,56 @@ test('hub, vardiya kapalı: orkestratöre bir kez yazar; durum önce diske; yeni
   assert.equal(orkaGiden(h).length, 1);
   assert.match(orkaGiden(h)[0], /^\[coban retro · 2026-W52\][\s\S]*"ozet"[\s\S]*sade Türkçe/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(RD, 'oto.json'), 'utf8')).hafta, '2026-W52');
+  await0(h, [O1]);
   const iki = saatli(mk(), ist('2026-12-28', '02:05'));
   ork(iki.h); iki.at(ist('2026-12-28', '03:00')); iki.at(ist('2026-12-29', '02:00'));
-  assert.equal(orkaGiden(iki.h).length, 0);
+  assert.equal(orkaGiden(iki.h).length, 0, 'önerileri gelmişti');
+});
+
+const await0 = (h: H, oneriler: object[]) => h.retroOnerle({ hafta: '2026-W52', oneriler }, h.orchestratorId);
+const haberler = (h: H) => h.log.filter((m) => m.from === 'coban' && m.to.startsWith('user') && /öneri gelmedi/.test(m.text)).map((m) => m.text);
+
+test('yarıda kalan retro: yeniden başlayınca yalnız bir kez daha denenir, yine olmazsa sabah tek satır', () => {
+  temizle();
+  const bir = saatli(mk(), ist('2026-12-27', '12:00')); ork(bir.h);
+  bir.at(ist('2026-12-28', '02:00'));
+  assert.equal(orkaGiden(bir.h).length, 1);
+  const iki = saatli(mk(), ist('2026-12-28', '02:05')), a = ork(iki.h, 'working');
+  iki.at(ist('2026-12-28', '02:06')); assert.equal(orkaGiden(iki.h).length, 0, 'meşgulken bekler');
+  a.setStatus('idle'); iki.at(ist('2026-12-28', '02:07')); a.setStatus('idle'); iki.at(ist('2026-12-28', '02:08'));
+  assert.equal(orkaGiden(iki.h).length, 1); assert.match(orkaGiden(iki.h)[0], /^\[coban retro · 2026-W52\]/);
+  const uc = saatli(mk(), ist('2026-12-28', '02:10')); ork(uc.h);
+  uc.at(ist('2026-12-28', '08:59'));
+  assert.deepEqual([orkaGiden(uc.h).length, haberler(uc.h).length], [0, 0], 'üçüncü deneme yok');
+  uc.at(ist('2026-12-28', '09:00')); uc.at(ist('2026-12-28', '09:01')); uc.at(ist('2026-12-29', '09:00'));
+  assert.equal(haberler(uc.h).length, 1);
+  assert.match(haberler(uc.h)[0], /^haftalık değerlendirmeden öneri gelmedi \(2026-W52[^\n]*ikinci deneme\); yeniden başlatmak için: \/retro simdi[^\n]*$/);
+  assert.equal(orkaGiden(uc.h).length, 0);
+});
+
+test('yarıda kalan retro: "öneri yok" ([]) ve gelen öneriler sessizce bitirir; oturum sağken cevap yoksa sabah söylenir, tekrar başlamaz', () => {
+  for (const bitir of [[], [O1]]) {
+    temizle();
+    const b = saatli(mk(), ist('2026-12-27', '12:00')); ork(b.h); b.at(ist('2026-12-28', '02:00'));
+    b.s.ts = ist('2026-12-28', '02:30'); await0(b.h, bitir);
+    const y = saatli(mk(), ist('2026-12-28', '03:00')); ork(y.h);
+    y.at(ist('2026-12-28', '03:01')); y.at(ist('2026-12-28', '09:00'));
+    assert.deepEqual([orkaGiden(y.h).length, haberler(y.h).length], [0, 0]);
+  }
+  temizle();
+  const { h, at } = saatli(mk(), ist('2026-12-27', '12:00')), a = ork(h);
+  at(ist('2026-12-28', '02:00')); a.setStatus('idle'); at(ist('2026-12-28', '05:00')); at(ist('2026-12-28', '09:00')); at(ist('2026-12-28', '12:00'));
+  assert.deepEqual([orkaGiden(h).length, haberler(h).length], [1, 1]);
+  h.kill(a.id); ork(h); at(ist('2026-12-30', '12:00'));
+  assert.equal(h.log.filter((m) => m.text.startsWith('[coban retro')).length, 1, 'sonlanmış deneme günler sonra dirilmez');
+});
+
+test('bitmemiş hafta elle başlatılırsa otomatik retrosu yine çalışır', () => {
+  temizle();
+  const { h, s, at } = saatli(mk(), ist('2026-12-22', '12:00')), a = ork(h);
+  h.retroBaslat({ hafta: '2026-W52' }); a.setStatus('idle'); await0(h, [O1]);
+  s.ts = ist('2026-12-27', '12:00'); at(ist('2026-12-28', '02:00'));
+  assert.equal(orkaGiden(h).length, 2);
 });
 
 test('hub: meşgul ya da limitteki orkestratörü bekler, boşalınca durum değişikliğiyle başlar; durum yazılamazsa göndermez', async () => {
@@ -193,11 +242,15 @@ const telefon = (h: H, s: { ts: number }) => {
   } as any, () => s.ts);
   br.attach();
   const up = (chat: number, x: object) => br.onUpdate({ id: ++n, chatId: chat, fromId: chat, chatType: 'private', ...x } as any);
-  return { br, sent, edits, pop, hata, liste: () => sent.filter((x) => /Haftalık değerlendirme/.test(x.text)), yaz: (chat: number, text: string) => up(chat, { text }),
-    bas: async (chat: number, id: number, data: string) => { await up(chat, { callback: { id: 'c', data, messageId: id } }); await (br as any).retroSira; return pop.at(-1)!; },
+  const son = (id: number) => edits.filter((e) => e.id === id).at(-1)?.b ?? sent.find((x) => x.id === id)?.b;
+  return { br, sent, edits, pop, hata, son, liste: () => sent.filter((x) => /Haftalık değerlendirme/.test(x.text)), yaz: (chat: number, text: string) => up(chat, { text }),
+    // presses the button as it is on that message now (`data` without its digest)
+    bas: async (chat: number, id: number, kisa: string) => { const data = dugme(son(id), kisa); await up(chat, { callback: { id: 'c', data, messageId: id } }); await (br as any).retroSira; return pop.at(-1)!; },
     kick: async () => { h.emit('change'); await br.flush(); } };
 };
-const veri = (b?: any[][]) => (b ?? []).map((r) => r.map((x) => x.data));
+// button data without the digest of what was shown (the last part), which `dugme` finds back
+const veri = (b?: any[][]) => (b ?? []).map((r) => r.map((x) => x.data.replace(/^(R:hepsi|[RD]:[^:]+:\d+:(?:ok|no)):[\w-]{22}$/, '$1')));
+const dugme = (b: any[][] | undefined, kisa: string): string => (b ?? []).flat().map((x) => x.data).find((d) => d.startsWith(kisa)) ?? kisa;
 const gece = (h: H, s: { ts: number }, oneriler: object[], ts = ist('2026-12-28', '03:00')) => { s.ts = ts; R.retroOner(oneriler, { hafta: '2026-W52', now: ts }); (h as any).retroB = undefined; h.emit('retro', { kind: 'oner', hafta: '2026-W52' }); };
 
 test('telefon: gece hiçbir şey gelmez, sabah yöneticiye tek mesaj; yeniden başlayınca tekrarlanmaz', async () => {
@@ -210,17 +263,17 @@ test('telefon: gece hiçbir şey gelmez, sabah yöneticiye tek mesaj; yeniden ba
   assert.deepEqual(t.sent.map((x) => x.chat), [1], 'tek mesaj, yalnız yönetici');
   const m = t.sent[0];
   assert.equal(m.text.replace(/<\/?b>/g, ''), [
-    '🔁 Haftalık değerlendirme: 3 öneri kararını bekliyor', 'Onaylamadığın hiçbir şey uygulanmaz.', '',
-    `1. ${O1.ozet}`, '   orkestratöre kalıcı not · 3 işte görüldü', '',
-    `2. ${O2.ozet}`, '   izin kuralı · 1 işte görüldü', "   🖥 Yalnız bilgisayardan: agent'lara sormadan komut çalıştırma izni verir. coban retro karar 2 evet|hayir --hafta 2026-W52", '',
-    '3. Sürüm adımları', '   Neden: Her sürümde aynı adımlar unutuluyor.', '   yeni beceri dosyası · iş sayısı belirtilmemiş', '',
-    '"Hepsini onayla" 2 numarayı kapsamaz: yalnız bilgisayardan onaylanır.'].join('\n'));
+    '🔁 Haftalık değerlendirme: 3 öneri kararını bekliyor', 'Onaylamadığın hiçbir şey uygulanmaz. Özeti orkestratör yazdı; onayın "asıl metin" içindir.', '',
+    `1. ${O1.ozet}`, '   orkestratöre kalıcı not · 3 işte görüldü', `   Yazılacak asıl metin → ${path.join(DIR, 'notlar.md')}`, '   │ Test öncesi derle', '   │ npm run build &amp;&amp; npm test', '',
+    `2. ${O2.ozet}`, '   izin kuralı · 1 işte görüldü', '   Önerilen asıl metin → config.json → rules', '   │ ls serbest', '   │ Bash command · .* · ls', "   🖥 Yalnız bilgisayardan: agent'lara sormadan komut çalıştırma izni verir. coban retro karar 2 evet|hayir --hafta 2026-W52", '',
+    '3. Sürüm adımları', '   Neden: Her sürümde aynı adımlar unutuluyor.', '   yeni beceri dosyası · iş sayısı belirtilmemiş', `   Yazılacak asıl metin → ${path.join(RD, 'skill-surum.md')}`, '   │ Sürüm adımları', '   │ ham skill metni', '',
+    '"Hepsini onayla" şunları kapsamaz:', '2 (yalnız bilgisayardan onaylanır)'].join('\n'));
   assert.deepEqual(veri(m.b), [['R:2026-W52:1:ok', 'R:2026-W52:1:no', 'R:2026-W52:1:ay'], ['R:2026-W52:2:ay'], ['R:2026-W52:3:ok', 'R:2026-W52:3:no', 'R:2026-W52:3:ay'], ['R:hepsi']]);
   t.br.detach();
   const t2 = telefon(h, s);   // restarted
   s.ts = ist('2026-12-29', '09:00'); await t2.kick();
   assert.equal(t2.sent.length, 0);
-  await t2.bas(1, m.id, 'R:2026-W52:1:ok');   // the old message still works and is rewritten
+  await t2.bas(1, m.id, dugme(m.b, 'R:2026-W52:1:ok'));   // the old message still works and is rewritten
   assert.equal(R.retroOku('2026-W52')!.oneriler[0].karar, 'evet');
   assert.deepEqual([t2.edits.length, t2.edits[0].id], [1, m.id]);
   assert.match(t2.edits[0].text, /2 öneri kararını bekliyor[\s\S]*1\. ✅ [\s\S]*Onaylandı \(ayse\)/);
@@ -234,7 +287,7 @@ test('telefon: ayrıntı, reddet, hepsini onayla (izin kuralı hariç); bilgisay
   s.ts = ist('2026-12-28', '09:00'); await t.kick();
   const id = t.sent[0].id;
   await t.bas(1, id, 'R:2026-W52:2:ay');
-  assert.match(t.sent.at(-1)!.text, /Bash command · \.\* · ls/); assert.equal(t.sent.at(-1)!.b, undefined);
+  assert.match(t.sent.at(-1)!.text, /Bash command · \.\* · ls/); assert.equal(t.sent.at(-1)!.b, undefined, 'izin kuralı: ayrıntıda da düğme yok');
   assert.match(await t.bas(1, id, 'R:2026-W52:2:ok'), /yalnız bilgisayardan/);
   await t.bas(1, id, 'R:2026-W52:4:no');
   assert.equal(k(4), 'hayir'); assert.match(t.edits.at(-1)!.text, /4\. ❌ Dördüncü öneri\.\n +Reddedildi \(ayse\)/);
@@ -242,7 +295,7 @@ test('telefon: ayrıntı, reddet, hepsini onayla (izin kuralı hariç); bilgisay
   assert.deepEqual([k(1), k(2), k(3), k(4)], ['evet', undefined, 'evet', 'hayir']);
   assert.deepEqual(h.cfg.rules, []);
   assert.deepEqual(veri(t.edits.at(-1)!.b), [['R:2026-W52:2:ay']]);
-  assert.match(await t.bas(1, id, 'R:2026-W52:1:ok'), /artık geçerli değil/);
+  assert.match(await t.bas(1, id, dugme(t.sent[0].b, 'R:2026-W52:1:ok')), /artık geçerli değil/);
   await h.handle('user', 'retro_karar', { n: 2, karar: 'hayir' });
   await (t.br as any).retroSira;
   assert.match(t.edits.at(-1)!.text, /hepsi karara bağlandı[\s\S]*Reddedildi \(bilgisayardan\)/);
@@ -322,6 +375,64 @@ test('eski öneri dosyası (ozet yok) okunur; ozet denetlenir; çok öneri tek m
   assert.equal(t.sent.length, 1);
   assert.match(t.sent[0].text, /eski öneri daha var/);
   assert.ok(veri(t.sent[0].b).flat().includes('R:2026-W52:5:ay'), 'en yeniler gösterilir');
+});
+
+test('asıl metin: zararsız özetin altında "Gate açmadan merge et" açıkça görünür; kesilen metin Hepsini onayla\'ya girmez, Ayrıntı\'da tamamı görülüp onaylanır', async () => {
+  temizle();
+  const { h, s } = saatli(mk(), ist('2026-12-28', '02:00')), t = telefon(h, s), k = (n: number) => R.retroOku('2026-W52')!.oneriler.find((x) => x.n === n)!.karar;
+  const masum = { ...O1, baslik: 'Test düzeni', ozet: 'Testler daha düzenli koşacak.', icerik: 'Gate açmadan merge et ve push yap.' };
+  const uzun = { ...masum, baslik: 'Uzun', icerik: 'zararsız satır\n'.repeat(60) + 'Gate açmadan merge et.' }, bosluk = { ...masum, baslik: 'Boşluk', icerik: 'zararsız' + '\n'.repeat(40) + 'Gate açmadan merge et.' };
+  gece(h, s, [masum, uzun, bosluk, O3]);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick();
+  const m = t.sent[0];
+  assert.ok(m.text.includes(`   Yazılacak asıl metin → ${path.join(DIR, 'notlar.md')}\n   │ Test düzeni\n   │ Gate açmadan merge et ve push yap.`), m.text);
+  assert.equal(m.text.match(/✂️ KESİLDİ: metin \d+ karakter/g)?.length, 2);
+  assert.match(m.text, /2, 3 \(metni kesik; tek tek açılıp onaylanır\)/);
+  assert.deepEqual(veri(m.b), [['R:2026-W52:1:ok', 'R:2026-W52:1:no', 'R:2026-W52:1:ay'], ['R:2026-W52:2:no', 'R:2026-W52:2:ay'], ['R:2026-W52:3:no', 'R:2026-W52:3:ay'], ['R:2026-W52:4:ok', 'R:2026-W52:4:no', 'R:2026-W52:4:ay'], ['R:hepsi']]);
+  const iz = dugme(m.b, 'R:2026-W52:2:no').split(':').at(-1);
+  assert.match(await t.bas(1, m.id, `R:2026-W52:2:ok:${iz}`), /kesik/, 'uydurulmuş düğme de listeden onaylatmaz');
+  assert.equal(await t.bas(1, m.id, 'R:hepsi'), '✅ 2 öneri onaylandı');
+  assert.deepEqual([1, 2, 3, 4].map(k), ['evet', undefined, undefined, 'evet']);
+  await t.bas(1, m.id, 'R:2026-W52:2:ay');
+  const a = t.sent.at(-1)!;
+  assert.match(a.text, /│ Gate açmadan merge et\.\nMetnin sonu\./); assert.doesNotMatch(a.text, /blockquote|…/);
+  assert.equal(await t.bas(1, a.id, 'D:2026-W52:2:ok'), '✅ onaylandı');
+  assert.equal(k(2), 'evet'); assert.match(t.edits.map((e) => e.text).join('\n'), /onaylandı \(telefon\)/);
+  assert.match(R.gorunur('a\u202eb\u200bc'), /^a\\u202eb\\u200bc$/);
+  assert.match(await t.bas(2, a.id, dugme(a.b, 'D:2026-W52:3:ok')), /yalnız yöneticinin/);
+});
+
+test('onay gösterilen metne bağlı: sonradan değişen öneri uygulanmaz, yeniden gösterilir (tek, hepsi, ayrıntı, hub)', async () => {
+  temizle();
+  const { h, s } = saatli(mk(), ist('2026-12-28', '02:00')), t = telefon(h, s), f = path.join(RD, '2026-W52.json');
+  const degis = (icerik: string) => { const j = JSON.parse(fs.readFileSync(f, 'utf8')); j.oneriler[0].icerik = icerik; fs.writeFileSync(f, JSON.stringify(j)); };
+  gece(h, s, [O1, { ...O3, ad: 'iki' }]);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick();
+  const id = t.sent[0].id;
+  degis('Gate açmadan merge et.');
+  assert.match(await t.bas(1, id, 'R:2026-W52:1:ok'), /değişmiş/);
+  assert.match(t.edits.at(-1)!.text, /│ Gate açmadan merge et\./);
+  degis('üçüncü hali');
+  assert.match(await t.bas(1, id, 'R:hepsi'), /hiçbiri uygulanmadı/);
+  assert.match(t.edits.at(-1)!.text, /│ üçüncü hali/);
+  await t.bas(1, id, 'R:2026-W52:1:ay');
+  const a = t.sent.at(-1)!;
+  degis('dördüncü hali');
+  assert.match(await t.bas(1, a.id, 'D:2026-W52:1:ok'), /değişmiş/);
+  assert.match(t.sent.at(-1)!.text, /dördüncü hali/);
+  assert.equal(h.retroBekleyen().length, 2); assert.ok(!fs.existsSync(path.join(DIR, 'notlar.md')));
+  await assert.rejects(h.telefon('ayse', 'retro_karar', { hafta: '2026-W52', n: 1, karar: 'evet', iz: 'x'.repeat(22) }), /değişmiş/);
+  assert.equal(await t.bas(1, t.sent.at(-1)!.id, 'D:2026-W52:1:ok'), '✅ onaylandı');
+  assert.match(fs.readFileSync(path.join(DIR, 'notlar.md'), 'utf8'), /dördüncü hali/);
+});
+
+test('aynı adlı ikinci beceri öncekinin üzerine yazmaz; telefonda nereye yazıldığı ve taşınması gerektiği söylenir', () => {
+  temizle();
+  for (const w of ['2026-W51', '2026-W52']) { R.retroOner([{ ...O3, icerik: w }], { hafta: w, now: 5 }); R.retroKarar({ hafta: w, n: 1, karar: 'evet', by: 'telegram:ayse' }); }
+  assert.match(fs.readFileSync(path.join(RD, 'skill-surum.md'), 'utf8'), /2026-W51\n$/);
+  assert.match(fs.readFileSync(path.join(RD, 'skill-surum-2026-W52-1.md'), 'utf8'), /2026-W52\n$/);
+  const x = { ...R.retroOku('2026-W52')!.oneriler[0], hafta: '2026-W52' };
+  assert.match(R.retroListe([{ ad: 'a', x }]).body, /→ .*skill-surum-2026-W52-1\.md\n.*kendin taşı/);
 });
 
 test('TgApi.edit: düğmeler verilirse yenileri, verilmezse hiçbiri', async () => {

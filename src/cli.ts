@@ -604,9 +604,9 @@ async function retroCmd(pos: string[], flags: Record<string, string | true>, pri
       catch (e: any) { throw new Error(`öneriler okunamadı (${pos[1] === '-' ? 'stdin' : pos[1]}): ${e.message}`); }
       const liste = Array.isArray(json) ? json : (json as any)?.oneriler;
       const h = hafta ?? (json && typeof json === 'object' && !Array.isArray(json) ? str((json as any).hafta) : undefined);
-      R.oneriDogrula(liste);   // a broken file fails here, before the hub (or the TUI's confirm box) sees it
+      if (!(Array.isArray(liste) && !liste.length)) R.oneriDogrula(liste);   // a broken file fails here, before the hub (or the TUI's confirm box) sees it; [] = the review is done, no proposals
       const r = await viaHub('retro_oner', { ...(h ? { hafta: h } : {}), oneriler: liste }, () => R.retroOner(liste, { hafta: h, by: 'user', olay }));
-      return print(r, () => `retro ${r.hafta}: ${r.eklenen.length} öneri kullanıcı onayını bekliyor (#${r.eklenen.join(', #')})${r.silinen ? ` · önceki ${r.silinen} bekleyen öneri yerine` : ''}`);
+      return print(r, () => !r.eklenen.length ? `retro ${r.hafta}: öneri yok, değerlendirme bitti` : `retro ${r.hafta}: ${r.eklenen.length} öneri kullanıcı onayını bekliyor (#${r.eklenen.join(', #')})${r.silinen ? ` · önceki ${r.silinen} bekleyen öneri yerine` : ''}`);
     }
     case 'liste': {
       const r = await viaHub<{ hafta?: string; oneriler: any[] }>('retro_liste', hafta ? { hafta } : {}, () =>

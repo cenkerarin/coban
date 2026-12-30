@@ -253,6 +253,9 @@ function geceOku(cfg?: Config): { ayar?: GeceAyar; sorun: string[] } {
   const x = g as Record<string, unknown>, v = (y: unknown) => JSON.stringify(y), sorun: string[] = [];
   const kapali = (m: string) => { sorun.push(`${m}; gece vardiyası kapalı`); };
   const sabah = saatOk(x.sabah) ? x.sabah : GECE_SABAH;
+  // only the hour and zone of the weekly review's message: the shift is off on purpose
+  if (x.saat === undefined && retroOto(cfg) && Object.keys(x).length && Object.keys(x).every((k) => k === 'sabah' || k === 'tz'))
+    return { sorun: [...(x.sabah !== undefined && !saatOk(x.sabah) ? [`gece.sabah: ${v(x.sabah)} geçersiz ("SS:DD" olmalı); ${GECE_SABAH} kullanılıyor`] : []), ...(x.tz !== undefined && !tzOk(x.tz) ? [`gece.tz: ${v(x.tz)} bilinmeyen saat dilimi (ör. "Europe/Istanbul"); sistem saati kullanılıyor`] : [])] };
   if (!saatOk(x.saat)) kapali(x.saat === undefined ? 'gece.saat: yok ("SS:DD" gerekli, ör. "02:00")' : `gece.saat: ${v(x.saat)} geçersiz ("SS:DD" olmalı, ör. "02:00")`);
   if (x.tz !== undefined && !tzOk(x.tz)) kapali(`gece.tz: ${v(x.tz)} bilinmeyen saat dilimi (ör. "Europe/Istanbul")`);
   if (x.saat === sabah) kapali(`gece.sabah: gece.saat ile aynı (${sabah})`);
