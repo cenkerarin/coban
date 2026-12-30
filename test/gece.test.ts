@@ -288,6 +288,31 @@ test('talimat metni: üç soru, sıra, sınırlar ve yasaklar; sabah tek mesaj',
   for (const re of [/TEK mesaj/, /coban post user:ayse/, /kapanan, biten, başlayan, takılan/, /onaylar/, /dersleri/, /1-2 kural önerisi/, /yalnız kullanıcı onaylayınca/]) assert.match(s, re);
 });
 
+test('ozetKomut: sabah özeti komutla istenir, hata olursa coban post; yoksa ya da geçersizse metin birebir eskisi', () => {
+  const now = ist('2026-12-30', '09:00'), den = ist('2026-12-30', '02:00');
+  const sabah = (ozetKomut?: unknown) => G.sabahTalimat(geceAyar({ gece: { saat: '02:00', tz: 'Europe/Istanbul', ...(ozetKomut === undefined ? {} : { ozetKomut }) } } as unknown as Config)!, now, den, ['user:ayse', 'user:ali']);
+  const eski = [
+    '[coban gece · sabah 2026-12-30 09:00] Gece vardiyası bitti (başlangıç 2026-12-30 02:00). Yeni gece işi başlatma.',
+    'Kullanıcıya TEK mesaj gönder: coban post user:ayse "…" · coban post user:ali "…"',
+    'İçinde kısaca: kapanan, biten, başlayan, takılan işler (PR adresleriyle) ve istenen onaylar; sonra gecenin dersleri ve en çok 1-2 kural önerisi.',
+    'Kural önerisi yalnız kullanıcı onaylayınca geçerli olur; kendin uygulama. Hiçbir iş yapılmadıysa bunu ve nedenini yaz.',
+    'Geceyi hatırlamıyorsan (Çoban ya da oturum yenilendiyse) iş panosuna, coban agents ve coban history çıktısına bak; bilmediğini uydurma.',
+  ];
+  assert.equal(sabah(), eski.join('\n'));
+  const s = sabah(' hub-sabah ekle gece ').split('\n');
+  assert.match(s[1], /coban post ile gönderme; şu komutu TEK kez çalıştır: hub-sabah ekle gece "<özet>"$/);
+  assert.match(s[2], /tek argüman/);
+  assert.match(s[3], /^Komut hata verirse yeniden deneme; .*coban post user:ayse "…" · coban post user:ali "…"$/);
+  assert.deepEqual([s[0], ...s.slice(4)], [eski[0], ...eski.slice(2)]);
+
+  const uyari = (ozetKomut: unknown) => geceUyarilari({ gece: { saat: '02:00', ozetKomut } } as unknown as Config);
+  for (const iyi of ['hub-sabah ekle gece', 'x'.repeat(200)]) assert.deepEqual(uyari(iyi), []);
+  for (const kotu of ['', '  ', 5, null, ['hub-sabah'], 'a\nb', 'a\rb', 'a\x1b[201~', 'a\u2028b', 'a\u202eb', 'a "b', "a 'b", 'a `b`', 'a “b”', 'x'.repeat(201)]) {
+    assert.equal(uyari(kotu).length, 1, JSON.stringify(kotu)); assert.match(uyari(kotu)[0], /^gece\.ozetKomut: .*yok sayıldı$/);
+    assert.equal(sabah(kotu), eski.join('\n'), JSON.stringify(kotu));
+  }
+});
+
 // ── hub ──
 const prof = (id: string) => ({ id, title: id, cmd: 'sh -c "sleep 60"', promptArg: '' });
 const mk = (extra: Partial<Config> = {}): Config => ({ orchestrator: 'o', profiles: [prof('o'), prof('x')], gece: { saat: '02:00', tz: 'Europe/Istanbul' }, ...extra });

@@ -214,14 +214,17 @@ export function olayUyarilari(cfg: Config): string[] {
 
 // Night shift (src/gece.ts). saat: when the main orchestrator is asked, every night; sabah: when it is asked for the
 // summary (default 09:00); enCokIs: at most this many code jobs a night (default 2); talimat: a file with the user's own
-// directions, read again every night; tz: an IANA zone (default the system's).
-export type GeceConfig = { saat?: string; sabah?: string; enCokIs?: number; talimat?: string; tz?: string };
-export type GeceAyar = { saat: string; sabah: string; enCokIs: number; talimat?: string; tz?: string };
-export const GECE_SABAH = '09:00', GECE_IS = 2, GECE_IS_MAX = 10;
+// directions, read again every night; ozetKomut: a command the orchestrator is asked to hand the summary to, as its last
+// argument, instead of `coban post` (coban never runs it); tz: an IANA zone (default the system's).
+export type GeceConfig = { saat?: string; sabah?: string; enCokIs?: number; talimat?: string; ozetKomut?: string; tz?: string };
+export type GeceAyar = { saat: string; sabah: string; enCokIs: number; talimat?: string; ozetKomut?: string; tz?: string };
+export const GECE_SABAH = '09:00', GECE_IS = 2, GECE_IS_MAX = 10, GECE_KOMUT_MAX = 200;
 const SAAT_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
 const saatOk = (x: unknown): x is string => typeof x === 'string' && SAAT_RE.test(x);
 const tzOk = (x: unknown): x is string => { try { new Intl.DateTimeFormat('en-US', { timeZone: x as string }); return typeof x === 'string' && !!x; } catch { return false; } };
 const isOk = (x: unknown): x is number => Number.isInteger(x) && (x as number) >= 1 && (x as number) <= GECE_IS_MAX;
+// Typed to the orchestrator inside `<ozetKomut> "…"`: one line, nothing invisible, no quote that would end or open another.
+const komutOk = (x: unknown): x is string => typeof x === 'string' && !!x.trim() && x.length <= GECE_KOMUT_MAX && !/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}'"`‘’“”]/u.test(x);
 const yolOk = (x: unknown): x is string => typeof x === 'string' && path.isAbsolute(expand(x));
 
 // The checked settings and what is wrong with them. No usable time to run at (saat, tz, or both messages at the same
@@ -237,11 +240,12 @@ function geceOku(cfg?: Config): { ayar?: GeceAyar; sorun: string[] } {
   if (x.tz !== undefined && !tzOk(x.tz)) kapali(`gece.tz: ${v(x.tz)} bilinmeyen saat dilimi (ör. "Europe/Istanbul")`);
   if (x.saat === sabah) kapali(`gece.sabah: gece.saat ile aynı (${sabah})`);
   const ayar = sorun.length ? undefined : { saat: x.saat as string, sabah, enCokIs: isOk(x.enCokIs) ? x.enCokIs : GECE_IS,
-    ...(yolOk(x.talimat) ? { talimat: expand(x.talimat) } : {}), ...(x.tz !== undefined ? { tz: x.tz as string } : {}) };
+    ...(yolOk(x.talimat) ? { talimat: expand(x.talimat) } : {}), ...(komutOk(x.ozetKomut) ? { ozetKomut: x.ozetKomut.trim() } : {}), ...(x.tz !== undefined ? { tz: x.tz as string } : {}) };
   if (x.sabah !== undefined && !saatOk(x.sabah)) sorun.push(`gece.sabah: ${v(x.sabah)} geçersiz ("SS:DD" olmalı); ${GECE_SABAH} kullanılıyor`);
   if (x.enCokIs !== undefined && !isOk(x.enCokIs)) sorun.push(`gece.enCokIs: ${v(x.enCokIs)} geçersiz (1-${GECE_IS_MAX} arası tam sayı); ${GECE_IS} kullanılıyor`);
   if (x.talimat !== undefined && !yolOk(x.talimat)) sorun.push('gece.talimat: mutlak yol (ya da ~/…) olmalı; yok sayıldı');
-  for (const k of Object.keys(x)) if (!['saat', 'sabah', 'enCokIs', 'talimat', 'tz'].includes(k)) sorun.push(`gece.${k}: bilinmeyen alan; yok sayıldı`);
+  if (x.ozetKomut !== undefined && !komutOk(x.ozetKomut)) sorun.push(`gece.ozetKomut: tek satır, tırnaksız, en çok ${GECE_KOMUT_MAX} karakterlik bir komut olmalı; yok sayıldı`);
+  for (const k of Object.keys(x)) if (!['saat', 'sabah', 'enCokIs', 'talimat', 'ozetKomut', 'tz'].includes(k)) sorun.push(`gece.${k}: bilinmeyen alan; yok sayıldı`);
   return { ...(ayar ? { ayar } : {}), sorun };
 }
 export const geceAyar = (cfg?: Config): GeceAyar | undefined => geceOku(cfg).ayar;
