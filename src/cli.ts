@@ -48,6 +48,7 @@ Agent'ların içinden (veya başka bir terminalden):
   coban send <id> "<mesaj>"           (post ile aynı)
   coban post <id|user|all> "<mesaj>"  all = ortak kutu (herkes görür)
   coban post user:<ad> "<mesaj>"      yalnız o kişiye (arayüz + onun Telegram'ı); user = herkes
+  coban post user:<ad> --dosya <dosya-adı> [--caption "…"]  (kişinin kendi orkestratörü) o kişinin Telegram'dan yolladığı dosyayı başka birine iletir
   coban post user[:ad] --file <yol> [--caption "…"]  (yalnız orkestratör) görsel/belge gönderir; --file tekrarlanabilir (≤10)
   coban post ... --as <ad>            agent'sız bir betikten: 'anon' yerine bu adla görünür (ör. --as brifing; ya da COBAN_FROM=<ad>);
                                       agent içinden yok sayılır (kimlik token'dır)
@@ -97,6 +98,7 @@ Agent'ların içinden (veya başka bir terminalden):
                                       (varsayılan ~/.coban/eval/<zaman>/, 0600); bitmiş, basSha'lı, metni tam görevler, %70 iyi / %30 kötü;
                                       tüm sahipler dahil, olay.haric hariç, --sahip: yalnız sahipsizler + bunlar; ‹gizli›'li metin --maskeli ile
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
+  coban dosya <dosya-adı>            (kişinin kendi orkestratörü / runAs işçisi) o kişinin Telegram'dan gönderdiği dosyayı geçici dizine kopyalar, yolunu basar
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
   coban telegram unlink <ad>            (yalnız kullanıcı) kişiyi köprüden çıkarır
   coban telegram list                   bağlı kişiler (ad · sohbetin son 4 hanesi)
@@ -245,8 +247,9 @@ async function main() {
   switch (cmd) {
     case 'agents': {
       const r = await call('agents', {});
-      const queuedLine = (j: any) => [j.id, j.profile, `kuyrukta (bekliyor: ${j.after.join(', ')})`, j.task ? `"${j.task}"` : ''].filter(Boolean).join('  ');
-      return print(r, () => [...r.agents.map(agentLine), ...(r.queued ?? []).map(queuedLine), 'profiller: ' + r.profiles.map((p: any) => `${p.id}${p.model ? '/' + short(p.model) : ''}`).join(' ')].join('\n'));
+      const baska = (a: any, durum: string) => `${a.id}  ${durum}  @${a.for}  ${a.repo}`;   // another person's work: no more than this
+      const queuedLine = (j: any) => j.repo !== undefined ? baska(j, 'kuyrukta') : [j.id, j.profile, `kuyrukta (bekliyor: ${j.after.join(', ')})`, j.task ? `"${j.task}"` : ''].filter(Boolean).join('  ');
+      return print(r, () => [...r.agents.map((a: any) => (a.repo !== undefined ? baska(a, a.status) : agentLine(a))), ...(r.queued ?? []).map(queuedLine), 'profiller: ' + r.profiles.map((p: any) => `${p.id}${p.model ? '/' + short(p.model) : ''}`).join(' ')].join('\n'));
     }
     case 'spawn': {
       const cwd = typeof flags.cwd === 'string' ? flags.cwd : process.cwd();
@@ -274,8 +277,13 @@ async function main() {
         const r = await call('post', { to: pos[0], text: typeof flags.caption === 'string' ? flags.caption : pos.slice(1).join(' '), files: files.map((f) => path.resolve(f)) });
         return print(r, () => `gönderildi → ${pos[0]} (${files.length} dosya)`);
       }
+      if (flags.dosya !== undefined) {   // a file the person sent on Telegram, by name
+        if (typeof flags.dosya !== 'string') { console.error('kullanım: coban post user:<ad> --dosya <dosya-adı> [--caption "…"]'); process.exit(2); }
+        const r = await call('post', { to: pos[0], text: typeof flags.caption === 'string' ? flags.caption : pos.slice(1).join(' '), dosya: flags.dosya });
+        return print(r, () => `gönderildi → ${pos[0]} (${flags.dosya})`);
+      }
       const r = await call('post', { to: pos[0], text: pos.slice(1).join(' ') + snippets(ctx, process.cwd()), ...(as ? { as } : {}) });
-      return print(r, () => `gönderildi → ${pos[0]}`);
+      return print(r, () => (r.bekliyor ? `${pos[0]} şu an kapalı; mesaj saklandı, açılınca iletilecek` : `gönderildi → ${pos[0]}`));
     }
     case 'wait': {
       const r = await call('wait', { ids: pos, timeout: num(flags.timeout) });
@@ -498,6 +506,14 @@ async function main() {
       if (ms !== undefined && !(Number.isFinite(ms) && ms >= 0)) { console.error('coban gate-report: --ms negatif olmayan bir sayı olmalı'); process.exit(64); }
       const r = await call('gate_report', { seq, ok: !!flags.ok, summary: flags.summary, ...(typeof flags.undo === 'string' ? { undo: flags.undo } : {}), ...(ms !== undefined ? { ms } : {}) });
       return print(r, () => `gate #${seq}: sonuç bildirildi`);
+    }
+    case 'dosya': {
+      const name = pos[0] ?? '';
+      if (!name || path.basename(name) !== name) { console.error('kullanım: coban dosya <dosya-adı>'); process.exit(2); }
+      const r = await call('dosya', { ad: name });
+      const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coban-dosya-')), name);   // 0700, this user's
+      fs.writeFileSync(file, Buffer.from(r.data, 'base64'), { mode: 0o600, flag: 'wx' });
+      return print({ path: file }, () => file);
     }
     case 'idle': {
       let r: any;

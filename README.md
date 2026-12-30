@@ -608,6 +608,49 @@ not other users. A sudoers line limits what alice may run as bob, e.g.
 `env_keep += COBAN_TOKEN` for that command (e.g. `Defaults!/usr/local/bin/coban-worker env_keep += "COBAN_TOKEN"`),
 or the worker reaches coban without its token. `coban doctor` reports each runAs user whose `workerSocket` is missing or whose wrapper can't be run.
 
+**A person's own orchestrator (`orchestrator`).** By default everyone's messages go to the one orchestrator. Give a
+linked person an `orchestrator` (a profile id) and they get their own: id `orkestra-<ad>`, on their accounts, through
+their `runAs` wrapper if they have one. Their Telegram messages, files and `/temizle` then go to it, and so do the
+notices about their jobs. Without the field nothing changes.
+
+```json
+{ "ad": "bob", "chatId": 222222222, "rol": "dev", "profiller": ["h2", "h3"], "sonCare": ["h4"],
+  "runAs": "sudo -n -u bob -- /usr/local/bin/coban-worker",
+  "orchestrator": "h2", "cwd": "/home/bob/work", "enCokIsci": 3 }
+```
+
+- **`cwd`:** where it starts. Required with `runAs` (an absolute path; coban doesn't look inside), otherwise coban's own directory.
+- **Opening.** It opens with the main orchestrator (`autoOrchestrator`, or the picker) and when the config adds it. A
+  profile outside the person's `profiller`, a missing `cwd` or `workerSocket`: it isn't opened, the person is told why, and
+  it is tried again every 15 minutes, when the config changes and when they write. After a crash it is reopened after 5 s,
+  30 s and 2 min, then every 15 minutes. Changing its `orchestrator`, `cwd` or `runAs` restarts it.
+- **Closed.** Nothing falls to the main orchestrator: messages, files and notices are kept (in memory, until coban itself
+  restarts) and typed into it when it opens. Closed on purpose (`coban kill`, `/dur`, `/exit`) it stays closed until the
+  person writes; they are told "it was closed, opening it". `/temizle` is refused while it is closed.
+- **Limit.** It moves to the least spent account the person may use (`profiller`, then `sonCare`; same kind of CLI), never
+  to the main orchestrator's account. With none free it waits and the person is told.
+- **Rights.** It is not privileged like the main one. The hub lets it spawn, plan, send, read, wait, approve, key and kill
+  only for its own person's workers; the owner of what it opens is always that person. It can't see or change anyone
+  else's workers, notes, gates or plans, merge, decide gates, or touch rules, config and retro. With `runAs`,
+  `--worktree`/`--verify` stay refused, and work asked for as that user is never started as coban's own user if `runAs`
+  goes away meanwhile. Without `runAs` it runs as coban's own OS user, which is no wall against a hostile process: use
+  `runAs` when the separation has to hold.
+- **The main orchestrator** sees only the name, status and repo of such a person's jobs. It can't read, message, approve
+  or close them, nor open one for that person. The user at the TUI sees everything. Each side has its own pending plan and
+  its own shared-box notes.
+- **Between orchestrators.** They may write to each other (`coban post orkestra-bob "…"`, `coban post orkestra "…"`). The
+  message arrives labelled by the hub as a request that carries no authority; a `[name]` inside it is defused.
+- **Between people.** `coban post user:<ad> "…"` from a person's orchestrator reaches that other person under the sender's
+  name. `--dosya <name>` adds a file the sender sent on Telegram, by its bare name; no other file can be sent.
+- **Phones.** Once anyone has their own orchestrator, each phone shows, reads, stops and approves only that person's work
+  (`/durum`, `/oku`, `/dur`, `/maliyet`, plans, permission questions, notices). Work with no owner, the main orchestrator
+  and retro belong to the users with `"rol": "kurucu"` (nobody has it: those without an orchestrator of their own). Gates
+  keep following `gatePolicy`.
+- **`enCokIsci`** (optional, also without `orchestrator`): how many of the person's workers may be open at once. More are
+  refused; queued jobs and plan nodes wait for room.
+- **Files.** What the person sends is kept in coban's private directory. `coban dosya <name>` (their orchestrator and their
+  runAs workers only, only their own files, up to 20 MB) copies one to the caller's temporary directory and prints its path.
+
 **Running without a terminal.** coban is a TUI; on a server keep it in tmux and attach when you want to look:
 
 ```sh

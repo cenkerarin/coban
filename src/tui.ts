@@ -80,6 +80,8 @@ export function columnWidths(W: number, share: number, feedHidden: boolean, feed
 }
 
 const hhmm = (ts: number) => { const t = new Date(ts); return `${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`; };
+// The graph's root: the main orchestrator. A person's own (with an owner) is drawn among the workers, marked ★.
+const isRoot = (a?: Agent) => a?.role === 'orchestrator' && !a.owner;
 const hash = (s: string) => [...s].reduce((h, c) => (h * 31 + c.charCodeAt(0)) >>> 0, 7);
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 const CONFIRM_GUARD_MS = 600;
@@ -437,11 +439,11 @@ export class Tui {
         if (prev === 'working' && this.balloons.get(id)?.kind === 'act') this.balloons.delete(id);
         if (a.status === 'working') { this.workingSince.set(id, now); this.doneCandidates.delete(id); this.saidDone.delete(id); }
         if (a.status === 'exited' && a.exitCode === 0 && a.role !== 'orchestrator') this.sayDone(id, now);
-        if (a.status === 'blocked' && id !== hub.orchestratorId) this.event(id, '!', STATUS_STYLE.blocked[1], 'izin bekliyor');
+        if (a.status === 'blocked' && a.role !== 'orchestrator') this.event(id, '!', STATUS_STYLE.blocked[1], 'izin bekliyor');
         if (a.status === 'limited') this.event(id, '⧗', STATUS_STYLE.limited[1], 'kullanım limiti doldu');
         if (a.status === 'error') this.event(id, '✗', STATUS_STYLE.error[1], 'çalışamıyor (giriş/sağlayıcı hatası)', a.error);
-        if (a.status === 'exited') this.event(id, '×', DIM, id === hub.orchestratorId ? 'orkestratör kapandı — Enter ile yeniden başlat / ^b x kaldır' : 'süreç kapandı');
-        if (a.status === 'idle' && prev === 'working' && id !== hub.orchestratorId) this.doneCandidates.set(id, now);
+        if (a.status === 'exited') this.event(id, '×', DIM, a.role === 'orchestrator' ? 'orkestratör kapandı — Enter ile yeniden başlat / ^b x kaldır' : 'süreç kapandı');
+        if (a.status === 'idle' && prev === 'working' && a.role !== 'orchestrator') this.doneCandidates.set(id, now);
         if (a.status === 'idle' && prev === 'starting') this.event(id, '○', DIM, 'hazır');
       }
       this.lastStatus.set(id, a.status);
@@ -450,7 +452,7 @@ export class Tui {
     for (const id of [...this.lastStatus.keys()]) {
       if (!hub.agents.has(id)) { this.lastStatus.delete(id); this.doneCandidates.delete(id); this.event(id, '×', DIM, 'kapatıldı'); this.leave(id, now); }
     }
-    this.lastWorkers = hub.order.filter((id) => hub.agents.get(id)?.role !== 'orchestrator');
+    this.lastWorkers = hub.order.filter((id) => !isRoot(hub.agents.get(id)));
     // new messages → packets travelling along the graph
     for (const m of hub.log) {
       if (m.id <= this.lastLogId) continue;
@@ -490,7 +492,8 @@ export class Tui {
   sayDone(id: string, at: number) {
     if (this.saidDone.has(id)) return;
     this.saidDone.add(id);
-    const since = this.workingSince.get(id) ?? 0, orch = this.hub.orchestratorId;
+    const since = this.workingSince.get(id) ?? 0, sahip = this.hub.agents.get(id)?.owner;
+    const orch = (sahip && this.hub.kisiOrk?.(sahip)?.id) || this.hub.orchestratorId;
     const rep = [...this.hub.log].reverse().find((m) => m.from === id && m.to === orch && m.ts >= since);
     const spent = this.thisJob(id);
     this.say(id, doneLine(rep?.text, this.rand) + (spent ? ` · ${spent}` : ''), 'done', at);
@@ -506,7 +509,7 @@ export class Tui {
   leave(id: string, at: number) {
     const a = this.seen.get(id);
     this.seen.delete(id); this.saidDone.delete(id); this.actCheck.delete(id);
-    if (!this.anim || !a || a.role === 'orchestrator') { this.balloons.delete(id); return; }
+    if (!this.anim || !a || isRoot(a)) { this.balloons.delete(id); return; }
     const t0 = Math.max(at, this.balloons.get(id)?.until ?? at);
     this.leaving.set(id, { a, idx: Math.max(0, this.lastWorkers.indexOf(id)), t0 });
     this.wake(t0);
@@ -577,7 +580,7 @@ export class Tui {
     }
     const ask = this.planAsk;
     if (ask) {
-      if (!this.hub.plan || this.hub.plan.seq !== ask.seq) this.planAsk = undefined;
+      if (!this.bekleyen || this.bekleyen.seq !== ask.seq) this.planAsk = undefined;
       else {
         if (Date.now() - ask.at < CONFIRM_GUARD_MS) return;
         if (d === 'y' || d === 'Y') this.decidePlan(ask.seq, ask.act);
@@ -610,13 +613,13 @@ export class Tui {
       return;
     }
     if (!a.term.modes.bracketedPasteMode) d = d.replace(/\x1b\[20[01]~/g, '');
-    if (a.role === 'orchestrator' && hub.plan) {
+    if (a.role === 'orchestrator' && this.bekleyen && a.owner === this.bekleyen!.sahip) {
       if (d === '\r' || d === '\n') {
         const act = planWord(this.planTyped);
         this.planTyped = '';
         if (act) {   // a human saying yes in the chat: ask here instead of sending it to the orchestrator
           a.proc.write('\x15');   // clear what was typed on the agent's line
-          this.planAsk = { seq: hub.plan.seq, act, at: Date.now() };
+          this.planAsk = { seq: this.bekleyen!.seq, act, at: Date.now() };
           this.schedule();
           return;
         }
@@ -655,10 +658,10 @@ export class Tui {
         else if (this.geo?.mode === 'stack') this.showApprovals = false;
         break;
       case 'p': case 'P': {   // pending plan: p starts it, P throws it away (only the human, here or `coban plan --approve`)
-        if (!hub.plan) { this.flash('bekleyen plan yok'); break; }
+        if (!this.bekleyen) { this.flash('bekleyen plan yok'); break; }
         // like the confirm box: a plan swapped in right under the keypress is not the one the user decided on
         const seen = this.planSeen;
-        if (!seen || seen.seq !== hub.plan.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) { this.flash('plan az önce değişti — bak, sonra tekrar bas'); break; }
+        if (!seen || seen.seq !== this.bekleyen!.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) { this.flash('plan az önce değişti — bak, sonra tekrar bas'); break; }
         this.decidePlan(seen.seq, c === 'p' ? 'approve' : 'reject');
         break;
       }
@@ -716,10 +719,16 @@ export class Tui {
   }
 
   // a click on the plan's buttons takes the same path as ^b p / ^b P (planSeen, the settle guard)
+  // The pending plan shown: the focused orchestrator's own, else the hub's first.
+  get bekleyen() {
+    const a = this.hub.agents.get(this.hub.focus);
+    return (a?.role === 'orchestrator' && this.hub.planlar?.get(a.owner ?? '')) || this.hub.plan;
+  }
+
   pressPlan(act: 'approve' | 'reject') {
     const hub = this.hub, seen = this.planSeen;
-    if (!hub.plan) return this.flash('bekleyen plan yok');
-    if (!seen || seen.seq !== hub.plan.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) return this.flash('plan az önce değişti — bak, sonra tekrar tıkla');
+    if (!this.bekleyen) return this.flash('bekleyen plan yok');
+    if (!seen || seen.seq !== this.bekleyen!.seq || Date.now() - seen.at < CONFIRM_GUARD_MS) return this.flash('plan az önce değişti — bak, sonra tekrar tıkla');
     this.decidePlan(seen.seq, act);
   }
 
@@ -793,6 +802,7 @@ export class Tui {
     const a = this.hub.agents.get(id);
     if (!a || a.role !== 'orchestrator' || a.exitCode === null) return;
     try {
+      if (a.owner) { const b = this.hub.kisiYenidenAc(a.owner); if (b) this.hub.setFocus(b.id); this.schedule(); return; }
       this.hub.kill(id);
       this.hub.setFocus(this.hub.spawn({ profile: a.profile.id, role: 'orchestrator' }).id);
     } catch (e: any) { this.flash(e.message); }
@@ -1030,7 +1040,7 @@ export class Tui {
   workerLines(a: Agent, level: Level): Seg[][] {
     const [, color] = STATUS_STYLE[this.shown(a)];
     const pc = hex(a.profile.color);
-    const id: Seg = [' ' + a.id, (a.id === this.hub.focus ? '1;' : '') + (level === 'mini' ? pc : '39')];
+    const id: Seg = [(a.role === 'orchestrator' ? ' ★ ' : ' ') + a.id, (a.id === this.hub.focus ? '1;' : '') + (level === 'mini' ? pc : '39')];
     const head: Seg[] = [[this.faces(level) ? face(this.shown(a), this.now, hash(a.id), this.mood(a.id)) : this.glyph(a), color], id, [this.marks(a), MARK]];
     if (level === 'mini') return [head];
     if (level === 'compact') return [[...head, [' ' + a.profile.title, pc]]];
@@ -1047,7 +1057,7 @@ export class Tui {
 
   // Width a worker bubble needs, sized for its longest status label so bubbles don't jitter.
   workerWidth(a: Agent, level: Level): number {
-    const head = (this.faces(level) ? 7 : 2) + a.id.length + 6;
+    const head = (this.faces(level) ? 7 : 2) + a.id.length + 6 + (a.role === 'orchestrator' ? 2 : 0);
     if (level === 'mini') return head;
     if (level === 'compact') return head + 1 + a.profile.title.length;
     return Math.max(head, a.profile.title.length + 3 + Math.max(...Object.values(STATUS_STYLE).map(([, , l]) => l.length)) + 3 + (a.profile.cmd.startsWith('claude') ? 13 : 0));
@@ -1068,7 +1078,7 @@ export class Tui {
   // full: the graph owns a whole column (centred vertically), otherwise it is a band above the chat
   plan(W: number, H: number, full: boolean): Plan {
     const hub = this.hub;
-    const workers = hub.order.map((id) => hub.agents.get(id)!).filter((a) => a.role !== 'orchestrator');
+    const workers = hub.order.map((id) => hub.agents.get(id)!).filter((a) => !isRoot(a));
     for (const [id, g] of [...this.leaving].sort((x, y) => x[1].idx - y[1].idx)) {
       if (!hub.agents.has(id)) workers.splice(Math.min(g.idx, workers.length), 0, g.a);
     }
@@ -1515,7 +1525,7 @@ export class Tui {
   // width), `after` edges drawn between adjacent rows (each child gets its own lane row; a line crossing a lane it
   // doesn't join is drawn straight through), other dependencies as "← id" in the node. Warnings in red.
   planPanel(L: Layout, H: number): { c: Canvas; x: number; y: number } | undefined {
-    const pl = this.hub.plan;
+    const pl = this.bekleyen;
     if (!pl) return undefined;
     if (this.planSeen?.seq !== pl.seq) this.planSeen = { seq: pl.seq, at: Date.now() };
     const x = L.gx + 1, w = Math.max(24, L.gw - 2), inner = w - 4;
@@ -1795,18 +1805,18 @@ export class Tui {
     if (this.showBoard) hub.markBoardRead('user'); // the open panel counts as read
     const unreadBoard = hub.boardUnread('user');
     const retro = hub.retroBekleyen?.().length ?? 0;
-    if (this.planAsk && hub.plan) left = ` Planı ${this.planAsk.act === 'approve' ? 'onayla' : 'reddet'}: ${hub.plan.title} · y evet / n hayır `;
+    if (this.planAsk && this.bekleyen) left = ` Planı ${this.planAsk.act === 'approve' ? 'onayla' : 'reddet'}: ${this.bekleyen!.title} · y evet / n hayır `;
     else if (hub.confirms.length) left = ' ! ONAY GEREKİYOR · y onayla · n/esc reddet ';
     else if (this.gateView) left = ' ⛔ GATE · y onayla · n reddet · esc kapat ';
     else if (this.mode === 'pick') left = ' ↑↓ / 1-9 seç · enter onayla · esc iptal ';
     else if (this.selectMode && !this.prefix) left = ' SEÇİM MODU · fareyle seç ve kopyala (⌘C) · çıkmak için ^b s ';
-    else if (this.prefix) left = (hub.gates.list().length ? ' ^b → g:gate ·' : '') + (hub.plan ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
+    else if (this.prefix) left = (hub.gates.list().length ? ' ^b → g:gate ·' : '') + (this.bekleyen ? ' ^b → p:planı onayla  P:planı reddet  ·' : '') + ' ^b → c:mesaj  y/a/r:izin  i:sıradaki  n:yeni  1-9:seç  j/k:gez  o:orkestra  m:kutu  $:maliyet  l:konuşmalar  ←→:genişlik  s:kopyala  x:kapat  q:çık ';
     else if ((hub.quiesceLeftMs?.() ?? 0) > 0) left = ` uykuya hazırlanıyor (${Math.ceil(hub.quiesceLeftMs() / 1000)}s) · bir tuş iptal eder `;
-    else if (hub.plan) left = ` PLAN: ${hub.plan.title} · ${hub.plan.nodes.length} iş · ${PLAN_HINT}${hub.plan.warnings.length ? ` · ⚠ ${hub.plan.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
+    else if (this.bekleyen) left = ` PLAN: ${this.bekleyen!.title} · ${this.bekleyen!.nodes.length} iş · ${PLAN_HINT}${this.bekleyen!.warnings.length ? ` · ⚠ ${this.bekleyen!.warnings.length} uyarı` : ''}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else if (hub.gates.list().length) left = ` ⛔ ${hub.gates.list().length} gate onay bekliyor · ${GATE_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else if (retro) left = ` RETRO: ${retro} öneri onay bekliyor · ${RETRO_HINT}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor` : ''} `;
     else left = ` ^b komut · ${hub.focus || '-'}${this.pending.length ? `  ! ${this.pending.length} izin bekliyor (^b y/a/r${this.geo?.mode === 'stack' ? ', ^b i' : ''})` : ''}${unreadBoard ? `  ▤${unreadBoard} ortak kutu (^b m)` : ''} `;
-    const bg = this.prefix || this.mode !== 'normal' || this.selectMode || hub.plan || this.gateView || hub.gates.list().length ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
+    const bg = this.prefix || this.mode !== 'normal' || this.selectMode || this.bekleyen || this.gateView || hub.gates.list().length ? '\x1b[0;30;48;5;214m' : '\x1b[0;38;5;250;48;5;235m';
     const right = this.notice ? ` ${this.notice} ` : '';
     const room = Math.max(0, w - right.length);
     if (room < 10) return `${bg}${fit(left, w)}\x1b[0m`;

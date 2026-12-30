@@ -48,7 +48,10 @@ export type Config = {
 // their work may run on (hub, see the multi-user spec §5.9); absent = no limit. rol: handed to their jobs' workers as
 // COBAN_ROL (coban only carries it; what a role may do is up to whoever reads it). runAs: a wrapper command their
 // workers are started through, as another OS user (`<runAs> <cwd> env K=V… -- <cmd…>`, e.g. "sudo -n -u <user> -- <wrapper>").
-export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string; runAs?: string };
+// orchestrator: a profile id → this person gets an orchestrator of their own (hub "personal orchestrator"), started in
+// `cwd` (required with runAs); absent = their messages go to the main one. enCokIsci: how many of their workers may be
+// open at once; absent = no limit.
+export type TelegramUser = { ad: string; chatId: number; profiller?: string[]; sonCare?: string[]; rol?: string; runAs?: string; orchestrator?: string; cwd?: string; enCokIsci?: number };
 export const TG_AD_RE = /^[a-z0-9-]{1,20}$/;
 export const TG_ROL_RE = /^[a-z0-9-]{1,20}$/;
 const validRol = (r: unknown): string | undefined => (typeof r === 'string' && TG_ROL_RE.test(r) ? r : undefined);
@@ -108,6 +111,40 @@ export function runAsOf(cfg: Config, owner?: string): string | undefined {
   if (!owner) return undefined;
   const r = telegramUsers(cfg).find((u) => u.ad === owner)?.runAs;
   return typeof r === 'string' && r.trim() ? r.trim() : undefined;
+}
+
+// The people with an orchestrator of their own (TelegramUser.orchestrator).
+export type OrkUser = TelegramUser & { orchestrator: string };
+export const orkUsers = (cfg: Config): OrkUser[] =>
+  telegramUsers(cfg).filter((u): u is OrkUser => typeof u.orchestrator === 'string' && !!u.orchestrator.trim() && TG_AD_RE.test(u.ad));
+export const orkId = (ad: string) => `orkestra-${ad}`;
+
+// The people who run what has no owner (the main orchestrator, its workers, coban's own notices) once someone has an
+// orchestrator of their own: the 'kurucu' users; none → everyone who has none of their own.
+export function yoneticiler(cfg: Config): string[] {
+  const all = telegramUsers(cfg), kurucu = all.filter((u) => u.rol === 'kurucu'), ork = new Set(orkUsers(cfg).map((u) => u.ad));
+  return (kurucu.length ? kurucu : all.filter((u) => !ork.has(u.ad))).map((u) => u.ad);
+}
+
+export function enCokIsci(cfg: Config, ad: string): number | undefined {
+  const n = telegramUsers(cfg).find((u) => u.ad === ad)?.enCokIsci;
+  return Number.isInteger(n) && n! >= 1 ? n : undefined;
+}
+
+// Where a person's orchestrator starts. runAs: an absolute path, required, not looked at (the directory may be closed to
+// coban, and ~ would be coban's home). Otherwise an existing directory, default coban's own. Throws what is wrong.
+export function orkCwd(cfg: Config, u: TelegramUser): string {
+  const c = typeof u.cwd === 'string' ? u.cwd.trim() : '';
+  if (runAsOf(cfg, u.ad)) {
+    if (!c) throw new Error(`telegram.users ${u.ad}: cwd yok (runAs'lı kişinin orkestratörü için zorunlu)`);
+    if (!path.isAbsolute(c)) throw new Error(`telegram.users ${u.ad}: cwd mutlak yol olmalı (runAs): ${c}`);
+    return c;
+  }
+  if (!c) return process.cwd();
+  const abs = expand(c);
+  if (!path.isAbsolute(abs)) throw new Error(`telegram.users ${u.ad}: cwd mutlak yol (ya da ~/…) olmalı: ${c}`);
+  if (!fs.statSync(abs, { throwIfNoEntry: false })?.isDirectory()) throw new Error(`telegram.users ${u.ad}: cwd yok: ${abs}`);
+  return abs;
 }
 
 // Event log settings (docs/specs/2026-12-24-olay-kaydi-design.md §5.1, §7.2, §12). kapali: write nothing.

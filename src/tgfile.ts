@@ -15,7 +15,7 @@ export const DOC_MAX = 50 * 1024 * 1024;        // sendDocument
 export const CAPTION_MAX = 1024;                // Telegram's caption limit, in characters
 export const PHOTO_EXT = /\.(png|jpe?g|webp)$/i;
 
-export type SendFile = { path: string; name: string; kind: 'photo' | 'document'; size: number };
+export type SendFile = { path: string; name: string; kind: 'photo' | 'document'; size: number; kisi?: { base: string; ad: string } };   // kisi: that person's own Telegram file (personSendFile)
 
 // Directory names never sent from (anywhere in the path), and base names that are secrets.
 const DENY_DIRS = /^(\.ssh|\.claude.*|\.gnupg|\.aws|\.azure|\.kube|\.docker|\.password-store|Keychains|\.coban-secrets)$/i;
@@ -127,6 +127,7 @@ export function checkSendFile(input: unknown, roots: readonly Root[], extraDeny:
 // Right before sending: the same file, unchanged in kind (still its own real path, still not a secret, still within
 // the limit), read through a descriptor opened without following a symlink.
 export function readSendFile(f: SendFile, extraDeny: readonly string[] = []): Buffer {
+  if (f.kisi) return readPersonFile(f.kisi.base, f.kisi.ad, f.name, f.size);
   const name = path.basename(f.path);
   if (real(f.path) !== f.path || deniedPath(f.path, extraDeny)) fail(name, 'yol değişmiş ya da gizli');
   let fd: number;
@@ -141,6 +142,35 @@ export function readSendFile(f: SendFile, extraDeny: readonly string[] = []): Bu
     while (off < b.length) { const n = fs.readSync(fd, b, off, b.length - off, off); if (n <= 0) break; off += n; }
     return b.subarray(0, off);
   } finally { fs.closeSync(fd); }
+}
+
+// `coban dosya <name>`: a file a person sent on Telegram, for that person's own runAs agents (they can't open coban's
+// private directory). By name only, within base/<ad>: no separators or dots-only names, neither the directory nor the
+// file a symlink, a regular file, at most `max` bytes. "Not there" and "someone else's" read the same.
+export function readPersonFile(base: string, ad: string, input: unknown, max: number): Buffer {
+  if (typeof input !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(input) || path.basename(input) !== input) throw new Error('dosya: yalnız dosya adı verilir (yol değil)');
+  if (!/^[a-z0-9-]{1,20}$/.test(ad)) throw new Error('dosya: geçersiz sahip');
+  const root = real(base), dir = root && path.join(root, ad);
+  if (!dir || real(dir) !== dir || real(path.join(dir, input)) !== path.join(dir, input)) return fail(input, 'bulunamadı');
+  let fd: number;
+  try { fd = fs.openSync(path.join(dir, input), fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)); } catch { return fail(input, 'bulunamadı'); }
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile()) fail(input, 'düzenli dosya değil');
+    if (st.size > max) fail(input, `çok büyük (en çok ${mb(max)})`);
+    const b = Buffer.alloc(st.size);
+    let off = 0;
+    while (off < b.length) { const n = fs.readSync(fd, b, off, b.length - off, off); if (n <= 0) break; off += n; }
+    return b.subarray(0, off);
+  } finally { fs.closeSync(fd); }
+}
+
+// `coban post user:<ad> --dosya <name>`: that same file, to be sent on to another person. Read once now with every check
+// above; readSendFile does so again right before it goes.
+export function personSendFile(base: string, ad: string, input: unknown, max: number): SendFile {
+  const b = readPersonFile(base, ad, input, max), name = input as string;
+  if (!b.length) fail(name, 'boş');
+  return { path: path.join(base, ad, name), name, kind: PHOTO_EXT.test(name) && b.length <= PHOTO_MAX ? kindOf(name, b) : 'document', size: b.length, kisi: { base, ad } };
 }
 
 const MIME: Record<string, string> = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', pdf: 'application/pdf', txt: 'text/plain', md: 'text/markdown', json: 'application/json', csv: 'text/csv', zip: 'application/zip', html: 'text/html', svg: 'image/svg+xml', gif: 'image/gif', mp4: 'video/mp4' };
