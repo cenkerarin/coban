@@ -477,7 +477,12 @@ export const retroMesajlarYaz = (m: RetroMesaj[]) => yazAtomik(mesajYolu(), JSON
 const TUR_ADI: Record<OneriTur, string> = { talimat: 'orkestratöre kalıcı not', skill: 'yeni beceri dosyası', kural: 'izin kuralı', config: 'ayar değişikliği' };
 const MAC_NEDEN: Record<string, string> = { kural: 'agent\'lara sormadan komut çalıştırma izni verir', config: 'Çoban\'ın ayarlarını ilgilendirir, elle uygulanır' };
 const kim = (by?: string) => (by?.startsWith('telegram:') ? by.slice(9) : 'bilgisayardan');
-const evden = (p: string) => (p.startsWith(os.homedir() + path.sep) ? '~' + p.slice(os.homedir().length) : p);
+// A long path can look like a key to redact(), which would hide where the text goes: then its end only ("…/retro/x.md").
+export function yerGoster(p: string): string {
+  let t = p.startsWith(os.homedir() + path.sep) ? '~' + p.slice(os.homedir().length) : p;
+  for (let k = t.split('/').slice(1); redact(t) !== t && k.length > 1;) { k = k.slice(1); t = `…/${k.join('/')}`; }
+  return t;
+}
 
 // The very text an approval writes, as shown: nothing invisible stays invisible (bidi, zero-width → \u escapes).
 export const gorunur = (s: string) => s.replace(/(?!\u200d)\p{Cf}/gu, (c) => `\\u${c.codePointAt(0)!.toString(16).padStart(4, '0')}`);
@@ -506,12 +511,12 @@ export function retroListe(maddeler: Madde[], fazla = 0, sinir = SINIRLAR[0]): {
   const satir = maddeler.flatMap(({ x }, i) => {
     if (!x) return ['', `${i + 1}. ⏹ artık geçerli değil (yerine yeni öneri geldi)`];
     const bas = `${i + 1}. ${x.karar ? (x.karar === 'evet' ? '✅ ' : '❌ ') : ''}`;
-    if (x.karar) return ['', `${bas}${gorunur(tek(x.ozet ?? x.baslik, 160))}`, `   ${x.karar === 'evet' ? 'Onaylandı' : 'Reddedildi'} (${kim(x.by)})${x.karar === 'evet' && x.hedef ? ` → ${evden(x.hedef)}` : ''}`,
+    if (x.karar) return ['', `${bas}${gorunur(tek(x.ozet ?? x.baslik, 160))}`, `   ${x.karar === 'evet' ? 'Onaylandı' : 'Reddedildi'} (${kim(x.by)})${x.karar === 'evet' && x.hedef ? ` → ${yerGoster(x.hedef)}` : ''}`,
       ...(x.karar === 'evet' && x.tur === 'skill' && path.basename(x.hedef ?? '') !== 'SKILL.md' ? ['   Kullanılması için beceri dizinine kendin taşı.'] : [])];
     const g = metinGoster(x, sinir), mac = YALNIZ_MAC.includes(x.tur), gizli = !mac && maskeli(x);
     return ['', ...(x.ozet ? [`${bas}${gorunur(tek(x.ozet, OZET_MAX))}`] : [`${bas}${gorunur(tek(x.baslik, 200))}`, `   Neden: ${gorunur(tek(x.gerekce, 200))}`]),
       `   ${TUR_ADI[x.tur]} · ${x.kanit?.length ? `${x.kanit.length} işte görüldü` : 'iş sayısı belirtilmemiş'}`,
-      `   ${mac ? 'Önerilen' : 'Yazılacak'} asıl metin → ${evden(x.hedef ?? '')}`,
+      `   ${mac ? 'Önerilen' : 'Yazılacak'} asıl metin → ${yerGoster(x.hedef ?? '')}`,
       ...g.satirlar.map((l) => `   │ ${l}`),
       ...(x.cwd || x.profile ? [`   │ (yalnız ${[x.cwd && `dizin ${gorunur(x.cwd)}`, x.profile && `profil ${gorunur(x.profile)}`].filter(Boolean).join(', ')})`] : []),
       ...(g.tam ? [] : [`   ✂️ KESİLDİ: metin ${g.uzunluk} karakter, tamamı burada değil.${mac || gizli ? ' Tamamı: 🔎 Ayrıntı.' : ' Onaylamak için önce 🔎 Ayrıntı\'yı aç.'}`]),
@@ -547,7 +552,7 @@ export function retroAyrinti(m: Madde & { x: Bekleyen }): { title: string; body:
   const x = m.x, karar = acikMi(m) && telefondan(x);
   return {
     title: `🔎 öneri #${x.n} (${x.hafta}) · ${TUR_ADI[x.tur]}`,
-    body: [`${YALNIZ_MAC.includes(x.tur) ? 'Önerilen' : 'Yazılacak'} asıl metin (tamamı) → ${evden(x.hedef ?? '')}`, ...asil(x).split('\n').map((l) => `│ ${l}`), 'Metnin sonu.', '',
+    body: [`${YALNIZ_MAC.includes(x.tur) ? 'Önerilen' : 'Yazılacak'} asıl metin (tamamı) → ${yerGoster(x.hedef ?? '')}`, ...asil(x).split('\n').map((l) => `│ ${l}`), 'Metnin sonu.', '',
       ...(x.cwd ? [`yalnız dizin: ${gorunur(x.cwd)}`] : []), ...(x.profile ? [`yalnız profil: ${gorunur(x.profile)}`] : []),
       'Gerekçe:', gorunur(x.gerekce), ...(x.kanit?.length ? ['', `işler: ${x.kanit.join(', ')}`] : []),
       ...(acikMi(m) && !karar ? ['', `Yalnız bilgisayardan: coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`] : [])].join('\n'),
