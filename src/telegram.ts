@@ -20,12 +20,13 @@ import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
+import { geceCevap, geceIs } from './gece.ts';
 import { renderCost } from './usage.ts';
 import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import { isPermission, type Prompt } from './prompt.ts';
 import type { HistoryEntry } from './history.ts';
 
-export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show', 'retro_karar']);
+export const PHONE_ALLOWED = new Set(['gate_decide', 'approve', 'approve_option', 'plan_approve', 'plan_reject', 'post', 'read', 'agents', 'cost', 'kill', 'gates', 'approvals', 'plan_show', 'retro_karar', 'gece_durum', 'gece_simdi', 'gece_dur', 'gece_ac']);
 
 export function phoneAllowed(method: string, p: any): boolean {
   if (!PHONE_ALLOWED.has(method)) return false;
@@ -104,7 +105,7 @@ const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
 const GATE_MAX = 4000;                            // a gate's text: its command must never be cut (Telegram takes 4096)
 const clip = (s: string, max = MAX_OUT) => (s.length > max ? cutText(s, max - 1) + '…' : s);
-const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id> · /temizle (orkestratörün hafızasını sıfırlar)\n/ ile başlamayan mesaj orkestratöre gider.';
+const HELP = 'Komutlar: /durum · /maliyet · /oku <id> · /onaylar · /dur <id> · /temizle (orkestratörün hafızasını sıfırlar) · /gece [simdi|dur|ac] (gece vardiyası; yalnız yönetici)\n/ ile başlamayan mesaj orkestratöre gider.';
 // /temizle: the orchestrator's CLI gets one '/clear' (the hub types a user's slash command as is), after a button press.
 const CLEAR_ASK = 'Orkestratörün hafızası (bu konuşma) sıfırlanacak; Trello, memory ve raporlar kalır. Emin misin?';
 const BASKASI = 'bu senin işin değil';
@@ -789,6 +790,13 @@ export class Bridge extends EventEmitter {
           const kime = this.gorenler(args[0]);
           await this.call('kill', { id: args[0], by: `telegram:${user.ad}` }, user);
           await this.say(`🛑 ${user.ad} ${ek(args[0], 'i')} durdurdu`, undefined, kime);
+          return;
+        }
+        case '/gece': {
+          const is = geceIs(args[0]);
+          if (!is || args.length > 1) { await answer('kullanım: /gece [simdi|dur|ac]'); return; }
+          const r = await this.call(`gece_${is}`, { by: `telegram:${user.ad}` }, user);
+          await answer(`🌙 ${geceCevap(is, r)}`);
           return;
         }
         case '/temizle': case '/clear': await this.askClear(user); return;

@@ -164,6 +164,8 @@ coordination is mostly reading and routing, so a cheaper model there saves the m
 waiting for the picker; a profile id starts that profile instead. Meant for a hub with no one at the screen (see
 [Running on a headless server](#running-on-a-headless-server)); an unknown profile is one line in the feed.
 
+`gece` (optional, default off) turns on the [night shift](#gece-vardiyası-coban-gece).
+
 ## Notifications
 
 On macOS coban shows a notification only when you actually need to act:
@@ -232,8 +234,8 @@ the orchestrator answers one person with `coban post user:<name>` and everyone w
 document (image, PDF, text; up to 20 MB) is saved as `~/.coban/telegram-dosya/<name>/<date>-<id>.<ext>` (mode 600, removed after 30 days; `COBAN_TG_DOSYA` moves it) and goes on as `[<name>] <caption> (görsel|dosya: <path>)`. Command answers
 go only to who asked (`/dur` is told to everyone); commands: `/durum` (agents), `/maliyet` (cost),
 `/oku <id>` (last 30 lines of a worker's screen, redacted), `/onaylar` (re-sends what is pending, with buttons),
-`/dur <id>` (kill). The phone can only call `gate_decide`, `approve` (yes/no), `plan_approve`, `plan_reject`, `post`,
-`read`, `agents`, `cost`, `kill`, `gates`, `approvals`, `plan_show`. Rules, agent tokens and "always" stay at the Mac.
+`/dur <id>` (kill), `/gece [simdi|dur|ac]` ([night shift](#gece-vardiyası-coban-gece), managers only). The phone can only call `gate_decide`, `approve` (yes/no), `plan_approve`, `plan_reject`, `post`,
+`read`, `agents`, `cost`, `kill`, `gates`, `approvals`, `plan_show`, `retro_karar` and the night shift's `gece_*`. Rules, agent tokens and "always" stay at the Mac.
 Only a linked person's own private chat is listened to: groups, channels and anyone else are ignored and written to
 history as `telegram_rejected`, and the first message from each unknown chat is reported to the linked people once. If Telegram is unreachable the
 bridge retries with backoff (up to 60 s) and the macOS notifications keep working.
@@ -838,6 +840,21 @@ Her işçinin ve oturumun harcadığı token görünür: Claude oturum günlükl
 ```
 
 Cache yazma giriş fiyatıyla hesaplanır. Claude dışı CLI'larda token bilinmez (tabloda `-`).
+
+## Gece vardiyası (`coban gece`)
+
+Her gece ayarlanan saatte Çoban **ana** orkestratöre sabit, kısa bir talimat yazar: iş panosuna bak; neyi **kapatabilirim** (bitmiş, doğrulanınca kapanır), neyi **bitirebilirim** (yarım kalmış, engeli kalkmış), neye **başlayabilirim** (kimseyi beklemeyen yeni iş). Sabah ikinci bir mesajla tek özet ister: kapanan, biten, başlayan, takılan işler, istenen onaylar, dersler ve en çok 1-2 kural önerisi. Config:
+
+```json
+"gece": { "saat": "02:00", "sabah": "09:00", "enCokIs": 2, "talimat": "~/gece-yonergem.md", "tz": "Europe/Istanbul" }
+```
+
+- Yalnız `saat` zorunludur; alan yoksa özellik kapalıdır. `sabah` varsayılan `09:00`, `enCokIs` (gecede en çok kod işi, 1-10) varsayılan 2, `tz` verilmezse sistem saati. `saat` ya da `tz` hatalıysa vardiya çalışmaz (tahmini saatte başlatılmaz); bekleyen gece ve süren vardiyanın özeti silinmez, ayar düzelince kaldığı yerden sürer. Alan tümüyle kaldırılırsa ikisi de düşer ve geçmişe yazılır. Hatalar açılışta, config yeniden okununca, `coban doctor`'da ve `coban gece`'de söylenir. Config'teki değişiklik yeniden başlatmadan geçerli olur.
+- `talimat`: kendi yönergen (hangi panolar, yasak konular). Her gece taze okunur, en çok 8 KB. Dosya yoksa, büyükse ya da başkaları da yazabiliyorsa bu, talimatta orkestratöre açıkça söylenir.
+- **Yetki vermez.** Yalnız bir mesajdır: gate, onay ve izin kuralları aynen geçerlidir. Sabit metin merge, deploy, mağaza gönderimi, para harcama, dışarıya mesaj ve silmeyi yasaklar; onay isteyen iş sabaha bırakılır. Bunlar orkestratöre verilen talimattır, teknik engel değildir: geri alınamaz adımları [gate](#gates-coban-gate) ile koruyun.
+- **Gece başına bir kez.** Son gece `~/.coban/gece.json`'da (`0600`; `COBAN_GECE` yerini değiştirir) tutulur ve mesajdan önce yazılır: yeniden başlatma aynı geceyi tekrarlamaz. Çoban ya da orkestratör o saatte kapalı, limitte veya meşgulse 2 saat içinde (sabah saatini geçmeden) uygun olunca başlar; olmazsa atlanır, geçmişe yazılır ve sabah kullanıcıya nedeni söylenir. Özet yalnız vardiya başladıysa istenir. Saati geçtikten sonra kurulan ya da açılan vardiya o gece kendiliğinden başlamaz.
+- `coban gece`: açık mı, sonraki saat, son gece ne oldu. `coban gece simdi`: hemen başlatır (planlı saatten önceki 6 saatte ise o gece ayrıca çalışmaz). Önceki vardiyanın sabah özeti gecikmişse ya da bir saat içinde istenecekse reddedilir: özet istendikten sonra yeniden deneyin. `coban gece dur` / `ac`: kalıcı durdurur / açar; süren vardiyada `dur` orkestratöre de söylenir. Telefonda `/gece`, `/gece simdi|dur|ac`: yalnız yöneticiler (`"rol": "kurucu"`; kimsede yoksa kendi orkestratörü olmayanlar). İşçiler ve kişiye özel orkestratörler hiçbirini, ana orkestratör `simdi`/`dur`/`ac`'ı çağıramaz.
+- Zamanlayıcı Çoban'ın içindedir: Çoban'ın o saatte açık, orkestratörün çalışıyor olması gerekir (başında kimse olmayan makinede `autoOrchestrator`).
 
 ## Olay kaydı, retro, eval
 

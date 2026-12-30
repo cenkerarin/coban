@@ -12,6 +12,9 @@ process.env.COBAN_SECRETS = 'env';
 // Same for the event log (src/olay.ts): a hub built in a test writes its events to a temporary directory, never ~/.coban/olay.
 if (!process.env.COBAN_OLAY_DIR) process.env.COBAN_OLAY_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-olay-'));
 
+// And the night shift's state (src/gece.ts), never ~/.coban/gece.json.
+if (!process.env.COBAN_GECE) process.env.COBAN_GECE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coban-gece-')), 'gece.json');
+
 export const isolatedEnv = (env: Record<string, string | undefined>): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (v !== undefined && !k.startsWith('COBAN_SECRET_') && k !== 'COBAN_SECRETS_DIR') out[k] = v;
