@@ -13,8 +13,8 @@ const chatColumn = (s: string) => s.split('\n').find((l) => l.includes('SOHBET')
 
 async function withAgent(cols: number, extra = {}) {
   c = await startCoban(cols, 46, [fakeProfile()], extra);
-  c.write('\r'); await sleep(300); c.write('1');
-  await until(() => chatColumn(c!.screen()) >= 0);
+  c.write('\r'); await until(() => c!.screen().includes('Orkestratör seç')); c.write('1');
+  await until(() => /SOHBET .*orkestra ·/.test(c!.screen()));   // the bare heading is there before the agent, when resizing is still a no-op
   return c;
 }
 
@@ -48,8 +48,11 @@ test('^b < widens the chat pane, ^b > narrows it, and the choice is saved', asyn
 });
 
 test('the share stops at its limits', async () => {
-  const s = await withAgent(180, { chatWidth: 0.58 });
-  s.write('\x02<'); await sleep(200); s.write('\x02<'); await sleep(200);
+  const s = await withAgent(180, { chatWidth: 0.54 });
+  const start = chatColumn(s.screen());
+  s.write('\x02<');
+  await until(() => { const x = chatColumn(s.screen()); return x >= 0 && x < start; });   // 0.58; on a busy machine two presses written blindly are read as one and dropped
+  s.write('\x02<');   // 0.62 → 0.6
   const saved = () => { try { return JSON.parse(fs.readFileSync(path.join(s.dir, 'config.json'), 'utf8')).chatWidth; } catch { return undefined; } };   // the file may be caught mid-write
   await until(() => saved() === 0.6);
 });
