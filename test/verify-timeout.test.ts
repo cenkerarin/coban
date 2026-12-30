@@ -5,9 +5,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { Hub } from '../src/hub.ts';
-import { runVerify, verifyTimeoutS } from '../src/orch.ts';
+import { addWorktree, mergeWorktree, runVerify, VERIFY_KILL, verifyTimeoutS } from '../src/orch.ts';
 import type { Config } from '../src/config.ts';
 import { fakeProfile, until } from './helpers.ts';
 
@@ -89,6 +89,55 @@ test('hub: worker and orchestrator hear "süre doldu", tries are untouched, runs
   assert.equal(read(path.join(dir, 'runs')).trim().split('\n').length, 2);
   assert.equal(read(path.join(dir, 'overlap')), '', 'the second run started only after the first was gone');
   await until(() => hub.agents.has('t2'), 5000);   // gave up counts as done for the queue, as with failures
+});
+
+// Signals to groups are swallowed, so the group outlives them; `release` lets them through again.
+function undying() {
+  const kill = process.kill, old = { ...VERIFY_KILL };
+  Object.assign(VERIFY_KILL, { GRACE_MS: 100, STUCK_MS: 300 });
+  process.kill = ((p: number, sig?: string | number) => (p < 0 && sig !== 0 ? true : kill.call(process, p, sig))) as typeof process.kill;
+  return { release: () => { process.kill = kill; Object.assign(VERIFY_KILL, old); } };
+}
+
+test('hub: a group that will not die is reported once; kill --done lets the dependent start', async () => {
+  const dir = tmp(), u = undying();
+  try {
+    hub.spawn({ profile: 'fake', role: 'worker', name: 's', task: 'iş', cwd: dir, verify: 'echo $$ > pid; sleep 60', verifyTimeout: 1 });
+    hub.enqueue({ profile: 'fake', name: 's2', task: 'x', cwd: dir, after: ['s'] });
+    await until(() => said('user', 'doğrulama süreci kapanmıyor').length > 0, 15000, 20);
+    const pid = Number(read(path.join(dir, 'pid')));
+    assert.match(said('user', 'kapanmıyor')[0].text, new RegExp(`^s: .*\\(pid ${pid}\\), işçi bekliyor; .*coban kill s --done`));
+    await new Promise((r) => setTimeout(r, 800));
+    assert.equal(said('user', 'kapanmıyor').length, 1, 'once');
+    assert.ok(running(pid) && hub.jobs.get('s')!.verifyState === 'running' && !hub.agents.has('s2'), 'still waiting');
+    await hub.handle('user', 'kill', { id: 's', done: true });
+    await until(() => hub.agents.has('s2'), 5000);
+    u.release();
+    await until(() => !running(pid), 5000);
+  } finally { u.release(); }
+});
+
+test('merge: tests that will not die → an error saying the main tree stays merged, no rollback', async () => {
+  const dir = fs.realpathSync(tmp()), r = path.join(dir, 'r');
+  const g = (d: string, ...a: string[]) => execFileSync('git', ['-C', d, ...a], { encoding: 'utf8' }).trim();
+  fs.mkdirSync(r);
+  g(r, 'init', '-q', '-b', 'main'); g(r, 'config', 'user.name', 't'); g(r, 'config', 'user.email', 't@t');
+  fs.writeFileSync(path.join(r, 'package.json'), JSON.stringify({ scripts: { test: 'sleep 60' } }));
+  g(r, 'add', '.'); g(r, 'commit', '-qm', 'base');
+  const wt = addWorktree(r, 'w'), before = g(r, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(wt.dir, 'b.txt'), 'x'); g(wt.dir, 'add', '.'); g(wt.dir, 'commit', '-qm', 'b');
+  const u = undying();
+  let pid = 0;
+  try {
+    await assert.rejects(mergeWorktree(r, { worktree: wt.dir, branch: wt.branch }, { timeoutS: 1, remove: true }), (e: Error) => {
+      pid = Number(/pid (\d+)/.exec(e.message)?.[1]);
+      return /kapanmıyor/.test(e.message) && /BİRLEŞTİRME GERİ ALINMADI/.test(e.message) && e.message.includes(before);
+    });
+    assert.ok(running(pid));
+    assert.ok(fs.existsSync(path.join(r, 'b.txt')) && g(r, 'rev-parse', 'HEAD') !== before, 'still merged');
+    assert.ok(fs.existsSync(wt.dir), 'worktree kept');
+  } finally { u.release(); }
+  await until(() => !running(pid), 5000);
 });
 
 test('limit: job > config > 1200; an unusable config value counts as absent, an unusable spawn value is refused', async () => {

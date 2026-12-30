@@ -56,7 +56,9 @@ export function removeWorktree(dir: string) {
 
 export const VERIFY_TIMEOUT_S = 1200;
 const VERIFY_TIMEOUT_MAX_S = 24 * 3600;
-const VERIFY_KILL_GRACE_MS = 5000;     // SIGTERM → SIGKILL: time for test runners to clean up after themselves
+// GRACE: SIGTERM → SIGKILL, time for test runners to clean up after themselves. STUCK: SIGKILL → onStuck, the group is
+// still there (another user's process, uninterruptible I/O). An object so tests can shorten them.
+export const VERIFY_KILL = { GRACE_MS: 5000, STUCK_MS: 30_000 };
 const VERIFY_KEEP_OUT = 4 << 20;       // characters of output kept (the end); only its tail is ever shown
 
 const validTimeout = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= VERIFY_TIMEOUT_MAX_S;
@@ -101,8 +103,9 @@ export type VerifyRun = { code: number; out: string; timedOut: boolean };
 
 // Runs `cmd` with sh in its own process group. Out of time: the whole group is stopped (SIGTERM, then SIGKILL) and the
 // promise resolves only once nothing of it runs any more, so the next run never overlaps this one. timedOut: the
-// command had no exit code of its own by then, so whether it would have passed is unknown.
-export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S * 1000, graceMs = VERIFY_KILL_GRACE_MS): Promise<VerifyRun> {
+// command had no exit code of its own by then, so whether it would have passed is unknown. onStuck: called once when the
+// group outlives SIGKILL by STUCK_MS (the promise keeps waiting for it).
+export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S * 1000, graceMs = VERIFY_KILL.GRACE_MS, onStuck?: (pgid: number) => void): Promise<VerifyRun> {
   return new Promise((resolve) => {
     const child = spawn('/bin/sh', ['-c', cmd], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const pgid = child.pid;
@@ -123,10 +126,12 @@ export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S
       timedOut = code === null;
       if (!pgid || gone) return finish();
       signalGroup(pgid, 'SIGTERM');
-      const killAt = Date.now() + graceMs;
+      const killAt = Date.now() + graceMs, stuckAt = killAt + VERIFY_KILL.STUCK_MS;
+      let told = false;
       const poll = () => {
         if (!groupAlive(pgid)) return finish();
         if (Date.now() >= killAt) signalGroup(pgid, 'SIGKILL');
+        if (!told && Date.now() >= stuckAt) { told = true; onStuck?.(pgid); }
         setTimeout(poll, 100);
       };
       poll();
@@ -390,7 +395,12 @@ export async function mergeWorktree(repo: string, job: { worktree?: string; bran
     let hasTest = false;
     try { hasTest = !!JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))?.scripts?.test; } catch {}
     if (hasTest) {
-      const s = verifyTimeoutS(undefined, opts.timeoutS), t = await runVerify('npm test', root, s * 1000);
+      const s = verifyTimeoutS(undefined, opts.timeoutS), t = await new Promise<VerifyRun>((resolve, reject) => {
+        // Tests that can't be stopped may still be using the tree: leave it as it is and say so, instead of hanging.
+        const stuck = (pgid: number) => reject(new Error(`test süresi doldu (${s} sn) ve test süreci kapanmıyor (pid ${pgid}); test sonucu bilinmiyor. ` +
+          `BİRLEŞTİRME GERİ ALINMADI: ${root} birleşmiş halde (${branch} → ${current}). Geri almak istersen süreç kapandıktan sonra elle: git reset --hard ${before}`));
+        runVerify('npm test', root, s * 1000, undefined, stuck).then(resolve, reject);
+      });
       if (t.timedOut || t.code !== 0) {
         git(root, 'reset', '--hard', before);
         if (t.timedOut) throw new Error(`test süresi doldu (${s} sn), sonucu bilinmiyor; birleştirme geri alındı (${branch}). Süre: config verifyTimeout\n${tail(t.out, 20, 2000)}`);

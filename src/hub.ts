@@ -1526,7 +1526,10 @@ export class Hub extends EventEmitter {
     job.verifyTries++;
     const tell = (text: string) => { try { this.post('coban', this.hedef(a.owner), text); } catch {} };
     const t0 = Date.now(), sn = verifyTimeoutS(job.verifyTimeout, this.cfg.verifyTimeout);
-    runVerify(job.verify, a.cwd, sn * 1000).then(({ code, out, timedOut }) => {
+    const kapanmiyor = (pid: number) => {
+      if (this.jobs.get(a.id) === job) tell(`${a.id}: doğrulama süreci kapanmıyor (pid ${pid}), işçi bekliyor; \`coban kill ${a.id} --done\` ile çıkılır`);
+    };
+    runVerify(job.verify, a.cwd, sn * 1000, undefined, kapanmiyor).then(({ code, out, timedOut }) => {
       if (this.jobs.get(a.id) !== job) return; // killed meanwhile
       if (a.settledSeq !== seq && a.status !== 'exited') { job.verifyState = undefined; job.verifyTries--; this.verify(a); return; } // it moved on: check again later
       if (timedOut) {   // no verdict: not a failed try, but bounded the same way

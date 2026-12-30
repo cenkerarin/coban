@@ -363,6 +363,9 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
   A run may take `verifyTimeout` seconds (config, default 1200; `--verify-timeout <s>` for one job). Past that its whole
   process group is stopped, and only then can the next run start. Running out of time is not a failed test: worker and
   orchestrator are told `süre doldu (N sn)`, and it is counted apart from failures (given up after `verifyTries` of them).
+  If the group is still there 30 s after SIGKILL, the orchestrator is told once (`coban kill <id> --done` gets out);
+  `coban merge` then fails and leaves the main tree merged. Known limit: if coban itself dies by SIGKILL, a running
+  verify command lives on; stop it by hand.
 
 ```sh
 coban spawn h1 "HEDEF: …" --name api --worktree --verify "npx tsc --noEmit && npm test"
