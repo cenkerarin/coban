@@ -8,14 +8,14 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { olayAyar, type Config, type Profile } from './config.ts';
-import { EVAL_V, evalDir, repoHaric, type EvalSatir } from './eval.ts';
+import { EVAL_V, evalDir, haricRepoSor, onayAl, repoHaric, type EvalSatir } from './eval.ts';
 import { readClaudeToken } from './hub.ts';
 import { aracDizinleri, destekYok, kafesDene, kafesKomut, type Kafes } from './kafes.ts';
 import { tail } from './orch.ts';
 import { MASK, redact } from './redact.ts';
+import { hostGit, repoYollari, type Repo } from './repo.ts';
 import { notlarYolu, orkestraNotlari } from './retro.ts';
 import { isClaudeCmd } from './secrets.ts';
 import { dur, fmtTokens, fmtUsd } from './usage.ts';
@@ -55,22 +55,6 @@ export function setYolu(ad: string, kok = evalDir()): string {
   return !fs.existsSync(ad) && !ad.includes('/') && fs.existsSync(path.join(kok, ad)) ? path.join(kok, ad) : path.resolve(ad);
 }
 
-// git on the real repo and on a fresh clone: the user's environment without variables that redirect git, no hooks.
-const hostGit = async (...args: string[]) => {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
-  return (await execFileP('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'gc.auto=0', '-c', 'maintenance.auto=false', ...args], { env, maxBuffer: 16 << 20 })).stdout.trim();
-};
-// `adlar`: every name the repo goes by (its folders, its remotes), for olay.haricRepo.
-export type Repo = { top: string; hepsi: string[]; adlar: string[] };
-export async function repoYollari(repo: string): Promise<Repo> {
-  const top = await hostGit('-C', repo, 'rev-parse', '--show-toplevel').catch(() => { throw new Error(`git deposu değil: ${repo}`); });
-  const ortak = await hostGit('-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir');
-  const wt = (await hostGit('-C', repo, 'worktree', 'list', '--porcelain')).split('\n').filter((l) => l.startsWith('worktree ')).map((l) => l.slice(9));
-  const uzak = (await hostGit('-C', repo, 'config', '--get-regexp', '^remote\\..*\\.url$').catch(() => '')).split('\n').map((l) => path.basename(l.trim()).replace(/\.git$/, '').replace(/^.*:/, ''));
-  const adlar = [top, ...wt, path.basename(ortak) === '.git' ? path.dirname(ortak) : ortak].map((p) => path.basename(p).replace(/\.git$/, ''));
-  return { top, hepsi: [...new Set([top, ortak, ...wt])], adlar: [...new Set([...adlar, ...uzak])].filter(Boolean) };
-}
-
 // A verify command that names a place outside the clone would judge other files than the worker's.
 export const klonDisi = (verify: string, repolar: string[]) =>
   /(^|[\s"'=(;&|:])~(\/|\s|$)|\$\{?HOME\b|(^|[\s"'=(;&|:])\/(home|Users|root|srv)\//.test(verify) || repolar.some((r) => verify.includes(r));
@@ -84,7 +68,7 @@ export async function sec(satirlar: EvalSatir[], repolar: Repo[], n: number, cfg
   const kapali = new Set(repolar.filter((r) => r.adlar.some((a) => repoHaric(a, haricRepo))).map((r) => r.top));
   for (const s of satirlar) {
     let repo: string | undefined;
-    if (s.verify) for (const r of repolar) { try { await hostGit('-C', r.top, 'cat-file', '-e', `${s.basSha}^{commit}`); repo = r.top; break; } catch {} }
+    if (s.verify) for (const r of repolar) { try { await hostGit(['-C', r.top, 'cat-file', '-e', `${s.basSha}^{commit}`]); repo = r.top; break; } catch {} }
     // The settings of today, not of the day the set was made.
     const neden = (s.sahip && haric.includes(s.sahip)) || repoHaric(s.repo, haricRepo) || (repo && kapali.has(repo)) ? 'ayarla kapalı (olay.haric / haricRepo)' : !s.verify?.trim() ? 'verify yok' : s.verify.includes(MASK) ? 'verify maskeli' : klonDisi(s.verify, yollar) ? 'verify klonun dışına bakıyor'
       : !repo ? `başlangıç commit'i verilen repolarda yok (${s.repo ?? '?'})` : undefined;
@@ -110,10 +94,10 @@ export function tahmin(secilen: EvalSatir[], hepsi: EvalSatir[], tekrar: number)
 // Not `git clone`: only basSha and what came before it is fetched, so neither the remote's address nor the commits
 // that solved the task are inside. Objects are copied, never hard-linked to the real repo.
 export async function klonla(repo: string, sha: string, dir: string) {
-  await hostGit('init', '-q', '--template=', '-b', 'main', dir);
-  await hostGit('-C', dir, '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--no-recurse-submodules',
-    '--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack', repo, sha);
-  await hostGit('-C', dir, 'reset', '-q', '--hard', sha);
+  await hostGit(['init', '-q', '--template=', '-b', 'main', dir]);
+  await hostGit(['-C', dir, '-c', 'protocol.version=2', 'fetch', '-q', '--no-tags', '--no-recurse-submodules',
+    '--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack', repo, sha]);
+  await hostGit(['-C', dir, 'reset', '-q', '--hard', sha]);
   fs.rmSync(path.join(dir, '.git', 'FETCH_HEAD'), { force: true });   // it names the real repo
 }
 
@@ -507,16 +491,6 @@ export function kullaniciDegil(o: { env?: NodeJS.ProcessEnv; tty?: boolean; ppid
   return (o.tty ?? (!!process.stdin.isTTY && !!process.stderr.isTTY)) ? null : 'coban eval oynat bir terminalden başlatılmalı (borudan ya da betikten değil)';
 }
 
-function onayAl(soru: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
-    let cevap = false;
-    rl.on('close', () => resolve(cevap));   // end of input: no
-    rl.on('SIGINT', () => rl.close());
-    rl.question(soru, (c) => { cevap = /^(e|evet)$/i.test(c.trim()); rl.close(); });
-  });
-}
-
 export async function oynatCli(pos: string[], flags: Record<string, string | true>, cfg: Config, print: (r: unknown, text: () => string) => void): Promise<void> {
   const kullanim = (m: string): never => { console.error(`${m}\n${OYNAT_KULLANIM}`); process.exit(2); };
   const metin = (k: string) => (flags[k] === undefined ? undefined : typeof flags[k] === 'string' ? (flags[k] as string) : kullanim(`--${k} bir değer ister`));
@@ -566,6 +540,7 @@ export async function oynatCli(pos: string[], flags: Record<string, string | tru
 
   const sorun = await yalitimSorunu();
   if (sorun) throw new Error(`bu makinede desteklenmiyor: ${sorun}`);
+  if (!(await haricRepoSor(cfg))) { console.error('iptal: hiçbir şey koşulmadı'); process.exit(1); }
   const hazirla = metin('hazirla');
   console.error([
     `set: ${dir}`,

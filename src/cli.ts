@@ -738,15 +738,19 @@ async function evalCmd(pos: string[], flags: Record<string, string | true>, prin
   };
   const n = sayi('n', 30, 1), gun = sayi('gun', 60, 1), tohum = sayi('tohum', 1, 0);
   const sahip = typeof flags.sahip === 'string' ? flags.sahip.split(',').map((x) => x.trim()).filter(Boolean) : undefined;
+  const cfg = loadConfig();
+  if (!(await E.haricRepoSor(cfg))) { console.error('iptal: set çıkarılmadı'); process.exit(1); }
   try {
     const { taraGit } = await import('./olay-tara.ts');
     const yeni = taraGit(process.cwd(), readOlay({ uyar: () => {} }), { gun: 14 });
     if (yeni.length) await olayEkle(yeni);
   } catch {}
   const now = Date.now(), from = now - gun * 86_400_000;
-  const cfg = loadConfig();
   const olaylar = readOlay({ from, to: now, uyar: (m) => console.error(m) });
-  const { adaylar, dislanan } = E.adaylar(gorevKatla(olaylar), { cfg, olaylar, ...(sahip ? { sahip } : {}), maskeli: !!flags.maskeli });
+  const { adaylar: ham, dislanan } = E.adaylar(gorevKatla(olaylar), { cfg, olaylar, ...(sahip ? { sahip } : {}), maskeli: !!flags.maskeli });
+  const cwdler = olaylar.flatMap((e) => (e.t === 'gorev.basladi' && typeof e.cwd === 'string' ? [e.cwd] : []));
+  const { adaylar, ...elenen } = await E.repoEle(ham, [...new Set([process.cwd(), ...cwdler])], cfg);
+  dislanan.repo += elenen.repo; dislanan.repoBilinmiyor += elenen.repoBilinmiyor;
   const secilen = E.ornekle(adaylar, n, tohum, { belirsiz: !!flags.belirsiz });
   const iso = new Date(now).toISOString();
   const out = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(E.evalDir(), iso.slice(0, 16).replace(/[-:]/g, '').replace('T', '-')));

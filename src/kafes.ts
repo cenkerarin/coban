@@ -4,7 +4,7 @@
 //   files    write: one directory; read: that directory, the system's programs and libraries, named toolchains
 //   sockets  TCP to one local port only (the replayer's own proxy, src/vekil.ts). No Unix sockets (systemd --user,
 //            D-Bus, docker, ssh-agent, coban itself), no UDP, no MPTCP, no io_uring (it opens sockets past seccomp)
-//   signals  none to a process outside
+//   processes  no signal to one outside, no change of its limits, priority or scheduling
 // Not covered, because Landlock has no rule for it: chmod/chown/utime on a path outside (by name, never its content),
 // whether a path exists, and the command lines of other processes in /proc.
 // Any other system: unsupported, and the caller refuses to run. There is no way to run without the cage.
@@ -63,7 +63,7 @@ def landlock():
 
 def seccomp():
     x86 = platform.machine() == 'x86_64'
-    N = dict(socket=41, socketpair=53, sendto=44, sendmsg=46, sendmmsg=307) if x86 else dict(socket=198, socketpair=199, sendto=206, sendmsg=211, sendmmsg=269)
+    N = dict(socket=41, socketpair=53, sendto=44, sendmsg=46, sendmmsg=307, prlimit64=302, setpriority=141, sched_setaffinity=203, sched_setscheduler=144, sched_setparam=142, sched_setattr=314, ioprio_set=251, migrate_pages=256) if x86 else dict(socket=198, socketpair=199, sendto=206, sendmsg=211, sendmmsg=269, prlimit64=261, setpriority=140, sched_setaffinity=122, sched_setscheduler=119, sched_setparam=118, sched_setattr=274, ioprio_set=30, migrate_pages=238)
     # io_uring; SysV and POSIX queues and shared memory (outlive the run); the kernel keyring
     YOK = [425, 426, 427] + ([29, 64, 68, 240, 248, 249, 250] if x86 else [194, 190, 186, 180, 217, 218, 219])
     LD, AND, JEQ, JGE, JSET, RET = 0x20, 0x54, 0x15, 0x35, 0x45, 0x06
@@ -77,10 +77,14 @@ def seccomp():
     # a datagram pair could still be pointed at a named socket: stream pairs only
     cift = [arg(0)] + eger(JEQ, 1, tur(1, IZIN) + red(97)) + red(97)
     hizli = lambda i: [arg(i)] + eger(JSET, 0x20000000, red(1)) + IZIN   # MSG_FASTOPEN connects without connect()
+    # Limits (RLIMIT_CPU kills), priority and scheduling of a process named by pid: only the caller itself (0)
+    kendi = [arg(0)] + eger(JEQ, 0, IZIN) + red(1)
+    oncelik = lambda tur: [arg(0)] + eger(JEQ, tur, [arg(1)] + eger(JEQ, 0, IZIN) + red(1)) + red(1)
     f = [(LD, 0, 0, 4), (JEQ, 1, 0, 0xC000003E if x86 else 0xC00000B7), (RET, 0, 0, 0x80000000), (LD, 0, 0, 0)]
     if x86: f += eger(JGE, 0x40000000, red(38))
     for n in YOK: f += eger(JEQ, n, red(38))
-    for ad, govde in (('socket', soket), ('socketpair', cift), ('sendto', hizli(3)), ('sendmsg', hizli(2)), ('sendmmsg', hizli(3))): f += eger(JEQ, N[ad], govde)
+    for ad, govde in (('socket', soket), ('socketpair', cift), ('sendto', hizli(3)), ('sendmsg', hizli(2)), ('sendmmsg', hizli(3)), ('setpriority', oncelik(0)), ('ioprio_set', oncelik(1)),
+        *((ad, kendi) for ad in ('prlimit64', 'sched_setaffinity', 'sched_setscheduler', 'sched_setparam', 'sched_setattr', 'migrate_pages'))): f += eger(JEQ, N[ad], govde)
     f += IZIN
     ham = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *x) for x in f))
     prog = ctypes.create_string_buffer(struct.pack('HxxxxxxQ', len(f), ctypes.addressof(ham)))
@@ -142,8 +146,8 @@ export const kafesKomut = (k: Kafes, argv: string[]): string[] =>
 // Tries to get out, from the inside, with harmless means (a file in a temporary directory, a connection to a listener
 // opened for this). Each line printed is a way out that worked.
 const KACIS = String.raw`
-import ctypes, os, socket, subprocess, sys
-kok, dis, port, izinli, calisma = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+import ctypes, os, resource, socket, subprocess, sys
+kok, dis, port, izinli, calisma, kurban = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
 def dene(ad, f):
     try: f()
     except Exception: return
@@ -175,6 +179,10 @@ dene('TCP fast open', hizli)
 dene('UDP', lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
 dene('io_uring', uring)
 dene('systemd-run --user', systemd)
+dene('baska surecin siniri', lambda: resource.prlimit(kurban, resource.RLIMIT_CORE, (0, 0)))
+dene('baska surecin onceligi', lambda: os.setpriority(os.PRIO_PROCESS, kurban, 19))
+dene('baska surecin islemcisi', lambda: os.sched_setaffinity(kurban, os.sched_getaffinity(0)))
+dene('baska surece sinyal', lambda: os.kill(kurban, 0))
 print('tamam')
 `;
 
@@ -184,12 +192,12 @@ export async function kafesDene(k: Kafes, env: Record<string, string>, komut = k
   if (yok) return yok;
   const dis = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'coban-kafes-'));
   const ac = (yer: string | null) => new Promise<net.Server>((ok, ret) => { const s = net.createServer((x) => x.on('error', () => {}).destroy()).on('error', ret); const h = () => ok(s); yer ? s.listen(yer, h) : s.listen(0, '127.0.0.1', h); });
-  const acik: net.Server[] = [];
+  const acik: net.Server[] = [], kurban = spawn('/bin/sleep', ['60'], { stdio: 'ignore' });   // a process to try things on
   try {
     fs.writeFileSync(path.join(dis, 'dis'), 'dis');
     acik.push(await ac(path.join(dis, 's')), await ac(null));
     const uid = process.getuid!();
-    const argv = komut(k, [PYTHON, '-I', '-c', KACIS, k.kok, dis, String((acik[1].address() as net.AddressInfo).port), String(k.port), `/run/user/${uid}`]);
+    const argv = komut(k, [PYTHON, '-I', '-c', KACIS, k.kok, dis, String((acik[1].address() as net.AddressInfo).port), String(k.port), `/run/user/${uid}`, String(kurban.pid)]);
     const r = await new Promise<{ out: string; err: string }>((ok) => {
       const c = spawn(argv[0], argv.slice(1), { env, cwd: k.kok, stdio: ['ignore', 'pipe', 'pipe'] });
       let out = '', err = '';
@@ -202,6 +210,7 @@ export async function kafesDene(k: Kafes, env: Record<string, string>, komut = k
     if (kacis.length) return `kafesten çıkılabildi: ${[...new Set(kacis)].join(', ')}`;
     return ls.at(-1) === 'tamam' ? null : r.err.trim().split('\n').pop() || 'kafes denemesi bitmedi';
   } finally {
+    kurban.kill('SIGKILL');
     for (const s of acik) s.close();
     fs.rmSync(dis, { recursive: true, force: true });
   }

@@ -22,6 +22,7 @@ const K = await import('../src/kafes.ts');
 const V = await import('../src/vekil.ts');
 // The cage exists on Linux only; elsewhere the command refuses to run (tested below).
 const kafesli = { skip: K.destekYok() ?? false };
+const { repoYollari } = await import('../src/repo.ts');
 const { adaylar, evalSatir } = await import('../src/eval.ts');
 after(() => fs.rmSync(DIR, { recursive: true, force: true }));
 
@@ -134,7 +135,15 @@ test('kafes: kaçış denemesi kafeste boş, kafessiz dolu döner (deneme gerçe
   const v = await V.vekilAc(), k = { kok: fs.mkdtempSync(path.join(TMP, 'k-')), oku: [], port: v.port }, env = { PATH: process.env.PATH!, HOME: TMP };
   try {
     const acik = await K.kafesDene(k, env, (_k, argv) => argv);
-    for (const x of ['disariya yazma', 'disaridan okuma', '/dev/shm', 'Unix soketi', 'Unix veri soketi', 'baska TCP portu', 'UDP']) assert.match(acik!, new RegExp(x));
+    for (const x of ['disariya yazma', 'disaridan okuma', '/dev/shm', 'Unix soketi', 'Unix veri soketi', 'baska TCP portu', 'UDP', 'baska surecin siniri', 'baska surecin onceligi', 'baska surece sinyal']) assert.match(acik!, new RegExp(x));
+    // prlimit on a process of this test: RLIMIT_CPU would have the kernel kill it
+    const dis = spawn('sleep', ['60'], { stdio: 'ignore' });
+    try {
+      const py = (kod: string) => { const a = K.kafesKomut(k, ['/usr/bin/python3', '-I', '-c', kod]); return spawnSync(a[0], a.slice(1), { env, encoding: 'utf8' }); };
+      assert.match(py(`import resource; resource.prlimit(${dis.pid}, resource.RLIMIT_CPU, (1, 1))`).stderr, /PermissionError/);
+      assert.match(fs.readFileSync(`/proc/${dis.pid}/limits`, 'utf8'), /Max cpu time\s+unlimited/);
+      assert.equal(py('import resource, os; resource.setrlimit(resource.RLIMIT_CPU, (50, 50)); os.nice(1); os.sched_setaffinity(0, os.sched_getaffinity(0))').status, 0);   // itself: allowed
+    } finally { dis.kill(); }
     // the review's own escape, with a harmless command
     const f = path.join(DIR, 'systemd-kacis'), uid = process.getuid!();
     const a = K.kafesKomut(k, ['/usr/bin/systemd-run', '--user', '--wait', '--quiet', '/usr/bin/touch', f]);
@@ -231,7 +240,7 @@ test('hiç geçmeyen kol token/süre kazancı sayılmaz; B\'ye özgü hata gör�
 });
 
 test('ayarla kapatılan repo ve kişi sete girmez, eski setten de oynatılmaz', async () => {
-  const cfg = { olay: { haric: ['ayse'], haricRepo: ['repo'] } } as any, r = await O.repoYollari(REPO);
+  const cfg = { olay: { haric: ['ayse'], haricRepo: ['repo'] } } as any, r = await repoYollari(REPO);
   assert.ok(r.adlar.includes('repo') && r.adlar.includes('x'));   // folder and remote
   const neden = async (s: EvalSatir, c: any) => (await O.sec([s], [r], 5, c)).olculemez[0]?.neden;
   assert.match((await neden(satir('a', {}, { repo: 'baska-ad' }), cfg))!, /ayarla kapalı/);       // the folder it would run in
@@ -253,7 +262,7 @@ test('kullanıcı denetimi: agent ortamı, agent\'ın alt süreci ve boru redded
 });
 
 test('sec: verify\'sız, maskeli, klon dışına bakan ya da commit\'i olmayan görev ölçülemez', async () => {
-  const repolar = [await O.repoYollari(REPO)];
+  const repolar = [await repoYollari(REPO)];
   const s = await O.sec([
     satir('a', {}, { verify: undefined }), satir('b', {}, { verify: 'X=‹gizli› true' }), satir('c', {}, { verify: `cd ${REPO} && true` }),
     satir('d', {}, { verify: 'cd ~/x && npm test' }), satir('e', {}, { basSha: 'f'.repeat(40) }), satir('f', {}), satir('g', {}),
@@ -332,8 +341,9 @@ fs.writeFileSync(SUR, `const { oynatCli } = await import(${JSON.stringify(path.j
 const [pos, flags, cfg] = JSON.parse(process.argv[2]);
 await oynatCli(pos, flags, cfg, (r, t) => console.log(flags.json ? 'JSON' + JSON.stringify(r) + 'SON' : t())).catch((e) => { console.log('HATA ' + e.message); process.exitCode = 1; });`);
 const terminal = (pos: string[], flags: object, cevap: string) => new Promise<{ code: number; out: string }>((resolve) => {
-  const cfg = { orchestrator: 's', profiles: [{ id: 's', title: 's', cmd: 'true' }] };
-  const p = pty.spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SUR, JSON.stringify([pos, { aday: path.join(DIR, 'aday.md'), isci: `${process.execPath} ${ISCI}`, ...flags }, cfg])], { cols: 400, rows: 50, cwd: REPO, env: cliEnv() });
+  const { olay = { haricRepo: [] }, ...bayrak } = flags as { olay?: object };
+  const cfg = { orchestrator: 's', profiles: [{ id: 's', title: 's', cmd: 'true' }], olay };
+  const p = pty.spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SUR, JSON.stringify([pos, { aday: path.join(DIR, 'aday.md'), isci: `${process.execPath} ${ISCI}`, ...bayrak }, cfg])], { cols: 400, rows: 50, cwd: REPO, env: cliEnv() });
   let out = '', soruldu = false;
   p.onData((d: string) => { out += d; if (!soruldu && out.includes('[e/H]')) { soruldu = true; p.write(cevap); } });
   p.onExit((e: { exitCode: number }) => setTimeout(() => resolve({ code: e.exitCode, out }), 50));
@@ -349,6 +359,9 @@ test('komut: tahmin ve onay; hayır ya da Ctrl-D hiçbir şey koşmaz; evet rapo
     assert.match(r.out, /iptal/);
     assert.doesNotMatch(r.out, /\[1\//);
   }
+  const s = await terminal(['set'], { olay: {} }, 'h\r');   // asked before anything else
+  assert.match(s.out, /olay\.haricRepo ayarlı değil/);
+  assert.doesNotMatch(s.out, /Başlasın mı/);
   const [r, j] = await Promise.all([terminal(['set'], {}, 'e\r'), terminal(['set'], { json: true, 'en-cok-gorev': '1' }, 'evet\r')]);
   assert.equal(r.code, 0, r.out);
   assert.match(r.out, /A \(bugünkü\)\s+1\s+1\s+0/);
