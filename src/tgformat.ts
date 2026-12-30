@@ -7,7 +7,7 @@
 // A body longer than FOLD lines folds its rest too, unless the sender placed "--- ayrıntı" (then they chose the fold). Over Telegram's limit the message is split at line boundaries into
 // several, each with its tags closed; the same split also yields the plain text sent when Telegram refuses the HTML.
 
-export type TgDoc = { title: string; preLabel?: string; pre?: string; body?: string; detail?: string; markup?: boolean };
+export type TgDoc = { title: string; preLabel?: string; pre?: string; body?: string; detail?: string; markup?: boolean; duz?: boolean };   // duz: a long body is not folded
 type Kind = 'title' | 'bold' | 'line' | 'pre' | 'quote';
 type Seg = { kind: Kind; text: string };
 export type TgChunk = { html: string; plain: string };
@@ -35,7 +35,7 @@ export function segments(d: TgDoc, max = Infinity): Seg[] {
   const body = lines(d.body), detail = lines(d.detail);
   const shown: Seg[] = [], folded: Seg[] = detail.map((text) => ({ kind: 'quote' as const, text }));
   let inDetail = false, n = 0;
-  const fold = d.markup && body.some((l) => DETAIL_RE.test(l.trim())) ? Infinity : FOLD;
+  const fold = d.duz ? Infinity : d.markup && body.some((l) => DETAIL_RE.test(l.trim())) ? Infinity : FOLD;
   body.forEach((l, i) => {
     if (d.markup && !inDetail && DETAIL_RE.test(l.trim())) { inDetail = true; return; }
     if (inDetail) { folded.splice(folded.length - detail.length, 0, { kind: 'quote', text: l }); return; }

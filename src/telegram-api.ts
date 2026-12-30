@@ -124,9 +124,9 @@ export class TgApi {
     return m.message_id;
   }
 
-  // Replaces the text and, since no reply_markup is given, removes the buttons.
-  async edit(chatId: number, messageId: number, text: string, clearButtons = true, html = false): Promise<void> {
-    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: html ? text : cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(html ? { parse_mode: 'HTML' } : {}), ...(clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
+  // Replaces the text and the buttons (none given: they go).
+  async edit(chatId: number, messageId: number, text: string, clearButtons = true, html = false, buttons?: TgButton[][]): Promise<void> {
+    await this.call('editMessageText', { chat_id: chatId, message_id: messageId, text: html ? text : cutText(text, MAX_TEXT), link_preview_options: { is_disabled: true }, ...(html ? { parse_mode: 'HTML' } : {}), ...(buttons?.length ? { reply_markup: { inline_keyboard: buttons.map((r) => r.map((b) => ({ text: b.text, callback_data: b.data }))) } } : clearButtons ? { reply_markup: { inline_keyboard: [] } } : {}) });
   }
 
   // A user's file: getFile, then its bytes from the file URL (which holds the token: errors are scrubbed, the URL is

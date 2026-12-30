@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, geceAyar, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, orkCwd, orkId, orkUsers, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, yoneticiler, enCokIsci, type ApprovalRule, type Config, type OrkUser, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, geceAyar, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, orkCwd, orkId, orkUsers, retroOto, retroUyarilari, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, sabahAyar, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, yoneticiler, enCokIsci, type ApprovalRule, type Config, type OrkUser, type Profile, type TelegramUser } from './config.ts';
 import { accountKey, agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
@@ -19,7 +19,7 @@ import { Gates, runLine, runSha, type Gate } from './gate.ts';
 import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
-import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen } from './retro.ts';
+import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, RETRO_SAAT, retroAdim, retroDurumOku, retroDurumYaz, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen, type RetroDurum } from './retro.ts';
 import { geceAdim, geceDurAc, geceDurdurMetni, geceDurumOku, geceDurumYaz, geceElle, geceGorunum, geceSorunlari, geceTalimat, sabahAn, sabahTalimat, type GeceDurum, type GeceGorunum } from './gece.ts';
 import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync, secretsDir } from './secrets.ts';
 import { fileDir, FILE_MAX } from './telegram.ts';
@@ -63,6 +63,7 @@ export type IdleStatus = {
 const QUIESCE_MIN_MS = 30_000, QUIESCE_MAX_MS = 15 * 60_000;
 // Only the human, never an agent (its token) or the worker socket. Unlike USER_ONLY, a caller without a token is not
 // asked in the TUI: a scheduler outside coban calls these, and quiesce only acts when nothing is going on.
+const RETRO_ARA_MS = 10 * 60_000;
 const NO_AGENT = new Set(['quiesce', 'resume']);
 
 export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'read', 'map', 'wait'];
@@ -70,7 +71,7 @@ export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'rea
 const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'retro_oner']);
 // RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
 // The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar', 'retro_baslat', 'retro_karar', 'gece_simdi', 'gece_dur', 'gece_ac']);
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar', 'retro_baslat', 'retro_simdi', 'retro_karar', 'gece_simdi', 'gece_dur', 'gece_ac']);
 // Added-later events (olay_ekle): the user or the orchestrator; a worker only its own task's PR as open (K8), checked in
 // Hub.olayEkle. Not in PRIVILEGED for that exception, but a tokenless caller still needs the human's yes in the TUI.
 const OLAY_EKLE_MAX = 500;
@@ -89,7 +90,7 @@ export function oneLine(s: string, max: number): string {
 }
 
 // What a retro proposal would apply (everything but its decision state), to see it did not change while the box was open.
-const oneriIz = (x: Bekleyen) => JSON.stringify([x.hafta, x.n, x.tur, x.baslik, x.gerekce, x.icerik, x.kanit, x.ad, x.anahtar, x.cwd, x.profile]);
+const oneriIz = (x: Bekleyen) => JSON.stringify([x.hafta, x.n, x.tur, x.baslik, x.gerekce, x.icerik, x.kanit, x.ad, x.anahtar, x.cwd, x.profile, x.ozet]);
 
 // ── event log (src/olay.ts) helpers ──
 // §7.3: a path in the log is ~-relative or not written at all; repo/alt place it inside its repo.
@@ -124,6 +125,7 @@ export function describeRequest(method: string, p: any): string[] {
   if (method === 'retro_karar' && p?.oneri) {
     const o = p.oneri;
     out.push(`öneri: ${v(o.hafta)} #${v(o.n)}`, `karar: ${v(p.karar)}`, `tur: ${v(o.tur)}`, `başlık: ${v(o.baslik)}`);
+    if (o.ozet !== undefined) out.push(`özet: ${v(o.ozet)}`);
     if (o.ad !== undefined) out.push(`ad: ${v(o.ad)}`);
     if (o.anahtar !== undefined) out.push(`anahtar: ${v(o.anahtar)}`);
     out.push(`cwd: ${v(o.cwd)}`, `profil: ${v(o.profile)}`, `gerekçe: ${v(o.gerekce)}`, 'içerik (tam):', ...String(o.icerik ?? '').split('\n').map((l) => '  ' + v(l)));
@@ -539,7 +541,7 @@ export class Hub extends EventEmitter {
     this.on('change', () => this.drainQueue());
     this.on('change', () => this.saveSession());
     this.on('change', () => this.quiesceWatch());
-    this.on('change', () => { if (this.geceBekler) queueMicrotask(() => this.geceTik()); });   // the orchestrator may be free now
+    this.on('change', () => { if (this.geceBekler || this.retroBekler) queueMicrotask(() => this.geceTik()); });   // the orchestrator may be free now
     this.on('config', () => queueMicrotask(() => this.kisiDenetle()));   // may fire inside a spawn: after it
     this.warnGatePolicy();
   }
@@ -548,7 +550,7 @@ export class Hub extends EventEmitter {
   private gateWarned = new Set<string>();
   private runAsSecretWarned = new Set<string>();   // profile:key pairs already warned about (runAs argv)
   private warnGatePolicy() {
-    for (const w of [...gatePolicyWarnings(this.cfg), ...geceSorunlari(this.cfg, geceAyar(this.cfg))]) {
+    for (const w of [...gatePolicyWarnings(this.cfg), ...geceSorunlari(this.cfg, geceAyar(this.cfg)), ...(retroOto(this.cfg) ? retroUyarilari(this.cfg) : [])]) {
       if (this.gateWarned.has(w)) continue;
       this.gateWarned.add(w);
       try { this.post('coban', 'user', `config uyarısı: ${w}`); } catch {}
@@ -729,6 +731,7 @@ export class Hub extends EventEmitter {
     if (!orkUsers(this.cfg).length) return true;
     return sahip && telegramUsers(this.cfg).some((u) => u.ad === sahip) ? sahip === ad : yoneticiler(this.cfg).includes(ad);
   }
+  telefonYonetici(ad: string): boolean { return yoneticiler(this.cfg).includes(ad); }
   telefonGorurIs(ad: string, id: string): boolean { return this.telefonGorur(ad, this.sahibi(id)); }
 
   // Where a person's messages go (phone bridge). kapali: their own orchestrator isn't open now (post keeps the message
@@ -2167,14 +2170,76 @@ export class Hub extends EventEmitter {
   // `coban retro`: the week's summary from the event log, sent to the orchestrator with the fixed instruction.
   retroBaslat(p: any): { hafta: string; ozet: ReturnType<typeof retroOzet>; gonderildi: boolean } {
     const hafta = typeof p.hafta === 'string' && p.hafta ? p.hafta : gecenHafta();
-    const ar = haftaAralik(hafta);
     const sahip = typeof p.sahip === 'string' && TG_AD_RE.test(p.sahip) ? p.sahip : undefined;
-    // it goes to the main orchestrator: without the jobs of people who have their own (unless the user names one)
-    const ozet = retroOzet(readOlay({ from: ar.from, to: ar.to, sahip, uyar: () => {} }).filter((e) => sahip || !this.kisiVar(e.sahip)), { ...ar, hafta }, { reddedilen: reddedilenler(oncekiHafta(hafta)) });
+    const { ozet, metin } = this.retroHazirla(hafta, sahip);
     const orch = this.orchestratorId;
-    if (orch) this.post('coban', orch, retroTalimat(ozet, { hafta, notlarBayt: notlarBayt() }));
+    if (orch) {
+      this.post('coban', orch, metin);
+      if (!sahip && retroOto(this.cfg)) {   // that week's automatic review has nothing left to do
+        const st = this.retroDurum;
+        try { this.retroKaydet({ ...st, hafta: st.hafta && st.hafta > hafta ? st.hafta : hafta, hemen: hafta }); } catch {}
+      }
+    }
     this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${hafta}: özet ${orch ? `${orch}'a gönderildi` : 'hazır (orkestratör yok)'}` });
     return { hafta, ozet, gonderildi: !!orch };
+  }
+
+  // The summary and the instruction. It goes to the main orchestrator: without the jobs of people who have their own
+  // (unless the user names one), an event of such a job that doesn't name its owner included.
+  private retroHazirla(hafta: string, sahip?: string) {
+    const ar = haftaAralik(hafta), olaylar = readOlay({ from: ar.from, to: ar.to, sahip, uyar: () => {} });
+    const kisinin = new Set(sahip ? [] : olaylar.filter((e) => e.is && this.kisiVar(e.sahip)).map((e) => e.is));
+    const ozet = retroOzet(olaylar.filter((e) => sahip || !(this.kisiVar(e.sahip) || kisinin.has(e.is))), { ...ar, hafta }, { reddedilen: reddedilenler(oncekiHafta(hafta)) });
+    return { ozet, metin: retroTalimat(ozet, { hafta, notlarBayt: notlarBayt() }) };
+  }
+
+  // The automatic review (config retro.oto; src/retro.ts retroAdim), looked at together with the night shift.
+  private retroSt?: RetroDurum;
+  private retroBekler = false;                     // due, the orchestrator can't take it: every change looks again
+  private retroHata = 0;                           // the last failure (said once); tried again RETRO_ARA_MS later
+  private retroAt = 0;                             // last start by hand from the phone (a double press)
+  private get retroDurum(): RetroDurum { return (this.retroSt ??= retroDurumOku()); }
+  private retroKaydet(st: RetroDurum) { retroDurumYaz(st); this.retroSt = st; }
+
+  // The instruction to send at this moment, or undefined; the new state is on disk before it is returned. bekle: why
+  // the orchestrator can't take it. Never throws: the night shift goes on without it.
+  private retroTik(now: number, saat: { saat: string; tz?: string }, bekle?: string): string | undefined {
+    this.retroBekler = false;
+    if (this.retroHata && Math.abs(now - this.retroHata) < RETRO_ARA_MS) return;
+    try {
+      const eski = this.retroDurum, r = retroAdim(eski, retroOto(this.cfg), saat, now, bekle);
+      const metin = r.hafta ? this.retroHazirla(r.hafta).metin : undefined;   // first: a week must not be lost to an unreadable log
+      if (JSON.stringify(r.st) !== JSON.stringify(eski)) this.retroKaydet(r.st);
+      this.retroBekler = !!r.sirada;
+      this.retroHata = 0;
+      if (r.hafta) this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${r.hafta}: haftalık değerlendirme kendiliğinden başladı` });
+      return metin;
+    } catch (e: any) {
+      if (!this.retroHata) this.geceHaber(`haftalık değerlendirme başlatılamadı, yeniden denenecek: ${e?.code ?? e?.message ?? e}`);
+      this.retroHata = now;
+    }
+  }
+
+  // `/retro simdi`: like geceSimdi, a busy orchestrator gets it when it is free, a closed or limited one is said at once.
+  private retroSimdi(by: string): { hafta: string; sirada: boolean } {
+    const st = this.agents.get(this.orchestratorId)?.status, engel = this.geceEngel(), now = this.now();
+    if (engel && (this.quiesced() || (st !== 'working' && st !== 'blocked'))) throw new Error(`haftalık değerlendirme başlatılmadı: ${engel}`);
+    if (Math.abs(now - this.retroAt) < RETRO_ARA_MS) throw new Error('haftalık değerlendirme az önce başlatıldı');
+    const { hafta } = this.retroBaslat({ hafta: gecenHafta(now) });
+    this.retroAt = now;
+    this.record({ ts: Date.now(), kind: 'event', id: 'coban', text: `retro ${hafta}: elle başlatıldı`, by });
+    return { hafta, sirada: !!engel };
+  }
+
+  // For the phone. When a proposal may be shown there: with retro.oto the first morning after it came (at once when the
+  // user asked for that week by hand); undefined = without retro.oto: each at once, a message of its own.
+  retroTelefonAni(x: { hafta: string; ts: number }): number | undefined {
+    if (!retroOto(this.cfg)) return undefined;
+    return this.retroDurum.hemen === x.hafta ? x.ts : sabahAn(sabahAyar(this.cfg), x.ts);
+  }
+  retroBul(hafta: string, n: number): Bekleyen | undefined {
+    const x = retroOku(hafta)?.oneriler.find((y) => y.n === n);
+    return x && { ...x, hafta };
   }
 
   // ── night shift (src/gece.ts) ──
@@ -2231,11 +2296,17 @@ export class Hub extends EventEmitter {
         }
       }
       this.geceBekler = !!a && !!engel && (st.son?.durum === 'bekliyor' || (!!st.ozet && now >= sabahAn(a, st.ozet.sonra)));
+      // the weekly review: part of the shift that starts now; while tonight's is still to start, it waits for that; else on
+      // its own, when nothing else goes to the orchestrator in this step
+      const vardiya = isler.some((x) => x.t === 'basla');
+      const retro = this.retroTik(now, { saat: a?.saat ?? RETRO_SAAT, tz: sabahAyar(this.cfg).tz },
+        vardiya ? undefined : engel ?? (isler.some((x) => x.t === 'sabah') || (a && !st.dur && st.son?.durum === 'bekliyor') ? 'sırada başka mesaj var' : undefined));
       for (const x of isler) {
         if (x.t === 'kayit') this.geceKayit(x.metin);
         else if (x.t === 'haber') this.geceHaber(x.metin);
-        else this.post('coban', this.orchestratorId, x.t === 'basla' ? geceTalimat(a!, now) : sabahTalimat(a!, now, x.den, this.geceHedef()));
+        else this.post('coban', this.orchestratorId, x.t === 'basla' ? [geceTalimat(a!, now), ...(retro ? ['', 'Bu gecenin ilk işi haftalık değerlendirme (kod işi sayılmaz):', retro] : [])].join('\n') : sabahTalimat(a!, now, x.den, this.geceHedef()));
       }
+      if (retro && !vardiya) this.post('coban', this.orchestratorId, retro);
       this.geceHata = false;
     } catch (e: any) {   // the night shift must never take the hub down; said once until it works again
       if (!this.geceHata) { this.geceHata = true; this.geceHaber(`gece vardiyası çalışamıyor: ${e?.message ?? e}`); }
@@ -2792,6 +2863,7 @@ export class Hub extends EventEmitter {
     const no = (ne: string): never => { throw new Error(`${ne}: senin işin değil ya da yok`); };
     // the night shift is the managers', whether or not anyone has an orchestrator of their own
     if (method.startsWith('gece_') && !yoneticiler(this.cfg).includes(ad)) throw new Error('gece vardiyası yalnız yöneticinin');
+    if ((method === 'retro_simdi' || (method === 'retro_karar' && retroOto(this.cfg))) && !yoneticiler(this.cfg).includes(ad)) throw new Error('haftalık değerlendirme yalnız yöneticinin');
     if (!orkUsers(this.cfg).length) return this.handle('user', method, p);
     p = { ...p, by: `telegram:${ad}` };
     switch (method) {
@@ -2983,6 +3055,7 @@ export class Hub extends EventEmitter {
       case 'gece_simdi': return this.geceSimdi(by);
       case 'gece_dur': case 'gece_ac': return this.geceAcDur(method === 'gece_dur', by);
       case 'retro_baslat': return this.retroBaslat(p);
+      case 'retro_simdi': return this.retroSimdi(by);
       case 'retro_oner': return this.retroOnerle(p, caller);
       case 'retro_karar': return this.retroKararVer(p, by);
       case 'retro_liste': {

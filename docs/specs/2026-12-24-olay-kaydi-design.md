@@ -169,9 +169,9 @@ Görev metni eval için gereklidir ama en riskli alandır. Config `olay.gorevMet
 ## 8. Haftalık değerlendirme: `coban retro`
 
 ### 8.1 Akış
-1. `coban retro [--hafta 2026-W52] [--sahip <ad>]` (Mac) — ya da config `retro.gun: "pzt"` ile hub açıkken haftada bir hatırlatma (otomatik çalıştırmaz, yalnız "retro hazır, `coban retro`" bildirimi).
+1. `coban retro [--hafta 2026-W52] [--sahip <ad>]` (Mac) — ya da config `retro.oto: true` + `retro.gun: "pzt"` ile hub haftada bir, o günün gecesinde kendisi başlatır (README: Kendiliğinden haftalık retro). Öneriler yine tek tek onaylanır.
 2. Çoban olay günlüğünden **saf** bir özet çıkarır (`retroOzet(olaylar, aralik)`): görev sayısı ve sonuç dağılımı, ortalama/en uzun süre, verify deneme dağılımı ve en çok kalan verify komutları, devir sayısı ve nedenleri, gate bekleme süreleri (medyan/en uzun, sınıfa göre), elle cevaplanan izin soruları (aynı `soru` özeti kaç kez → kural adayı), maliyet (profil/model başına), birleşen/geri alınan PR sayısı. Görev metinleri özete **girmez**; yalnız sorunlu görevlerin `is` + ilk 80 karakteri (kırpılmış metinden) listelenir.
-3. Özet orkestratöre bir görev olarak gider (`post orch`), sabit bir talimatla: "Bu özete bakarak en fazla 5 öneri yap; her biri `{tur, baslik, gerekce, icerik, kanit: is[]}` JSON'u; `tur` ∈ `kural` (izin kuralı), `talimat` (orkestratör notu), `skill` (skill dosyası), `config` (ör. `verifyTries`). Sonucu `coban retro oner <dosya.json>` ile gönder."
+3. Özet orkestratöre bir görev olarak gider (`post orch`), sabit bir talimatla: "Bu özete bakarak en fazla 5 öneri yap; her biri `{tur, baslik, ozet, gerekce, icerik, kanit: is[]}` JSON'u; `tur` ∈ `kural` (izin kuralı), `talimat` (orkestratör notu), `skill` (skill dosyası), `config` (ör. `verifyTries`). Sonucu `coban retro oner <dosya.json>` ile gönder."
 4. `retro oner`: Çoban öneriyi doğrular (şema, boyut ≤ 4 KB/öneri, `kural` için `ruleRegex` derlenebilirliği), `STATE_DIR/retro/2026-W52.json`'a yazar, olay günlüğüne `retro.oneri` ekler ve plan onayı gibi TUI'de (ve telefonda, `kural`/`config` hariç) gösterir.
 5. Kullanıcı her öneriyi tek tek **onaylar / reddeder / düzenleyip onaylar** (`coban retro karar <n> evet|hayir`). `retro.karar` olayı `by` ile yazılır.
 

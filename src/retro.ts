@@ -7,7 +7,8 @@
 // Task texts never enter the summary: only a problem task's id and the first 80 characters of its (already cut) text.
 import fs from 'node:fs';
 import path from 'node:path';
-import { loadConfig, retroAyar, ruleRegex, saveRules, STATE_DIR, type ApprovalRule, type Config } from './config.ts';
+import { loadConfig, RETRO_GUNLER, retroAyar, ruleRegex, saveRules, STATE_DIR, type ApprovalRule, type Config, type RetroGun } from './config.ts';
+import { geceAdi, gunEkle, yerel, yerelAn } from './gece.ts';
 import { gorevKatla, IS_RE, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { redact } from './redact.ts';
 
@@ -16,6 +17,7 @@ export const notlarYolu = () => process.env.COBAN_ORKESTRA_NOTLARI || path.join(
 export const NOTLAR_MAX = 8 * 1024;      // over this the summary asks for a "simplify the notes" proposal
 export const ONERI_MAX = 5;
 export const ONERI_BAYT = 4 * 1024;      // one proposal, as JSON
+export const OZET_MAX = 400;             // a proposal's plain summary, in characters
 export const ONERI_TURLERI = ['kural', 'talimat', 'skill', 'config'] as const;
 export type OneriTur = (typeof ONERI_TURLERI)[number];
 export const CONFIG_ANAHTARLARI = ['verifyTries', 'notifyDelay', 'gatePolicy'] as const;
@@ -158,7 +160,8 @@ export function retroTalimat(z: RetroOzet, o: { hafta: string; notlarBayt?: numb
     `[coban retro · ${o.hafta}] Haftalık özet (olay kaydından; görev metinleri yok, yalnız sorunlu görevlerin ilk 80 karakteri):`,
     JSON.stringify(z),
     '',
-    `Bu özete bakarak en fazla ${ONERI_MAX} öneri yap. Her biri bir JSON nesnesi: {"tur","baslik","gerekce","icerik","kanit":[is…]}.`,
+    `Bu özete bakarak en fazla ${ONERI_MAX} öneri yap. Her biri bir JSON nesnesi: {"tur","baslik","ozet","gerekce","icerik","kanit":[is…]}.`,
+    `"ozet": kullanıcı telefonda bunu okuyup karar verir. Teknik bilmeyen birine sade Türkçe, en fazla 2 cümle ve ${OZET_MAX} karakter: ne değişecek, neden. Komut, regex, dosya adı, iş kimliği yazma.`,
     'tur: "kural" (izin kuralı; icerik = komut metniyle tam eşleşecek regex, isteğe bağlı "cwd"/"profile"), "talimat" (orkestratöre kalıcı not; icerik = not metni),',
     '"skill" (skill dosyası; "ad": küçük harf-tire, icerik = SKILL.md metni), "config" ("anahtar": verifyTries|notifyDelay|gatePolicy, icerik = önerilen değer ve neden).',
     `Her öneri en fazla ${ONERI_BAYT / 1024} KB; kanit yalnız özetteki is kimlikleri. Elle cevaplanan aynı izin sorusu (onay.adaylar) kural adayıdır.`,
@@ -172,6 +175,7 @@ export function retroTalimat(z: RetroOzet, o: { hafta: string; notlarBayt?: numb
 // ── proposals ──
 export type RetroOneri = {
   n: number; tur: OneriTur; baslik: string; gerekce: string; icerik: string; kanit: string[];
+  ozet?: string;   // one or two plain sentences for the phone (files from before it have none)
   ad?: string; anahtar?: string; cwd?: string; profile?: string;   // skill / config / kural extras
   ts: number; karar?: 'evet' | 'hayir'; by?: string; kararTs?: number; hedef?: string; duzenlendi?: boolean;
 };
@@ -204,6 +208,7 @@ export function oneriTek(raw: unknown, n = 1): OneriGirdi {
   const o: OneriGirdi = {
     tur, baslik: redact(metinAlan(x, 'baslik', 200, false, n)), gerekce: redact(metinAlan(x, 'gerekce', 1500, true, n)),
     icerik: metinAlan(x, 'icerik', 3500, true, n), kanit: [...new Set(kanit as string[])],
+    ...(x.ozet === undefined ? {} : { ozet: redact(metinAlan(x, 'ozet', OZET_MAX, false, n)) }),
   };
   if (tur === 'kural') {
     try { ruleRegex(o.icerik); } catch (e: any) { throw new Error(`öneri ${n}: kural regex'i derlenmiyor: ${e.message}`); }
@@ -361,4 +366,104 @@ export function oneriSatir(x: RetroOneri & { hafta?: string }): string {
   const durum = x.karar ? (x.karar === 'evet' ? `✔ onaylandı (${x.by ?? '?'})` : `✗ reddedildi (${x.by ?? '?'})`) : 'bekliyor';
   const ek = x.tur === 'skill' ? ` [${x.ad}]` : x.tur === 'config' ? ` [${x.anahtar}]` : '';
   return `#${x.n} ${x.tur}${ek}: ${x.baslik} · ${durum}`;
+}
+
+// ── the automatic review (config retro.oto + retro.gun) ──
+// Like the night shift: the clock lives in the hub (Hub.geceTik), every decision is made here by a pure function of the
+// state on disk, and the hub stores the new state before it writes to the orchestrator, so a week is reviewed at most
+// once whatever restarts in between. A night is named by the date of its evening (src/gece.ts). A night that was missed
+// (coban closed, orchestrator busy or limited) is made up for as soon as the orchestrator is free, whenever that is;
+// of several missed ones only the last. Which week a night reviews: the last full one; on Sunday the one ending then.
+export const RETRO_SAAT = '02:00';   // with no night shift
+// iz: the weekday in force, kurulu: since when (a night before it never runs, so switching this on starts nothing at
+// once). hafta: the newest week reviewed, by the hub or by hand. hemen: the week the user asked for by hand; its
+// proposals don't wait for the morning.
+export type RetroDurum = { v: 1; iz?: string; kurulu?: number; hafta?: string; hemen?: string };
+const durumYolu = () => path.join(retroDir(), 'oto.json');
+export function retroDurumOku(): RetroDurum {
+  try {
+    const x = JSON.parse(fs.readFileSync(durumYolu(), 'utf8')), h = (k: string) => (HAFTA_RE.test(x[k]) ? { [k]: x[k] } : {});
+    return { v: 1, ...(typeof x.iz === 'string' ? { iz: x.iz } : {}), ...(Number.isFinite(x.kurulu) ? { kurulu: x.kurulu } : {}), ...h('hafta'), ...h('hemen') };
+  } catch { return { v: 1 }; }   // missing or broken: as if just switched on, so nothing runs twice
+}
+// Throws: the caller must not act on a state it could not store.
+export const retroDurumYaz = (st: RetroDurum) => yazAtomik(durumYolu(), JSON.stringify(st) + '\n');
+
+// The last review night not after `now`: its time and the week it reviews.
+export function retroGecesi(gun: RetroGun, a: { saat: string; tz?: string }, now: number): { an: number; hafta: string } {
+  const bugun = yerel(now, a.tz).gun;
+  for (let i = 1; i >= -8; i--) {
+    const g = gunEkle(bugun, i), gece = geceAdi(g, a.saat), t = Date.parse(`${gece}T12:00:00Z`), an = yerelAn(g, a.saat, a.tz);
+    if (an <= now && RETRO_GUNLER[(new Date(t).getUTCDay() + 6) % 7] === gun) return { an, hafta: gun === 'paz' ? haftaOf(t) : gecenHafta(t) };
+  }
+  throw new Error('retro: gece bulunamadı');   // 10 days always hold every weekday
+}
+
+// gun: undefined = off, 'hatali' = the settings can't be used now (nothing starts, nothing is lost). bekle: why it can't
+// start at this moment. hafta: review that week now (st already says so). sirada: due, but waiting.
+export function retroAdim(eski: RetroDurum, gun: RetroGun | 'hatali' | undefined, a: { saat: string; tz?: string }, now: number, bekle?: string): { st: RetroDurum; hafta?: string; sirada?: true } {
+  const st = { ...eski };
+  if (gun === 'hatali') return { st };
+  if (!gun) { delete st.iz; delete st.kurulu; return { st }; }
+  if (st.iz !== gun || st.kurulu === undefined || st.kurulu > now) { st.iz = gun; st.kurulu = now; }
+  if (st.hafta && st.hafta > haftaOf(now + GUN)) delete st.hafta;   // noted while the clock was wrong
+  const { an, hafta } = retroGecesi(gun, a, now);
+  if (an < st.kurulu || (st.hafta && st.hafta >= hafta)) return { st };
+  if (bekle) return { st, sirada: true };
+  st.hafta = hafta;
+  return { st, hafta };
+}
+
+// ── the phone's one message (src/telegram.ts) ──
+// The proposals of a message in the order shown; the text and the buttons are always made from the files, so a decision
+// made anywhere, or after a restart, updates it. gorulen: everything pending when it was sent (those past the limit too):
+// none of them causes another message. iz: digest of what is on the phone.
+export type RetroMesaj = { chatId: number; id: number; maddeler: string[]; gorulen: string[]; iz: string };
+export const LISTE_MAX = 8;
+export const maddeAdi = (x: { hafta: string; n: number }) => `${x.hafta}:${x.n}`;
+const mesajYolu = () => path.join(retroDir(), 'telefon.json');
+export function retroMesajlar(): RetroMesaj[] {
+  try {
+    const x = JSON.parse(fs.readFileSync(mesajYolu(), 'utf8')), dizi = (y: unknown) => Array.isArray(y) && y.every((k) => typeof k === 'string');
+    return (Array.isArray(x) ? x : []).filter((m) => m && Number.isSafeInteger(m.chatId) && Number.isSafeInteger(m.id) && dizi(m.maddeler) && dizi(m.gorulen) && typeof m.iz === 'string');
+  } catch { return []; }
+}
+export const retroMesajlarYaz = (m: RetroMesaj[]) => yazAtomik(mesajYolu(), JSON.stringify(m) + '\n');
+
+const TUR_ADI: Record<OneriTur, string> = { talimat: 'orkestratöre kalıcı not', skill: 'yeni beceri dosyası', kural: 'izin kuralı', config: 'ayar değişikliği' };
+const MAC_NEDEN: Record<string, string> = { kural: 'agent\'lara sormadan komut çalıştırma izni verir', config: 'Çoban\'ın ayarlarını ilgilendirir, elle uygulanır' };
+const kim = (by?: string) => (by?.startsWith('telegram:') ? by.slice(9) : 'bilgisayardan');
+
+// x undefined = a newer send replaced it.
+export function retroListe(maddeler: { ad: string; x?: Bekleyen }[], fazla = 0): { title: string; body: string } {
+  const acik = maddeler.filter((m) => m.x && !m.x.karar), mac = acik.filter((m) => YALNIZ_MAC.includes(m.x!.tur));
+  const no = (m: { ad: string }) => maddeler.findIndex((y) => y.ad === m.ad) + 1;
+  const satir = maddeler.flatMap(({ x }, i) => {
+    if (!x) return ['', `${i + 1}. ⏹ artık geçerli değil (yerine yeni öneri geldi)`];
+    const bas = `${i + 1}. ${x.karar ? (x.karar === 'evet' ? '✅ ' : '❌ ') : ''}`;
+    if (x.karar) return ['', `${bas}${tek(x.ozet ?? x.baslik, 160)}`, `   ${x.karar === 'evet' ? 'Onaylandı' : 'Reddedildi'} (${kim(x.by)})`];
+    return ['', ...(x.ozet ? [`${bas}${tek(x.ozet, OZET_MAX)}`] : [`${bas}${tek(x.baslik, 200)}`, `   Neden: ${tek(x.gerekce, 200)}`]),
+      `   ${TUR_ADI[x.tur]} · ${x.kanit?.length ? `${x.kanit.length} işte görüldü` : 'iş sayısı belirtilmemiş'}`,
+      ...(YALNIZ_MAC.includes(x.tur) ? [`   🖥 Yalnız bilgisayardan: ${MAC_NEDEN[x.tur]}. coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`] : [])];
+  });
+  return {
+    title: acik.length ? `🔁 Haftalık değerlendirme: ${acik.length} öneri kararını bekliyor` : '🔁 Haftalık değerlendirme: hepsi karara bağlandı',
+    body: [
+      ...(acik.length ? ['Onaylamadığın hiçbir şey uygulanmaz.'] : []), ...satir,
+      ...(mac.length && acik.length - mac.length > 1 ? ['', `"Hepsini onayla" ${mac.map(no).join(', ')} numarayı kapsamaz: yalnız bilgisayardan onaylanır.`] : []),
+      ...(fazla > 0 ? ['', `${fazla} eski öneri daha var; bunlara karar verince /retro yaz.`] : []),
+    ].join('\n').trim(),
+  };
+}
+
+// Rows of buttons: one per undecided proposal, then "approve all" when it would do more than a single one.
+export function retroDugmeler(maddeler: { ad: string; x?: Bekleyen }[]): { text: string; data: string }[][] {
+  const telefonda = maddeler.filter((m) => m.x && !m.x.karar && !YALNIZ_MAC.includes(m.x.tur));
+  return [
+    ...maddeler.flatMap((m, i) => (!m.x || m.x.karar ? [] : [[
+      ...(telefonda.includes(m) ? [{ text: `✅ ${i + 1} Onayla`, data: `R:${m.ad}:ok` }, { text: `❌ ${i + 1} Reddet`, data: `R:${m.ad}:no` }] : []),
+      { text: `🔎 ${i + 1} Ayrıntı`, data: `R:${m.ad}:ay` },
+    ]])),
+    ...(telefonda.length > 1 ? [[{ text: `✅ Hepsini onayla (${telefonda.length})`, data: 'R:hepsi' }]] : []),
+  ];
 }

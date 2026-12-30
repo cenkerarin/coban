@@ -1,0 +1,331 @@
+// The automatic weekly review (config retro.oto): once a week whatever restarts, missed weeks, a busy orchestrator, time
+// zones, as part of the night shift or alone; and the phone's one morning message. Time is always injected.
+import { test, after } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { until } from './helpers.ts';
+import type { Config, RetroGun, TelegramUser } from '../src/config.ts';
+import type { RetroDurum } from '../src/retro.ts';
+
+const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-roto-'));
+const RD = process.env.COBAN_RETRO_DIR = path.join(DIR, 'retro');
+process.env.COBAN_GECE = path.join(DIR, 'gece.json');
+process.env.COBAN_OLAY_DIR = path.join(DIR, 'olay');
+process.env.COBAN_ORKESTRA_NOTLARI = path.join(DIR, 'notlar.md');
+process.env.COBAN_CONFIG = path.join(DIR, 'config.json');
+const R = await import('../src/retro.ts');
+const { retroOto, retroUyarilari, sabahAyar } = await import('../src/config.ts');
+const { appendOlay, newIs } = await import('../src/olay.ts');
+const { Hub } = await import('../src/hub.ts');
+const { Bridge, phoneAllowed } = await import('../src/telegram.ts');
+const { TgApi } = await import('../src/telegram-api.ts');
+const { runDoctor } = await import('../src/doctor.ts');
+
+const DK = 60_000, SAAT = 60 * DK, GUN = 24 * SAAT;
+const TZ = 'Europe/Istanbul', A = { saat: '02:00', tz: TZ };
+const ist = (gun: string, saat: string) => Date.parse(`${gun}T${saat}:00+03:00`);
+const temizle = () => { for (const f of fs.readdirSync(DIR)) fs.rmSync(path.join(DIR, f), { recursive: true, force: true }); };
+// 2026-12-27 is a Sunday (the last day of 2026-W52).
+
+const yurut = (gun: RetroGun | 'hatali' = 'paz', a = A) => {
+  const y = { st: { v: 1 } as RetroDurum, gun, git(ts: number, bekle?: string) { const r = R.retroAdim(y.st, y.gun, a, ts, bekle); y.st = JSON.parse(JSON.stringify(r.st)); return r.hafta; } };
+  return y;
+};
+
+test('haftada bir kez, o günün gecesinde; pazar gecesi biten haftayı, öbür günler son tam haftayı değerlendirir', () => {
+  for (const [gun, ilk, ilkHafta] of [['paz', ist('2026-12-28', '02:00'), '2026-W52'], ['cum', ist('2026-12-26', '02:00'), '2026-W51'], ['pzt', ist('2026-12-22', '02:00'), '2026-W51']] as const) {
+    const y = yurut(gun), oldu: [number, string][] = [];
+    for (let t = ist('2026-12-21', '12:00'); t < ist('2027-01-11', '12:00'); t += 10 * DK) { const h = y.git(t); if (h) oldu.push([t, h]); }
+    const bekle = [0, 1, 2].map((i) => [ilk + i * 7 * GUN, R.haftaOf(R.haftaAralik(ilkHafta).from + i * 7 * GUN)]).filter(([t]) => (t as number) < ist('2027-01-11', '12:00'));
+    assert.deepEqual(oldu, bekle, gun);
+  }
+});
+
+test('saat dilimi: gece yerel takvime göre; UTC\'de hâlâ pazar ya da çoktan pazartesi olması haftayı kaydırmaz', () => {
+  assert.deepEqual(R.retroGecesi('paz', A, ist('2026-12-28', '02:00')), { an: Date.parse('2026-12-27T23:00:00Z'), hafta: '2026-W52' });
+  const la = { saat: '02:00', tz: 'America/Los_Angeles' };
+  assert.deepEqual(R.retroGecesi('paz', la, Date.parse('2026-12-28T10:00:00Z')), { an: Date.parse('2026-12-28T10:00:00Z'), hafta: '2026-W52' });
+  assert.equal(R.retroGecesi('paz', la, Date.parse('2026-12-28T09:59:00Z')).hafta, '2026-W51');
+  assert.deepEqual(R.retroGecesi('paz', { saat: '23:30', tz: TZ }, ist('2026-12-27', '23:30')), { an: ist('2026-12-27', '23:30'), hafta: '2026-W52' });
+  assert.equal(R.retroGecesi('pzt', { saat: '02:00', tz: 'Pacific/Auckland' }, Date.parse('2026-12-28T13:00:00Z')).hafta, '2026-W52');
+});
+
+test('kaçan hafta sonradan yapılır (birkaçından yalnız sonuncusu); meşgulken bekler; yeni açılan ayar geçmişi çalıştırmaz', () => {
+  const kur = () => { const y = yurut(); y.git(ist('2026-12-26', '12:00')); return y; };
+  const kapali = kur();
+  assert.equal(kapali.git(ist('2026-12-30', '11:00')), '2026-W52');
+  assert.equal(kapali.git(ist('2026-12-30', '11:01')), undefined);
+  assert.equal(kapali.git(ist('2027-01-04', '02:00')), '2026-W53', 'sonraki hafta etkilenmez');
+  assert.equal(kur().git(ist('2027-01-13', '11:00')), '2027-W01');
+  const mesgul = kur();
+  for (let t = ist('2026-12-28', '02:00'); t < ist('2026-12-29', '15:00'); t += SAAT) assert.equal(mesgul.git(t, 'meşgul'), undefined);
+  assert.equal(mesgul.git(ist('2026-12-29', '15:00')), '2026-W52');
+
+  const yeni = yurut();
+  assert.equal(yeni.git(ist('2026-12-28', '10:00')), undefined);
+  assert.equal(yeni.git(ist('2027-01-03', '12:00')), undefined);
+  assert.equal(yeni.git(ist('2027-01-04', '02:00')), '2026-W53');
+  const elle = kur(); elle.st.hafta = '2026-W52';
+  assert.equal(elle.git(ist('2026-12-28', '02:00')), undefined, 'elle yapılan hafta ayrıca çalışmaz');
+  const hatali = kur(); hatali.gun = 'hatali';
+  assert.equal(hatali.git(ist('2026-12-28', '02:00')), undefined);
+  hatali.gun = 'paz';
+  assert.equal(hatali.git(ist('2026-12-28', '08:00')), '2026-W52', 'config düzelince kaldığı yerden');
+  const kaldir = kur(); kaldir.gun = undefined as any; kaldir.git(ist('2026-12-27', '12:00')); kaldir.gun = 'paz';
+  assert.equal(kaldir.git(ist('2026-12-28', '08:00')), undefined, 'kaldırılıp geç eklenen ayar geçmişi çalıştırmaz');
+});
+
+test('ayar: oto + gun; eksik ya da hatalı olan başlatmaz ve söylenir; sabah saati vardiya kapalıyken de okunur', async () => {
+  const c = (retro: unknown, gece?: unknown) => ({ profiles: [], retro, gece }) as unknown as Config;
+  assert.equal(retroOto(c(undefined)), undefined);
+  assert.equal(retroOto(c({ gun: 'paz' })), undefined);
+  assert.equal(retroOto(c({ oto: false, gun: 'paz' })), undefined);
+  assert.equal(retroOto(c({ oto: true, gun: 'paz' })), 'paz');
+  for (const x of [{ oto: true }, { oto: true, gun: 'pazar' }, { oto: 'evet', gun: 'paz' }, null, 'x']) { assert.equal(retroOto(c(x)), 'hatali'); assert.equal(retroUyarilari(c(x)).length, 1, JSON.stringify(x)); }
+  assert.deepEqual(sabahAyar(c({})), { sabah: '09:00' });
+  assert.deepEqual(sabahAyar(c({}, { sabah: '07:30', tz: TZ })), { sabah: '07:30', tz: TZ });
+  assert.deepEqual(sabahAyar(c({}, { sabah: '7', tz: 'Mars/Bir' })), { sabah: '09:00' });
+  const doktor = async (retro: unknown) => { const f = path.join(DIR, 'd.json'); fs.writeFileSync(f, JSON.stringify({ orchestrator: 'a', profiles: [{ id: 'a', title: 'A', cmd: 'sh' }], retro })); return (await runDoctor({ configPath: f, sock: path.join(DIR, 'yok') })).find((x) => x.name === 'haftalık retro')?.status; };
+  assert.deepEqual([await doktor({ gun: 'paz' }), await doktor({ oto: true, gun: 'paz' }), await doktor({ oto: true })], [undefined, 'ok', 'fail']);
+});
+
+// ── hub ──
+const prof = (id: string) => ({ id, title: id, cmd: 'sh -c "sleep 60"', promptArg: '' });
+const USERS: TelegramUser[] = [{ ad: 'ayse', chatId: 1, rol: 'kurucu' }, { ad: 'ali', chatId: 2 }];
+const mk = (x: Partial<Config> = {}): Config => ({ orchestrator: 'o', profiles: [prof('o'), prof('x')], gece: { tz: TZ } as any, retro: { oto: true, gun: 'paz' }, telegram: { users: USERS }, rules: [], ...x });
+type H = InstanceType<typeof Hub>;
+const hubs: H[] = [];
+after(() => { for (const h of hubs) h.shutdown(); });
+const saatli = (cfg: Config, ts: number) => { const s = { ts }; const h = new Hub(cfg); h.notifier = () => {}; h.now = () => s.ts; hubs.push(h); h.startGece(); return { h, s, at: (t: number) => { s.ts = t; h.geceTik(); } }; };
+const ork = (h: H, s = 'idle') => { const a = h.spawn({ profile: 'o', role: 'orchestrator' }); a.tick = () => {}; (a as any).setStatus(s); return a as any; };
+const orkaGiden = (h: H) => h.log.filter((m) => m.from === 'coban' && m.to === h.orchestratorId).map((m) => m.text);
+const VARDIYA = { gece: { saat: '02:00', tz: TZ } };
+
+test('hub, vardiya kapalı: orkestratöre bir kez yazar; durum önce diske; yeniden başlayan hub tekrarlamaz', () => {
+  temizle();
+  const { h, at } = saatli(mk(), ist('2026-12-27', '12:00'));
+  ork(h);
+  at(ist('2026-12-28', '01:59'));
+  assert.equal(orkaGiden(h).length, 0);
+  at(ist('2026-12-28', '02:00')); at(ist('2026-12-28', '02:01'));
+  assert.equal(orkaGiden(h).length, 1);
+  assert.match(orkaGiden(h)[0], /^\[coban retro · 2026-W52\][\s\S]*"ozet"[\s\S]*sade Türkçe/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(RD, 'oto.json'), 'utf8')).hafta, '2026-W52');
+  const iki = saatli(mk(), ist('2026-12-28', '02:05'));
+  ork(iki.h); iki.at(ist('2026-12-28', '03:00')); iki.at(ist('2026-12-29', '02:00'));
+  assert.equal(orkaGiden(iki.h).length, 0);
+});
+
+test('hub: meşgul ya da limitteki orkestratörü bekler, boşalınca durum değişikliğiyle başlar; durum yazılamazsa göndermez', async () => {
+  temizle();
+  const { h, s, at } = saatli(mk(), ist('2026-12-27', '12:00')), a = ork(h, 'limited');
+  at(ist('2026-12-28', '02:00')); a.setStatus('working'); at(ist('2026-12-28', '05:00'));
+  assert.equal(orkaGiden(h).length, 0);
+  s.ts = ist('2026-12-28', '05:01'); a.setStatus('idle');
+  await until(() => orkaGiden(h).length === 1, 1000, 5);
+
+  temizle();
+  const b = saatli(mk(), ist('2026-12-27', '12:00'));
+  ork(b.h);
+  fs.rmSync(RD, { recursive: true }); fs.writeFileSync(RD, '');   // a file where the directory should be
+  b.at(ist('2026-12-28', '02:00')); b.at(ist('2026-12-28', '02:01'));
+  assert.equal(orkaGiden(b.h).length, 0);
+  assert.equal(b.h.log.filter((m) => /başlatılamadı/.test(m.text)).length, 1);
+  fs.rmSync(RD);
+  b.at(ist('2026-12-28', '02:11'));
+  assert.equal(orkaGiden(b.h).length, 1);
+});
+
+test('hub, vardiya açık: tek mesajda vardiyanın parçası; öbür geceler yok; vardiya atlanırsa sonradan tek başına', () => {
+  temizle();
+  const { h, at } = saatli(mk(VARDIYA), ist('2026-12-26', '12:00')), a = ork(h);
+  at(ist('2026-12-27', '02:00')); a.setStatus('idle');
+  assert.equal(orkaGiden(h).length, 1); assert.doesNotMatch(orkaGiden(h)[0], /coban retro/);
+  at(ist('2026-12-27', '09:00')); a.setStatus('idle');
+  at(ist('2026-12-28', '02:00')); a.setStatus('idle'); at(ist('2026-12-28', '02:10'));
+  assert.equal(orkaGiden(h).length, 3);
+  assert.match(orkaGiden(h)[2], /^\[coban gece · 2026-12-28 02:00\][\s\S]*\n\[coban retro · 2026-W52\]/);
+
+  temizle();
+  const b = saatli(mk(VARDIYA), ist('2026-12-27', '12:00')), c = ork(b.h, 'working');
+  b.at(ist('2026-12-28', '02:00')); b.at(ist('2026-12-28', '04:30'));
+  c.setStatus('idle'); b.at(ist('2026-12-28', '04:31'));
+  assert.equal(orkaGiden(b.h).length, 1); assert.match(orkaGiden(b.h)[0], /^\[coban retro · 2026-W52\]/);
+});
+
+test('hub: oto yoksa hiçbir şey başlamaz, dosya yazılmaz, telefona bugünkü gibi hemen gider', () => {
+  temizle();
+  const { h, at } = saatli(mk({ retro: { gun: 'paz' } }), ist('2026-12-27', '12:00'));
+  ork(h);
+  for (let t = ist('2026-12-28', '01:00'); t < ist('2026-12-29', '12:00'); t += SAAT) at(t);
+  assert.equal(orkaGiden(h).length, 0);
+  assert.ok(!fs.existsSync(RD));
+  assert.equal(h.retroTelefonAni({ hafta: '2026-W52', ts: 5 }), undefined);
+});
+
+test('hub: kendi orkestratörü olan kişinin işi özete girmez, sahibi yazılmamış olayı da', () => {
+  temizle();
+  const { h, at } = saatli(mk({ telegram: { users: [USERS[0], { ad: 'kisi', chatId: 3, orchestrator: 'x' }] } }), ist('2026-12-27', '12:00'));
+  const ts = ist('2026-12-24', '12:00'), onun = newIs(), ortak = newIs();
+  for (const [is, ek] of [[onun, { sahip: 'kisi' }], [ortak, {}]] as const) {
+    appendOlay({ t: 'gorev.basladi', is, id: 'w', ts, gorev: is === onun ? 'gizli iş' : 'ortak iş', ...ek }, { cfg: h.cfg });
+    appendOlay({ t: 'gorev.bitti', is, id: 'w', ts: ts + 1000, sonuc: 'coktu' }, { cfg: h.cfg });
+  }
+  ork(h); at(ist('2026-12-28', '02:00'));
+  const t = orkaGiden(h).find((x) => /coban retro/.test(x))!;
+  assert.ok(t.includes(ortak)); assert.ok(!t.includes(onun)); assert.doesNotMatch(t, /gizli iş/);
+  assert.match(t, /"toplam":1/);
+});
+
+// ── phone ──
+const O1 = { tur: 'talimat', baslik: 'Test öncesi derle', gerekce: 'teknik gerekçe', icerik: 'npm run build && npm test', kanit: [newIs(), newIs(), newIs()], ozet: 'İşçiler testten önce projeyi derleyecek. Derlenmeyen kod yüzünden işler geri dönüyordu.' };
+const O2 = { tur: 'kural', baslik: 'ls serbest', gerekce: 'elle soruluyor', icerik: 'Bash command · .* · ls', kanit: [newIs()], ozet: 'Klasör listelemek için artık izin sorulmayacak. Bu soru her gün elle geçiliyordu.' };
+const O3 = { tur: 'skill', ad: 'surum', baslik: 'Sürüm adımları', gerekce: 'Her sürümde aynı adımlar unutuluyor.', icerik: 'ham skill metni', kanit: [] };
+const telefon = (h: H, s: { ts: number }) => {
+  const sent: { chat: number; text: string; b?: any[][]; id: number }[] = [], edits: { chat: number; id: number; text: string; b?: any[][] }[] = [], pop: string[] = [];
+  let n = 100; const hata = new Set<number>();
+  const br = new Bridge(h as any, { users: h.cfg.telegram!.users!, notifyDelay: 0 }, {
+    send: async (chat: number, text: string, b: any) => { if (hata.has(chat)) throw new Error('ağ'); sent.push({ chat, text, b, id: ++n }); return n; },
+    edit: async (chat: number, id: number, text: string, _c: boolean, _h: boolean, b: any) => { edits.push({ chat, id, text, b }); },
+    answer: async (_: string, t: string) => { pop.push(t); }, getUpdates: async () => [],
+  } as any, () => s.ts);
+  br.attach();
+  const up = (chat: number, x: object) => br.onUpdate({ id: ++n, chatId: chat, fromId: chat, chatType: 'private', ...x } as any);
+  return { br, sent, edits, pop, hata, liste: () => sent.filter((x) => /Haftalık değerlendirme/.test(x.text)), yaz: (chat: number, text: string) => up(chat, { text }),
+    bas: async (chat: number, id: number, data: string) => { await up(chat, { callback: { id: 'c', data, messageId: id } }); await (br as any).retroSira; return pop.at(-1)!; },
+    kick: async () => { h.emit('change'); await br.flush(); } };
+};
+const veri = (b?: any[][]) => (b ?? []).map((r) => r.map((x) => x.data));
+const gece = (h: H, s: { ts: number }, oneriler: object[], ts = ist('2026-12-28', '03:00')) => { s.ts = ts; R.retroOner(oneriler, { hafta: '2026-W52', now: ts }); (h as any).retroB = undefined; h.emit('retro', { kind: 'oner', hafta: '2026-W52' }); };
+
+test('telefon: gece hiçbir şey gelmez, sabah yöneticiye tek mesaj; yeniden başlayınca tekrarlanmaz', async () => {
+  temizle();
+  const { h, s } = saatli(mk(), ist('2026-12-28', '02:00')), t = telefon(h, s);
+  gece(h, s, [O1, O2, O3]);
+  await t.kick(); s.ts = ist('2026-12-28', '08:59'); await t.kick();
+  assert.equal(t.sent.length, 0);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick(); await t.kick();
+  assert.deepEqual(t.sent.map((x) => x.chat), [1], 'tek mesaj, yalnız yönetici');
+  const m = t.sent[0];
+  assert.equal(m.text.replace(/<\/?b>/g, ''), [
+    '🔁 Haftalık değerlendirme: 3 öneri kararını bekliyor', 'Onaylamadığın hiçbir şey uygulanmaz.', '',
+    `1. ${O1.ozet}`, '   orkestratöre kalıcı not · 3 işte görüldü', '',
+    `2. ${O2.ozet}`, '   izin kuralı · 1 işte görüldü', "   🖥 Yalnız bilgisayardan: agent'lara sormadan komut çalıştırma izni verir. coban retro karar 2 evet|hayir --hafta 2026-W52", '',
+    '3. Sürüm adımları', '   Neden: Her sürümde aynı adımlar unutuluyor.', '   yeni beceri dosyası · iş sayısı belirtilmemiş', '',
+    '"Hepsini onayla" 2 numarayı kapsamaz: yalnız bilgisayardan onaylanır.'].join('\n'));
+  assert.deepEqual(veri(m.b), [['R:2026-W52:1:ok', 'R:2026-W52:1:no', 'R:2026-W52:1:ay'], ['R:2026-W52:2:ay'], ['R:2026-W52:3:ok', 'R:2026-W52:3:no', 'R:2026-W52:3:ay'], ['R:hepsi']]);
+  t.br.detach();
+  const t2 = telefon(h, s);   // restarted
+  s.ts = ist('2026-12-29', '09:00'); await t2.kick();
+  assert.equal(t2.sent.length, 0);
+  await t2.bas(1, m.id, 'R:2026-W52:1:ok');   // the old message still works and is rewritten
+  assert.equal(R.retroOku('2026-W52')!.oneriler[0].karar, 'evet');
+  assert.deepEqual([t2.edits.length, t2.edits[0].id], [1, m.id]);
+  assert.match(t2.edits[0].text, /2 öneri kararını bekliyor[\s\S]*1\. ✅ [\s\S]*Onaylandı \(ayse\)/);
+  assert.deepEqual(veri(t2.edits[0].b), [['R:2026-W52:2:ay'], ['R:2026-W52:3:ok', 'R:2026-W52:3:no', 'R:2026-W52:3:ay']]);
+});
+
+test('telefon: ayrıntı, reddet, hepsini onayla (izin kuralı hariç); bilgisayardaki karar aynı mesajı günceller', async () => {
+  temizle();
+  const { h, s } = saatli(mk(), ist('2026-12-28', '02:00')), t = telefon(h, s), k = (n: number) => R.retroOku('2026-W52')!.oneriler.find((x) => x.n === n)!.karar;
+  gece(h, s, [O1, O2, O3, { ...O1, baslik: 'dördüncü', ozet: 'Dördüncü öneri.' }]);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick();
+  const id = t.sent[0].id;
+  await t.bas(1, id, 'R:2026-W52:2:ay');
+  assert.match(t.sent.at(-1)!.text, /Bash command · \.\* · ls/); assert.equal(t.sent.at(-1)!.b, undefined);
+  assert.match(await t.bas(1, id, 'R:2026-W52:2:ok'), /yalnız bilgisayardan/);
+  await t.bas(1, id, 'R:2026-W52:4:no');
+  assert.equal(k(4), 'hayir'); assert.match(t.edits.at(-1)!.text, /4\. ❌ Dördüncü öneri\.\n +Reddedildi \(ayse\)/);
+  assert.equal(await t.bas(1, id, 'R:hepsi'), '✅ 2 öneri onaylandı');
+  assert.deepEqual([k(1), k(2), k(3), k(4)], ['evet', undefined, 'evet', 'hayir']);
+  assert.deepEqual(h.cfg.rules, []);
+  assert.deepEqual(veri(t.edits.at(-1)!.b), [['R:2026-W52:2:ay']]);
+  assert.match(await t.bas(1, id, 'R:2026-W52:1:ok'), /artık geçerli değil/);
+  await h.handle('user', 'retro_karar', { n: 2, karar: 'hayir' });
+  await (t.br as any).retroSira;
+  assert.match(t.edits.at(-1)!.text, /hepsi karara bağlandı[\s\S]*Reddedildi \(bilgisayardan\)/);
+  assert.equal(t.edits.at(-1)!.b!.length, 0);
+  assert.equal(t.liste().length, 1);
+});
+
+test('telefon: yönetici olmayan ne listeyi ne kararı alır; hub da reddeder; işçi ve orkestratör çağıramaz', async () => {
+  temizle();
+  const { h, s } = saatli(mk(), ist('2026-12-28', '02:00')), t = telefon(h, s);
+  gece(h, s, [O1, O3]);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick();
+  const id = t.sent[0].id;
+  for (const x of ['/retro', '/retro simdi']) { await t.yaz(2, x); assert.match(t.sent.at(-1)!.text, /yalnız yöneticinin/); }
+  for (const d of ['R:hepsi', 'R:2026-W52:1:ok', 'R:2026-W52:1:ay', 'r:2026-W52:1:ok']) assert.match(await t.bas(2, id, d), /yalnız yöneticinin/, d);
+  await t.yaz(2, '/onaylar'); assert.match(t.sent.at(-1)!.text, /bekleyen onay yok/);
+  await assert.rejects(h.telefon('ali', 'retro_karar', { hafta: '2026-W52', n: 1, karar: 'evet' }), /yalnız yöneticinin/);
+  await assert.rejects(h.telefon('ali', 'retro_simdi', {}), /yalnız yöneticinin/);
+  const a = ork(h);
+  for (const kim of ['anon', a.id, 'w1']) await assert.rejects(h.handle(kim, 'retro_simdi', {}), /yalnız kullanıcıdan/);
+  assert.ok(!phoneAllowed('retro_baslat', {}));
+  assert.equal(h.retroBekleyen().length, 2);
+  assert.match(await t.bas(1, id + 999, 'R:hepsi'), /güncel liste için \/retro/, 'bilinmeyen mesajdaki düğme');
+  assert.equal(h.retroBekleyen().length, 2);
+});
+
+test('telefon: /retro listeyi yeniden gönderir ve iki kopya da güncellenir; gönderilemeyen kişiye sonra yeniden denenir', async () => {
+  temizle();
+  const { h, s } = saatli(mk({ telegram: { users: USERS.map((u) => ({ ...u, rol: 'kurucu' })) } }), ist('2026-12-28', '02:00')), t = telefon(h, s);
+  await t.yaz(1, '/retro'); assert.match(t.sent.at(-1)!.text, /bekleyen öneri yok/);
+  gece(h, s, [O1, O3]);
+  await t.yaz(1, '/retro');
+  assert.equal(t.liste().length, 1);
+  t.hata.add(2);
+  s.ts = ist('2026-12-28', '09:00'); await t.kick();
+  assert.equal(t.liste().length, 1, 'gece kendisi isteyene sabah ikinci kez gitmez');
+  t.hata.clear(); await t.kick(); assert.equal(t.liste().length, 1);
+  s.ts += 61_000; await t.kick(); await t.kick();
+  assert.deepEqual(t.liste().map((x) => x.chat), [1, 2]);
+  await t.yaz(1, '/retro');
+  await t.bas(1, t.liste()[0].id, 'R:2026-W52:1:ok');
+  assert.deepEqual(new Set(t.edits.map((e) => e.id)), new Set(t.liste().map((x) => x.id)));
+  gece(h, s, [{ ...O1, ozet: 'Yenisi.' }], ist('2026-12-28', '20:00'));   // the undecided one is replaced
+  await (t.br as any).retroSira;
+  assert.match(t.edits.at(-1)!.text, /2\. ⏹ artık geçerli değil/);
+});
+
+test('telefon: /retro simdi başlatır, çift basış reddedilir, önerileri sabahı beklemez ve o hafta ayrıca çalışmaz; kapalıysa söyler', async () => {
+  temizle();
+  const { h, s, at } = saatli(mk(), ist('2026-12-28', '12:00')), t = telefon(h, s);
+  await t.yaz(1, '/retro simdi'); assert.match(t.sent.at(-1)!.text, /başlatılmadı: orkestratör kapalı/);
+  const a = ork(h);
+  await t.yaz(1, '/retro şimdi'); assert.match(t.sent.at(-1)!.text, /başladı \(2026-W52\)/);
+  assert.match(orkaGiden(h)[0], /^\[coban retro · 2026-W52\]/);
+  await t.yaz(1, '/retro simdi'); assert.match(t.sent.at(-1)!.text, /az önce/);
+  await t.yaz(1, '/retro yarın'); assert.match(t.sent.at(-1)!.text, /kullanım/);
+  gece(h, s, [O1], ist('2026-12-28', '12:20'));
+  await t.kick();
+  assert.equal(t.liste().length, 1);
+  a.setStatus('idle'); at(ist('2026-12-29', '02:00'));
+  assert.equal(orkaGiden(h).length, 1);
+});
+
+test('eski öneri dosyası (ozet yok) okunur; ozet denetlenir; çok öneri tek mesaja sığar', async () => {
+  temizle(); fs.mkdirSync(RD, { recursive: true });
+  const { kanit: _k, ...eski } = O3;
+  fs.writeFileSync(path.join(RD, '2026-W50.json'), JSON.stringify({ v: 1, hafta: '2026-W50', oneriler: [{ ...eski, n: 1, ts: 5 }] }));
+  const [b] = R.bekleyenler();
+  assert.match(R.retroListe([{ ad: 'x', x: b }]).body, /1\. Sürüm adımları\n {3}Neden: Her sürümde[^\n]*\n[^\n]*iş sayısı belirtilmemiş/);
+  assert.equal(R.oneriTek({ ...O1 }).ozet, O1.ozet); assert.equal(R.oneriTek(eski).ozet, undefined);
+  assert.throws(() => R.oneriTek({ ...O1, ozet: 'x'.repeat(R.OZET_MAX + 1) }), /"ozet" en fazla/);
+  assert.throws(() => R.oneriTek({ ...O1, ozet: 5 }), /"ozet"/);
+  const uzun = (i: number) => ({ ...O2, baslik: `b${i}`, ozet: `${i} ` + 'ş<&'.repeat(130) });
+  for (const w of ['2026-W51', '2026-W52']) R.retroOner([1, 2, 3, 4, 5].map(uzun), { hafta: w, now: 5 });
+  const { h, s } = saatli(mk(), ist('2026-12-28', '09:00')), t = telefon(h, s);
+  await t.kick(); await t.kick();
+  assert.equal(t.sent.length, 1);
+  assert.match(t.sent[0].text, /eski öneri daha var/);
+  assert.ok(veri(t.sent[0].b).flat().includes('R:2026-W52:5:ay'), 'en yeniler gösterilir');
+});
+
+test('TgApi.edit: düğmeler verilirse yenileri, verilmezse hiçbiri', async () => {
+  const g: any[] = [], api = new TgApi('1:abcdefghij', (async (_u: string, o: any) => { g.push(JSON.parse(o.body)); return { ok: true, json: async () => ({ ok: true, result: {} }) }; }) as any);
+  await api.edit(1, 2, 'x', true, true, [[{ text: 'a', data: 'b' }]]); await api.edit(1, 2, 'x', true, true, []);
+  assert.deepEqual(g.map((x) => x.reply_markup.inline_keyboard), [[[{ text: 'a', callback_data: 'b' }]], []]);
+});

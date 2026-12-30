@@ -87,7 +87,8 @@ Agent'ların içinden (veya başka bir terminalden):
   coban retro [--hafta 2026-W52] [--sahip ad]
                                       (yalnız kullanıcı) haftalık özet (varsayılan geçen hafta; önce son 14 günü yerel git'te tarar)
                                       orkestratöre öneri talimatıyla gider; görev metinleri özete girmez
-  coban retro oner <dosya.json | -> [--hafta h]   (orkestratör) en fazla 5 öneri: [{tur,baslik,gerekce,icerik,kanit}]
+                                      kendiliğinden: config "retro": { "oto": true, "gun": "paz" } (haftada bir, o günün gecesi)
+  coban retro oner <dosya.json | -> [--hafta h]   (orkestratör) en fazla 5 öneri: [{tur,baslik,ozet,gerekce,icerik,kanit}]
   coban retro liste [--hafta h]       bekleyen (ya da o haftanın) öneriler
   coban retro karar <n> evet|hayir [--hafta h] [--icerik "<düzenlenmiş>"]
                                       (yalnız kullanıcı) öneriyi uygula / reddet: kural → rules (yalnız Mac), talimat →

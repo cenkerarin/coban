@@ -153,9 +153,10 @@ export function orkCwd(cfg: Config, u: TelegramUser): string {
 // maske: extra regex sources masked in task texts (a project's own personal-data patterns). haric: owners whose task
 // text is never written (counts still are). saklamaAy: month files older than this are deleted (default 12, 0 = never).
 export type OlayConfig = { kapali?: boolean; gorevMetni?: 'kirp' | 'tam' | 'yok'; maske?: string[]; haric?: string[]; saklamaAy?: number };
-// retro.gun: weekday the hub reminds about `coban retro` (never runs it); absent = no reminder. skillDizini: where
-// approved skill proposals are written (absent = they stay under STATE_DIR/retro, K7).
-export type RetroConfig = { gun?: RetroGun; skillDizini?: string };
+// oto: true + gun: in the night that begins on that weekday the hub starts the weekly review itself (src/retro.ts
+// retroAdim); without oto it is only started by hand. skillDizini: where approved skill proposals are written (absent =
+// they stay under STATE_DIR/retro, K7).
+export type RetroConfig = { oto?: boolean; gun?: RetroGun; skillDizini?: string };
 export const RETRO_GUNLER = ['pzt', 'sal', 'car', 'per', 'cum', 'cmt', 'paz'] as const;
 export type RetroGun = (typeof RETRO_GUNLER)[number];
 export const OLAY_SAKLA_AY = 12;
@@ -191,7 +192,7 @@ export function retroAyar(cfg?: Config): { gun?: RetroGun; skillDizini?: string 
 // Problems in the olay / retro settings, one line each (like gatePolicyWarnings).
 export function olayUyarilari(cfg: Config): string[] {
   const out: string[] = [];
-  const o = cfg?.olay as unknown, r = cfg?.retro as unknown;
+  const o = cfg?.olay as unknown;
   if (o !== undefined && (o === null || typeof o !== 'object' || Array.isArray(o))) out.push('olay: nesne olmalı; varsayılanlar kullanılıyor');
   else if (o) {
     const x = o as Record<string, unknown>;
@@ -203,13 +204,29 @@ export function olayUyarilari(cfg: Config): string[] {
     else for (const h of (x.haric as unknown[] | undefined) ?? []) if (typeof h !== 'string' || !TG_AD_RE.test(h)) out.push(`olay.haric: geçersiz ad ${JSON.stringify(h)} yok sayıldı`);
     if (x.saklamaAy !== undefined && !(Number.isSafeInteger(x.saklamaAy) && (x.saklamaAy as number) >= 0)) out.push(`olay.saklamaAy: 0 ya da pozitif tam sayı olmalı; ${OLAY_SAKLA_AY} kullanılıyor`);
   }
+  return [...out, ...retroUyarilari(cfg)];
+}
+
+export function retroUyarilari(cfg?: Config): string[] {
+  const out: string[] = [], r = cfg?.retro as unknown;
   if (r !== undefined && (r === null || typeof r !== 'object' || Array.isArray(r))) out.push('retro: nesne olmalı');
   else if (r) {
     const x = r as Record<string, unknown>;
     if (x.gun !== undefined && !RETRO_GUNLER.includes(x.gun as any)) out.push(`retro.gun: ${JSON.stringify(x.gun)} geçersiz (${RETRO_GUNLER.join('|')})`);
+    if (x.oto !== undefined && typeof x.oto !== 'boolean') out.push('retro.oto: true/false olmalı; retro kendiliğinden başlamaz');
+    else if (x.oto === true && x.gun === undefined) out.push(`retro.oto: retro.gun da gerekli (${RETRO_GUNLER.join('|')}); retro kendiliğinden başlamaz`);
     if (x.skillDizini !== undefined && !(typeof x.skillDizini === 'string' && path.isAbsolute(expand(x.skillDizini)))) out.push('retro.skillDizini: mutlak yol (ya da ~/…) olmalı; yok sayıldı');
   }
   return out;
+}
+
+// The weekday of the automatic review; undefined = not asked for; 'hatali' = asked for, but no usable day.
+export function retroOto(cfg?: Config): RetroGun | 'hatali' | undefined {
+  const r = cfg?.retro as Record<string, unknown> | null | undefined;
+  if (r === undefined) return undefined;
+  if (r === null || typeof r !== 'object' || Array.isArray(r)) return 'hatali';
+  if (r.oto === undefined || r.oto === false) return undefined;
+  return r.oto === true ? retroAyar(cfg).gun ?? 'hatali' : 'hatali';
 }
 
 // Night shift (src/gece.ts). saat: when the main orchestrator is asked, every night; sabah: when it is asked for the
@@ -249,6 +266,11 @@ function geceOku(cfg?: Config): { ayar?: GeceAyar; sorun: string[] } {
   return { ...(ayar ? { ayar } : {}), sorun };
 }
 export const geceAyar = (cfg?: Config): GeceAyar | undefined => geceOku(cfg).ayar;
+// The morning hour and zone, also when the shift itself is off or not set up (the weekly review's message goes out then).
+export function sabahAyar(cfg?: Config): { sabah: string; tz?: string } {
+  const g = (cfg?.gece && typeof cfg.gece === 'object' ? cfg.gece : {}) as Record<string, unknown>;
+  return { sabah: saatOk(g.sabah) ? g.sabah : GECE_SABAH, ...(tzOk(g.tz) ? { tz: g.tz } : {}) };
+}
 export const geceUyarilari = (cfg: Config): string[] => geceOku(cfg).sorun;
 
 // telegram.source: updates come from an external command instead of getUpdates (src/update-source.ts). cmd: argv,
