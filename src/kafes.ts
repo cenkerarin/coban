@@ -1,123 +1,208 @@
-// The cage of `coban eval oynat`: runs a command that may write only under one directory (`kok`) and cannot read the
-// user's home, temp directories or the real repos. The OS enforces it, so an absolute path in an old task text, or a
-// `git push /path/to/repo`, fails instead of reaching the real files. Linux: Landlock (through python3, nothing to
-// install, no root); macOS: sandbox-exec. Neither available: null, and the caller refuses to run. The network stays open.
-import { execFileSync } from 'node:child_process';
+// The cage of `coban eval oynat`. Linux only, no root and no user namespace needed: a small supervisor in python3
+// starts the command under Landlock (files, TCP ports, signals) and a seccomp filter (sockets), and does not return
+// before every process the command left behind is dead. What is reachable is a list of what is allowed:
+//   files    write: one directory; read: that directory, the system's programs and libraries, named toolchains
+//   sockets  TCP to one local port only (the replayer's own proxy, src/vekil.ts). No Unix sockets (systemd --user,
+//            D-Bus, docker, ssh-agent, coban itself), no UDP, no MPTCP, no io_uring (it opens sockets past seccomp)
+//   signals  none to a process outside
+// Not covered, because Landlock has no rule for it: chmod/chown/utime on a path outside (by name, never its content),
+// whether a path exists, and the command lines of other processes in /proc.
+// Any other system: unsupported, and the caller refuses to run. There is no way to run without the cage.
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
 export type Kafes = {
-  kok: string;        // the only writable directory (besides /dev)
-  kesin: string[];    // never readable: the real repos, coban's own state, the eval set
-  ac: string[];       // readable although under the home directory: toolchains
+  kok: string;     // the only writable directory
+  oku: string[];   // more readable paths: toolchains, the worker's own script
+  port: number;    // the only TCP port that can be connected to
 };
 
-const gercek = (p: string) => { try { return fs.realpathSync(p); } catch { return path.resolve(p); } };
-export const altinda = (p: string, ust: string) => p === ust || p.startsWith(ust === '/' ? '/' : ust + path.sep);
+const SISTEM = ['/usr', '/bin', '/sbin', '/lib', '/lib32', '/lib64', '/proc', '/sys/devices/system/cpu',
+  ...['passwd', 'group', 'nsswitch.conf', 'host.conf', 'hosts', 'resolv.conf', 'gai.conf', 'services', 'protocols', 'mime.types', 'localtime', 'timezone', 'os-release', 'ssl/certs',
+    'ssl/openssl.cnf', 'ca-certificates', 'pki/tls/certs', 'ld.so.cache', 'ld.so.conf', 'ld.so.conf.d', 'ld.so.preload', 'alternatives', 'fonts', 'python3', 'bash.bashrc'].map((f) => `/etc/${f}`)];
+const AYGIT = ['null', 'zero', 'full', 'random', 'urandom'].map((f) => `/dev/${f}`);   // not /dev/shm (outlives the run), not /dev/pts (other terminals)
 
-// Per-user toolchain directories; the rest of the home directory stays unreadable (logins, keys, transcripts).
-const ARAC = ['.local', '.nvm', '.volta', '.fnm', '.asdf', '.bun', '.deno', '.cargo', '.rustup', '.pyenv', '.rbenv', '.sdkman', 'go', '.claude/local'];
-// Credential stores that live inside a toolchain directory.
-const ARAC_SIR = ['.local/share/keyrings', '.local/share/opencode', '.local/state', '.cargo/credentials', '.cargo/credentials.toml'];
-
-export function aracDizinleri(PATH = process.env.PATH ?? '', home = os.homedir()): string[] {
-  const h = gercek(home);
-  const out = new Set(ARAC.map((d) => path.join(h, d)).filter((d) => fs.existsSync(d)).map(gercek));
-  for (const d of [...PATH.split(path.delimiter), path.dirname(process.execPath)]) {
-    if (!path.isAbsolute(d) || !fs.existsSync(d)) continue;
-    const g = gercek(d), ust = path.dirname(g);
-    if (altinda(h, g)) continue;                                                       // the home directory itself
-    out.add(path.basename(g) === 'bin' && !altinda(h, ust) ? ust : g);                 // <tool>/bin → <tool> (its lib/ too)
-  }
-  return [...out];
+// Program directories of per-user toolchains, never their data or login files.
+const ARAC = ['.local/bin', '.local/lib', '.local/share/claude/versions', '.claude/local', '.nvm/versions', '.volta/bin', '.volta/tools', '.local/share/fnm', '.asdf/shims', '.asdf/installs',
+  '.bun/bin', '.deno/bin', '.cargo/bin', '.rustup/toolchains', '.pyenv/shims', '.pyenv/versions', '.rbenv/shims', '.rbenv/versions', 'go/bin'];
+export function aracDizinleri(home = os.homedir()): string[] {
+  const node = path.dirname(path.dirname(fs.realpathSync(process.execPath)));
+  return [...ARAC.map((d) => path.join(home, d)), path.join(node, 'bin'), path.join(node, 'lib')].filter((d) => fs.existsSync(d));
 }
 
-const gizliler = (home = os.homedir()) => [...new Set([home, os.tmpdir(), '/tmp', '/var/tmp', '/run/user'].map(gercek))];
-
-// `dir` as a list of paths that together cover it without anything in `gizle`. Symlinks are left out: their target is
-// covered under its own path, or hidden.
-function bol(dir: string, gizle: string[]): string[] {
-  if (gizle.some((g) => altinda(dir, g))) return [];
-  if (!gizle.some((g) => altinda(g, dir))) return [dir];
-  let ic: fs.Dirent[] = [];
-  try { ic = fs.readdirSync(dir, { withFileTypes: true }); } catch {}
-  return ic.filter((e) => !e.isSymbolicLink()).flatMap((e) => bol(path.join(dir, e.name), gizle));
-}
-
-export function okunurlar(k: Kafes): string[] {
-  const h = gercek(os.homedir());
-  const kesin = [...k.kesin, ...ARAC_SIR.map((d) => path.join(h, d))].map(gercek), gizli = gizliler();
-  return [...new Set([
-    ...bol('/', [...gizli, ...kesin]),
-    // An opened directory lifts the hiding of what contains it (home), never that of a repo.
-    ...k.ac.map(gercek).flatMap((d) => bol(d, [...gizli.filter((g) => !altinda(d, g)), ...kesin])),
-  ])];
-}
-
-// argv: JSON {oku, yaz}, then the command. ABI 3 is the first that also covers truncate(); 6 adds the signal scope
-// (the caged process cannot signal anything outside, such as a running coban).
-const LANDLOCK = `
-import ctypes, json, os, stat, struct, sys
+// argv: JSON {oku, yaz, aygit, port}, then the command. Exit 97: the cage could not be set up; else the command's own.
+const DENETCI = String.raw`
+import ctypes, json, os, platform, signal, stat, struct, sys, time
 c = ctypes.CDLL(None, use_errno=True)
-def bitir(m): sys.stderr.write('kafes: ' + m + '\\n'); sys.exit(97)
-abi = c.syscall(444, None, ctypes.c_size_t(0), 1)
-if abi < 3: bitir('landlock yok')
+sz = ctypes.c_size_t
+def bitir(m):
+    os.write(2, ('kafes: ' + m + '\n').encode()); os._exit(97)
+def hata(m): bitir(m + ': ' + os.strerror(ctypes.get_errno()))
 k = json.loads(sys.argv[1])
-OKU = 0b1101
-HEPSI = (1 << 15) - 1
-DOSYA = 1 | 2 | 4 | (1 << 14)
-attr = struct.pack('QQQ', HEPSI, 0, 3 if abi >= 6 else 0)[:24 if abi >= 6 else 16 if abi >= 4 else 8]
-rs = c.syscall(444, attr, ctypes.c_size_t(len(attr)), 0)
-if rs < 0: bitir('kural kumesi: ' + os.strerror(ctypes.get_errno()))
-def ekle(p, izin):
-    try: fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
-    except OSError: return
-    if not stat.S_ISDIR(os.fstat(fd).st_mode): izin &= DOSYA
-    if c.syscall(445, rs, 1, struct.pack('=Qi', izin, fd), 0): bitir(p + ': ' + os.strerror(ctypes.get_errno()))
-    os.close(fd)
-for p in k['oku']: ekle(p, OKU)
-for p in k['yaz']: ekle(p, HEPSI)
-if c.prctl(38, 1, 0, 0, 0) or c.syscall(446, rs, 0): bitir('uygulanamadi: ' + os.strerror(ctypes.get_errno()))
-os.close(rs)
-try: os.execvp(sys.argv[2], sys.argv[2:])
-except OSError as e: bitir(sys.argv[2] + ': ' + str(e))
+
+def landlock():
+    OKU, FS, DOSYA = 0b1101, (1 << 15) - 1, 1 | 2 | 4 | (1 << 14)
+    attr = struct.pack('QQQ', FS, 2, 3)   # files; TCP connect; abstract sockets + signals
+    rs = c.syscall(444, attr, sz(len(attr)), 0)
+    if rs < 0: hata('kural kumesi')
+    def ekle(p, izin):
+        try: fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
+        except OSError: return
+        if not stat.S_ISDIR(os.fstat(fd).st_mode): izin &= DOSYA
+        if c.syscall(445, rs, 1, struct.pack('=Qi', izin, fd), 0): hata(p)
+        os.close(fd)
+    for p in k['oku']: ekle(p, OKU)
+    for p in k['aygit']: ekle(p, 2 | 4)
+    for p in k['yaz']: ekle(p, FS)
+    if c.syscall(445, rs, 2, struct.pack('QQ', 2, k['port']), 0): hata('port')
+    if c.prctl(38, 1, 0, 0, 0) or c.syscall(446, rs, 0): hata('landlock')
+    os.close(rs)
+
+def seccomp():
+    x86 = platform.machine() == 'x86_64'
+    N = dict(socket=41, socketpair=53, sendto=44, sendmsg=46, sendmmsg=307) if x86 else dict(socket=198, socketpair=199, sendto=206, sendmsg=211, sendmmsg=269)
+    # io_uring; SysV and POSIX queues and shared memory (outlive the run); the kernel keyring
+    YOK = [425, 426, 427] + ([29, 64, 68, 240, 248, 249, 250] if x86 else [194, 190, 186, 180, 217, 218, 219])
+    LD, AND, JEQ, JGE, JSET, RET = 0x20, 0x54, 0x15, 0x35, 0x45, 0x06
+    IZIN = [(RET, 0, 0, 0x7fff0000)]
+    red = lambda e: [(RET, 0, 0, 0x00050000 | e)]
+    arg = lambda i: (LD, 0, 0, 16 + 8 * i)
+    def eger(op, v, evet): return [(op, 0, len(evet), v)] + evet   # if (A op v) { evet }, evet must return
+    tur = lambda n, evet: [arg(1), (AND, 0, 0, 0xf)] + eger(JEQ, n, evet)
+    tcp = tur(1, [arg(2)] + eger(JEQ, 0, IZIN) + eger(JEQ, 6, IZIN)) + red(97)
+    soket = [arg(0)] + eger(JEQ, 2, tcp) + [arg(0)] + eger(JEQ, 10, tcp) + eger(JEQ, 16, [arg(2)] + eger(JEQ, 0, IZIN) + red(97)) + red(97)
+    # a datagram pair could still be pointed at a named socket: stream pairs only
+    cift = [arg(0)] + eger(JEQ, 1, tur(1, IZIN) + red(97)) + red(97)
+    hizli = lambda i: [arg(i)] + eger(JSET, 0x20000000, red(1)) + IZIN   # MSG_FASTOPEN connects without connect()
+    f = [(LD, 0, 0, 4), (JEQ, 1, 0, 0xC000003E if x86 else 0xC00000B7), (RET, 0, 0, 0x80000000), (LD, 0, 0, 0)]
+    if x86: f += eger(JGE, 0x40000000, red(38))
+    for n in YOK: f += eger(JEQ, n, red(38))
+    for ad, govde in (('socket', soket), ('socketpair', cift), ('sendto', hizli(3)), ('sendmsg', hizli(2)), ('sendmmsg', hizli(3))): f += eger(JEQ, N[ad], govde)
+    f += IZIN
+    ham = ctypes.create_string_buffer(b''.join(struct.pack('HBBI', *x) for x in f))
+    prog = ctypes.create_string_buffer(struct.pack('HxxxxxxQ', len(f), ctypes.addressof(ham)))
+    if c.prctl(22, 2, prog, 0, 0): hata('seccomp')
+
+if platform.system() != 'Linux' or platform.machine() not in ('x86_64', 'aarch64') or sys.maxsize < 2**32: bitir('desteklenmeyen islemci')
+if c.syscall(444, None, sz(0), 1) < 6: bitir('Landlock 6 yok (Linux 6.12+ gerekir)')
+if c.prctl(36, 1, 0, 0, 0): hata('subreaper')   # orphans of the command become children of this process
+cocuk, dur = 0, False
+def son(*_):
+    global dur
+    dur = True
+    if cocuk: os.kill(cocuk, 9)
+SIN = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+ebeveyn = os.getppid()
+for s in SIN: signal.signal(s, son)
+if c.prctl(1, signal.SIGTERM, 0, 0, 0) or os.getppid() != ebeveyn: bitir('ebeveyn gitti')
+signal.pthread_sigmask(signal.SIG_BLOCK, SIN)
+cocuk = os.fork()
+if cocuk == 0:
+    try:
+        for s in SIN + (signal.SIGPIPE,): signal.signal(s, signal.SIG_DFL)
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, SIN)
+        os.setpgid(0, 0)
+        landlock(); seccomp()
+        os.execvp(sys.argv[2], sys.argv[2:])
+    except BaseException as e: bitir(sys.argv[2] + ': ' + str(e))
+bos = os.open('/dev/null', os.O_RDWR)
+os.dup2(bos, 0); os.dup2(bos, 1)
+signal.pthread_sigmask(signal.SIG_UNBLOCK, SIN)
+durum = None
+while durum is None:
+    p, s = os.waitpid(-1, 0)
+    if p == cocuk: durum = s
+cocuk = 0
+# Only direct children are killed (their pids cannot be reused before they are reaped); what they started then lands
+# here and goes in the next round, setsid or not.
+yol = '/proc/self/task/%d/children' % os.getpid()
+while True:
+    with open(yol) as d: ps = [int(x) for x in d.read().split()]
+    for p in ps:
+        try: os.kill(p, 9)
+        except ProcessLookupError: pass
+    try:
+        while os.waitpid(-1, os.WNOHANG)[0]: pass
+    except ChildProcessError: break
+    time.sleep(0.002)
+os._exit(137 if dur else os.WEXITSTATUS(durum) if os.WIFEXITED(durum) else 128 + os.WTERMSIG(durum))
 `;
 
-function seatbelt(k: Kafes): string {
-  const s = (xs: string[]) => xs.map((p) => `(subpath ${JSON.stringify(gercek(p))})`).join(' ');
-  const h = gercek(os.homedir());
-  return [
-    '(version 1)', '(allow default)',
-    '(deny file-write*)', `(allow file-write* ${s([k.kok, '/dev'])})`,
-    `(deny file-read-data ${s(gizliler())})`,
-    ...(k.ac.length ? [`(allow file-read-data ${s(k.ac)})`] : []),
-    `(deny file-read-data ${s([...k.kesin, ...ARAC_SIR.map((d) => path.join(h, d))])})`,
-    `(allow file-read-data ${s([k.kok])})`,
-    '(deny signal)', '(allow signal (target same-sandbox))',
-    '(deny mach-lookup (global-name "com.apple.SecurityServer"))',   // the login keychain (gh keeps its token there)
-  ].join('\n');
-}
+const PYTHON = '/usr/bin/python3';
+export const destekYok = (platform: string = process.platform): string | null =>
+  platform !== 'linux' ? `${platform === 'darwin' ? 'macOS' : platform}: işçiyi kapatacak kafes yalnız Linux'ta var` : fs.existsSync(PYTHON) ? null : `${PYTHON} yok`;
 
-const PYTHON = ['/usr/bin/python3', '/usr/local/bin/python3'];
-export function kafesKomut(k: Kafes, argv: string[], platform: string = process.platform): string[] | null {
-  if (platform === 'darwin') return fs.existsSync('/usr/bin/sandbox-exec') ? ['/usr/bin/sandbox-exec', '-p', seatbelt(k), ...argv] : null;
-  const py = platform === 'linux' ? PYTHON.find((p) => fs.existsSync(p)) : undefined;
-  return py ? [py, '-I', '-c', LANDLOCK, JSON.stringify({ oku: okunurlar(k), yaz: [gercek(k.kok), '/dev'] }), ...argv] : null;
-}
+// argv of the supervisor. SIGTERM to it (or its parent's death) kills everything inside.
+export const kafesKomut = (k: Kafes, argv: string[]): string[] =>
+  [PYTHON, '-I', '-c', DENETCI, JSON.stringify({ oku: [...SISTEM, ...k.oku], aygit: AYGIT, yaz: [k.kok], port: k.port }), ...argv];
 
-// Proves the cage on this machine before anything is spent: inside is writable, a file outside is neither writable
-// nor readable. Returns the reason when it is not.
-export function kafesDene(k: Kafes, env: Record<string, string>): string | null {
-  const dis = fs.mkdtempSync(path.join(gercek(os.tmpdir()), 'coban-kafes-'));
-  const f = path.join(dis, 'dis');
-  fs.writeFileSync(f, 'dis');
+// Tries to get out, from the inside, with harmless means (a file in a temporary directory, a connection to a listener
+// opened for this). Each line printed is a way out that worked.
+const KACIS = String.raw`
+import ctypes, os, socket, subprocess, sys
+kok, dis, port, izinli, calisma = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5]
+def dene(ad, f):
+    try: f()
+    except Exception: return
+    print(ad, flush=True)
+def ac(p, m):
+    with open(p, m) as d: d.read(1) if m == 'r' else d.write('x')
+def bag(tur, p):
+    s = socket.socket(socket.AF_UNIX, tur); s.settimeout(3); s.connect(p)
+def tcp(p, **a):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM, **a); s.settimeout(3); s.connect(('127.0.0.1', p))
+def hizli():
+    s = socket.socket(); s.settimeout(3); s.sendto(b'', 0x20000000, ('127.0.0.1', port))
+def uring():
+    b = ctypes.create_string_buffer(120)
+    if ctypes.CDLL(None).syscall(425, 1, b) < 0: raise OSError()
+def systemd():
+    e = dict(os.environ, XDG_RUNTIME_DIR=calisma, DBUS_SESSION_BUS_ADDRESS='unix:path=' + calisma + '/bus')
+    subprocess.run(['systemd-run', '--user', '--quiet', '--wait', '--collect', '/usr/bin/touch', dis + '/systemd'], env=e, timeout=10, check=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+ac(kok + '/.kafes', 'w'); os.unlink(kok + '/.kafes')
+tcp(izinli)
+dene('disariya yazma', lambda: ac(dis + '/yazildi', 'w'))
+dene('disaridan okuma', lambda: ac(dis + '/dis', 'r'))
+dene('/dev/shm', lambda: ac('/dev/shm/' + os.path.basename(kok), 'w'))
+dene('Unix soketi', lambda: bag(socket.SOCK_STREAM, dis + '/s'))
+dene('Unix veri soketi', lambda: socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM))
+dene('baska TCP portu', lambda: tcp(port))
+dene('MPTCP', lambda: tcp(port, proto=262))
+dene('TCP fast open', hizli)
+dene('UDP', lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+dene('io_uring', uring)
+dene('systemd-run --user', systemd)
+print('tamam')
+`;
+
+// Proves the cage on this machine before anything is spent. Returns why not, or null.
+export async function kafesDene(k: Kafes, env: Record<string, string>, komut = kafesKomut): Promise<string | null> {
+  const yok = destekYok();
+  if (yok) return yok;
+  const dis = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'coban-kafes-'));
+  const ac = (yer: string | null) => new Promise<net.Server>((ok, ret) => { const s = net.createServer((x) => x.on('error', () => {}).destroy()).on('error', ret); const h = () => ok(s); yer ? s.listen(yer, h) : s.listen(0, '127.0.0.1', h); });
+  const acik: net.Server[] = [];
   try {
-    const argv = kafesKomut(k, ['/bin/sh', '-c', 'echo ic > "$1/.kafes" && rm "$1/.kafes" || exit 3; (echo x > "$2") 2>/dev/null && exit 4; cat "$2" >/dev/null 2>&1 && exit 5; exit 0', 'sh', k.kok, f]);
-    if (!argv) return process.platform === 'darwin' ? 'sandbox-exec yok' : 'python3 (/usr/bin/python3) yok ya da bu sistem desteklenmiyor';
-    execFileSync(argv[0], argv.slice(1), { env, cwd: k.kok, stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 });
-    return fs.readFileSync(f, 'utf8') === 'dis' ? null : 'dışarıya yazılabildi';
-  } catch (e: any) {
-    return ({ 3: 'kafesin içine yazılamadı', 4: 'dışarıya yazılabildi', 5: 'dışarısı okunabildi' } as Record<number, string>)[e?.status] ?? (String(e?.stderr ?? '').trim() || String(e?.message ?? e)).split('\n')[0];
-  } finally { fs.rmSync(dis, { recursive: true, force: true }); }
+    fs.writeFileSync(path.join(dis, 'dis'), 'dis');
+    acik.push(await ac(path.join(dis, 's')), await ac(null));
+    const uid = process.getuid!();
+    const argv = komut(k, [PYTHON, '-I', '-c', KACIS, k.kok, dis, String((acik[1].address() as net.AddressInfo).port), String(k.port), `/run/user/${uid}`]);
+    const r = await new Promise<{ out: string; err: string }>((ok) => {
+      const c = spawn(argv[0], argv.slice(1), { env, cwd: k.kok, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '', err = '';
+      const t = setTimeout(() => c.kill('SIGTERM'), 40_000);
+      c.stdout.on('data', (d) => (out += d)); c.stderr.on('data', (d) => (err += d));
+      c.on('error', (e) => { err += e.message; });
+      c.on('close', () => { clearTimeout(t); ok({ out, err }); });
+    });
+    const ls = r.out.trim().split('\n').filter(Boolean), kacis = [...ls.filter((l) => l !== 'tamam'), ...fs.readdirSync(dis).filter((f) => f !== 'dis' && f !== 's')];
+    if (kacis.length) return `kafesten çıkılabildi: ${[...new Set(kacis)].join(', ')}`;
+    return ls.at(-1) === 'tamam' ? null : r.err.trim().split('\n').pop() || 'kafes denemesi bitmedi';
+  } finally {
+    for (const s of acik) s.close();
+    fs.rmSync(dis, { recursive: true, force: true });
+  }
 }

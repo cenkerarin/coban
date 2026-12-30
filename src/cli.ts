@@ -103,7 +103,8 @@ Agent'ların içinden (veya başka bir terminalden):
   coban eval oynat <set|son> --aday <dosya> [--repo dizin,dizin] [--tekrar 1] [--en-cok-gorev 5] [--en-cok-token N] [--hazirla "npm ci"]
                                       (yalnız kullanıcı) seti iki kolda koşar: A bugünkü notlar, B notlar + aday kural dosyası; görev başına
                                       ayrı, remote'suz, kimliksiz tek kullanımlık klon, sonra görevin verify'ı. Önce tahmin gösterip onay ister.
-                                      Ayrıca --profil, --model, --yalniz-aday, --notlar <dosya>, --sure-dk 60, --isci "<komut>" (README: eval)
+                                      Yalnız Linux'ta ve bir terminalden. Ayrıca --profil, --model, --yalniz-aday, --notlar <dosya>, --sure-dk 60,
+                                      --en-cok-kosu 40, --en-cok-dk 480, --hazirla-ag, --arac, --isci "<komut>" --ag … (README: Eval oynatma)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
   coban dosya <dosya-adı>            (kişinin kendi orkestratörü / runAs işçisi) o kişinin Telegram'dan gönderdiği dosyayı geçici dizine kopyalar, yolunu basar
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
@@ -722,7 +723,12 @@ async function evalCmd(pos: string[], flags: Record<string, string | true>, prin
     process.exit(2);
   }
   if (inAgent()) { console.error('coban eval yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
-  if (pos[0] === 'oynat') return (await import('./oynat.ts')).oynatCli(pos.slice(1), flags, loadConfig(), print);
+  if (pos[0] === 'oynat') {
+    const { kullaniciDegil, oynatCli } = await import('./oynat.ts');
+    const red = kullaniciDegil();
+    if (red) { console.error(red); process.exit(1); }
+    return oynatCli(pos.slice(1), flags, loadConfig(), print);
+  }
   const E = await import('./eval.ts');
   const { gorevKatla, readOlay } = await import('./olay.ts');
   const sayi = (k: string, d: number, min: number) => {

@@ -16,7 +16,7 @@ const KOTU_SONUC = new Set(['oldurildu', 'coktu']);
 export type Etiket = 'iyi' | 'kotu' | 'belirsiz';
 export type EvalAday = { g: GorevKatli; gorev: string; etiket: Etiket; plan?: { baslik?: string; dugum?: string; after: string[] } };
 export type EvalSatir = {
-  is: string; repo?: string; alt?: string; basSha: string; dal?: string; gorev: string; verify?: string;
+  is: string; sahip?: string; repo?: string; alt?: string; basSha: string; dal?: string; gorev: string; verify?: string;
   plan?: { baslik?: string; dugum?: string; after: string[] }; profil?: string; model?: string;
   beklenen: { etiket: Etiket; sonuc?: string; verifyDeneme: number; pr?: { durum: string } };
   olcum: { ms?: number; usd?: number; token: number; devir: number; gateBeklemeMs: number; elleOnay: number };
@@ -28,7 +28,7 @@ export type AdayOpts = {
   maskeli?: boolean;        // also tasks whose text had something masked (‹gizli›)
   dir?: string;             // the log dir (full texts under metin/ in gorevMetni 'tam')
 };
-export type Dislanan = Record<'bitmedi' | 'basSha' | 'metin' | 'maskeli' | 'sahip' | 'tekrar', number>;
+export type Dislanan = Record<'bitmedi' | 'basSha' | 'metin' | 'maskeli' | 'sahip' | 'repo' | 'tekrar', number>;
 
 // When a task's merge was reverted: ms from the merge (first `birlesti` or `pr{durum:birlesti}`, else the task's end)
 // to the first revert. Absent: never reverted.
@@ -69,19 +69,23 @@ export function tamMetin(g: GorevKatli, dir?: string): string | undefined {
   return undefined;
 }
 
+// olay.haricRepo: the repo itself, or a worktree of it named "<repo>-…" (names only: the log knows no more).
+export const repoHaric = (ad: string | undefined, liste: string[]) => { const a = ad?.toLowerCase(); return !!a && liste.some((h) => a === h.toLowerCase() || a.startsWith(`${h.toLowerCase()}-`)); };
+
 // §9.1.1 + §9.1.4: which folded tasks may enter the set, labelled. Repeats of the same task text (gorevSha) keep the
 // most recent one. `dislanan` counts what was left out and why (for the manifest; never the tasks themselves).
 export function adaylar(katlanmis: GorevKatli[], o: AdayOpts = {}): { adaylar: EvalAday[]; dislanan: Dislanan } {
-  const haric = new Set(olayAyar(o.cfg).haric);
+  const { haric: haricAd, haricRepo } = olayAyar(o.cfg), haric = new Set(haricAd);
   const istenen = o.sahip?.length ? new Set(o.sahip) : undefined;
   const geri = geriAlmaGecikme(o.olaylar ?? []);
   const planlar = planBilgisi(o.olaylar ?? []);
-  const dislanan: Dislanan = { bitmedi: 0, basSha: 0, metin: 0, maskeli: 0, sahip: 0, tekrar: 0 };
+  const dislanan: Dislanan = { bitmedi: 0, basSha: 0, metin: 0, maskeli: 0, sahip: 0, repo: 0, tekrar: 0 };
   const bySha = new Map<string, EvalAday>();
   const out: EvalAday[] = [];
   for (const g of katlanmis) {
     if (g.basladi === undefined || g.bitti === undefined) { dislanan.bitmedi++; continue; }
     if (g.sahip && (haric.has(g.sahip) || (istenen && !istenen.has(g.sahip)))) { dislanan.sahip++; continue; }
+    if (repoHaric(g.repo, haricRepo)) { dislanan.repo++; continue; }
     if (!g.basSha) { dislanan.basSha++; continue; }
     const gorev = tamMetin(g, o.dir);
     if (!gorev) { dislanan.metin++; continue; }
@@ -169,7 +173,7 @@ export function ornekle(xs: EvalAday[], n: number, tohum = 1, o: { belirsiz?: bo
 export function evalSatir(a: EvalAday): EvalSatir {
   const g = a.g, m = g.maliyet;
   return {
-    is: g.is, ...(g.repo ? { repo: g.repo } : {}), ...(g.alt && g.alt !== '.' ? { alt: g.alt } : {}), basSha: g.basSha!, ...(g.dal ? { dal: g.dal } : {}), gorev: a.gorev,
+    is: g.is, ...(g.sahip ? { sahip: g.sahip } : {}), ...(g.repo ? { repo: g.repo } : {}), ...(g.alt && g.alt !== '.' ? { alt: g.alt } : {}), basSha: g.basSha!, ...(g.dal ? { dal: g.dal } : {}), gorev: a.gorev,
     ...(g.verify ? { verify: g.verify } : {}), ...(a.plan ? { plan: a.plan } : {}),
     ...(g.profil ? { profil: g.profil } : {}), ...(g.model ? { model: g.model } : {}),
     beklenen: { etiket: a.etiket, ...(g.sonuc ? { sonuc: g.sonuc } : {}), verifyDeneme: g.verifyDeneme,
