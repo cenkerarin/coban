@@ -21,7 +21,7 @@ import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { geceCevap, geceIs } from './gece.ts';
-import { DEGISTI, hepsiIz, hepsiMaddeleri, LISTE_MAX, maddeAdi, metinGoster, retroAyrinti, retroDugmeler, retroListe, retroMesajlar, retroMesajlarYaz, SINIRLAR, telefondan, YALNIZ_MAC, type Bekleyen, type RetroMesaj } from './retro.ts';
+import { DEGISTI, hepsiIz, LISTE_MAX, maddeAdi, retroAyrinti, retroListe, retroMesajlar, retroMesajlarYaz, SINIRLAR, telefondan, YALNIZ_MAC, type Bekleyen, type RetroGorunum, type RetroMesaj } from './retro.ts';
 import { renderCost } from './usage.ts';
 import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import { isPermission, type Prompt } from './prompt.ts';
@@ -465,21 +465,20 @@ export class Bridge extends EventEmitter {
   private retroMaddeler(m: Pick<RetroMesaj, 'maddeler'>) {
     return m.maddeler.map((ad) => { const i = ad.indexOf(':'); const x = this.hub.retroBul?.(ad.slice(0, i), Number(ad.slice(i + 1))); return { ad, x, iz: x && this.hub.retroIz?.(x) }; });
   }
-  private retroGorunum(m: Pick<RetroMesaj, 'maddeler' | 'gorulen' | 'sinir'>): { doc: TgDoc; buttons: TgButton[][]; iz: string } {
-    const maddeler = this.retroMaddeler(m), l = retroListe(maddeler, m.gorulen.length - m.maddeler.length, m.sinir);
-    const doc = { title: redact(l.title), body: redact(l.body), duz: true }, buttons = retroDugmeler(maddeler, m.sinir);
-    return { doc, buttons, iz: keyHash(JSON.stringify([doc, buttons])) };
+  private retroGorunum(m: Pick<RetroMesaj, 'maddeler' | 'gorulen' | 'sinir'>): RetroGorunum {
+    return retroListe(this.retroMaddeler(m), m.gorulen.length - m.maddeler.length, m.sinir);
   }
+  // The longest cut of the texts with which the list is one message.
+  private retroSigan(m: Pick<RetroMesaj, 'maddeler' | 'gorulen'>): number | undefined { return SINIRLAR.find((sinir) => this.retroGorunum({ ...m, sinir }).parca === 1); }
 
   // The newest ones, as many as fit in one Telegram message (it is edited later: never split). false: nothing pending;
   // null: could not be sent.
   private async sendRetroListe(u: TelegramUser): Promise<boolean | null> {
     const gorulen = (this.hub.retroBekleyen?.() ?? []).map(maddeAdi);
     if (!gorulen.length) return false;
-    const sigar = (x: Pick<RetroMesaj, 'maddeler' | 'gorulen' | 'sinir'>) => renderTg(this.retroGorunum(x).doc).length === 1;
     let m = { maddeler: gorulen.slice(-LISTE_MAX), gorulen, sinir: SINIRLAR[0] };
     for (;; m = { ...m, maddeler: m.maddeler.slice(1) }) {   // all of them with their texts cut shorter, before leaving one out
-      const sinir = SINIRLAR.find((s) => sigar({ ...m, sinir: s }));
+      const sinir = this.retroSigan(m);
       if (sinir !== undefined || m.maddeler.length === 1) { m.sinir = sinir ?? SINIRLAR.at(-1)!; break; }
     }
     const g = this.retroGorunum(m);
@@ -496,13 +495,25 @@ export class Bridge extends EventEmitter {
     return (this.retroSira = this.retroSira.then(async () => {
       let degisti = false;
       for (const m of this.retroListeleri()) {
-        const g = this.retroGorunum(m);
-        if (g.iz === m.iz || !this.cfg.users.some((u) => u.chatId === m.chatId)) continue;
-        const [c] = renderTg(g.doc);
+        const u = this.cfg.users.find((x) => x.chatId === m.chatId);
+        if (!u || this.retroGorunum(m).iz === m.iz) continue;
+        const sinir = this.retroSigan(m) ?? SINIRLAR.at(-1)!, g = this.retroGorunum({ ...m, sinir });
+        const duzelt = async (doc: TgDoc, buttons: TgButton[][]) => {
+          const [c] = renderTg(doc);
+          try { await this.api.edit(m.chatId, m.id, c.html, true, true, buttons); }
+          catch (e: any) { if (!PARSE_ERR.test(String(e?.message ?? e))) throw e; await this.api.edit(m.chatId, m.id, c.plain, true, false, buttons); }
+        };
         try {
-          try { await this.api.edit(m.chatId, m.id, c.html, true, true, g.buttons); }
-          catch (e: any) { if (!PARSE_ERR.test(String(e?.message ?? e))) throw e; await this.api.edit(m.chatId, m.id, c.plain, true, false, g.buttons); }
+          if (g.parca === 1) await duzelt(g.doc, g.buttons);
+          else {   // it no longer fits in one message: all of it again below, the old one only points there
+            const id = await this.sendTo(u, g.doc, g.buttons, true, NOTIFY_MAX);
+            if (id === null) continue;
+            const eski = m.id;
+            m.id = id;
+            try { await this.api.edit(m.chatId, eski, '⏹ liste değişti; güncel hali aşağıda', true); } catch (e) { this.emit('sendError', e); }
+          }
         } catch (e: any) { if (!/not modified|message to edit not found/i.test(String(e?.message ?? e))) { this.emit('sendError', e); continue; } }   // tried again at the next change
+        m.sinir = sinir;
         m.iz = g.iz;
         degisti = true;
       }
@@ -520,8 +531,9 @@ export class Bridge extends EventEmitter {
     const m = this.retroListeleri().find((x) => x.chatId === user.chatId && x.id === cb.messageId);
     if (!tekli && !m) return this.reply(cb.id, `${STALE}; güncel liste için /retro`);
     const ad = `${parts[1]}:${parts[2]}`, maddeler = this.retroMaddeler(tekli ? { maddeler: [ad] } : m!);
-    const secilen = hepsi ? hepsiMaddeleri(maddeler, m!.sinir) : maddeler.filter((y) => y.ad === ad), ilk = secilen[0]?.x;
-    const ayrinti = (x: Bekleyen) => { const { buttons, ...doc } = retroAyrinti({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }); return this.sendTo(user, { ...doc, duz: true }, buttons, true, NOTIFY_MAX); };
+    const g = m && !tekli ? this.retroGorunum(m) : undefined, onayli = new Set(g?.hepsi.map((y) => y.ad));   // approvable from the list: shown word for word
+    const secilen = hepsi ? maddeler.filter((y) => onayli.has(y.ad)) : maddeler.filter((y) => y.ad === ad), ilk = secilen[0]?.x;
+    const ayrinti = (x: Bekleyen) => { const { doc, buttons } = retroAyrinti({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }, NOTIFY_MAX); return this.sendTo(user, doc, buttons, true, NOTIFY_MAX); };
     if (is === 'ay') {
       if (!ilk) return this.reply(cb.id, STALE);
       await this.reply(cb.id, `${maddeler.findIndex((y) => y.ad === ad) + 1}. önerinin tamamı`);
@@ -535,9 +547,11 @@ export class Bridge extends EventEmitter {
         if (tekli) { await this.edit(user.chatId, cb.messageId, '⏹ öneri değişti; güncel hali aşağıda'); await ayrinti(ilk); }
         return this.retroTazele();
       }
-      if (!tekli && is === 'ok' && !metinGoster(ilk, m!.sinir).tam) return this.reply(cb.id, 'metin burada kesik; onaylamak için önce Ayrıntı\'yı aç');
+      if (tekli && is === 'ok' && !retroAyrinti({ ad, x: ilk, iz }, NOTIFY_MAX).buttons) return this.reply(cb.id, 'metin telefonda birebir gösterilemiyor; yalnız bilgisayardan');
+      if (!tekli && is === 'ok' && !onayli.has(ad)) return this.reply(cb.id, 'metin burada kesik; onaylamak için önce Ayrıntı\'yı aç');
     }
-    if (hepsi && iz !== hepsiIz(secilen)) { await this.reply(cb.id, '⚠️ liste değişmiş; hiçbiri uygulanmadı, güncel hali gösteriliyor'); return this.retroTazele(); }
+    // the phone must be showing the list as it is now (its last edit may have failed)
+    if ((hepsi && iz !== hepsiIz(secilen)) || (g && is === 'ok' && (hepsi || !ilk?.karar) && ilk && g.iz !== m!.iz)) { await this.reply(cb.id, '⚠️ liste değişmiş; karar uygulanmadı, güncel hali gösteriliyor'); return this.retroTazele(); }
     const ok = is === 'ok', hata: string[] = [];
     let n = 0, once: { ad: string; ok: boolean } | undefined;
     for (const { ad, x, iz } of secilen) {

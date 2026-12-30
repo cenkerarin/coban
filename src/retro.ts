@@ -14,6 +14,7 @@ import { geceAdi, gunEkle, sabahAn, yaz, yerel, yerelAn } from './gece.ts';
 import { gorevKatla, IS_RE, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { redact } from './redact.ts';
 import { cutText } from './telegram-api.ts';
+import { renderTg, type TgDoc } from './tgformat.ts';
 
 export const retroDir = () => process.env.COBAN_RETRO_DIR || path.join(STATE_DIR, 'retro');
 export const notlarYolu = () => process.env.COBAN_ORKESTRA_NOTLARI || path.join(STATE_DIR, 'orkestra-notlari.md');
@@ -484,59 +485,91 @@ export function yerGoster(p: string): string {
   return t;
 }
 
-// The very text an approval writes, as shown: nothing invisible stays invisible (bidi, zero-width → \u escapes).
-export const gorunur = (s: string) => s.replace(/(?!\u200d)\p{Cf}/gu, (c) => `\\u${c.codePointAt(0)!.toString(16).padStart(4, '0')}`);
+// Text as shown: nothing invisible stays invisible (bidi, zero-width, fillers, controls → \u escapes); only what joins or
+// styles an emoji stays.
+export const gorunur = (s: string) => s.replace(/[\p{Cf}\p{Cc}\p{Cs}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\u2800]/gu, (c, i: number) => {
+  if (c === '\n' || c === '\t') return c;
+  const once = s.slice(0, i), sonra = s.slice(i + 1);
+  if (c === '\ufe0f' && /[\p{Extended_Pictographic}0-9#*]$/u.test(once)) return c;
+  if (c === '\u200d' && /(?:\p{Extended_Pictographic}\ufe0f?|[\u{1f3fb}-\u{1f3ff}])$/u.test(once) && /^\p{Extended_Pictographic}/u.test(sonra)) return c;
+  const h = c.codePointAt(0)!.toString(16);
+  return h.length > 4 ? `\\u{${h}}` : `\\u${h.padStart(4, '0')}`;
+});
+// One field of a message, masked on its own: what a proposal says can hide nothing outside its own field.
+const alan = (s: string) => redact(gorunur(s));
 const asil = (x: RetroOneri) => gorunur(`${x.baslik}\n${x.icerik}`);
-// The phone can't show it exactly: part of it would be masked, or it is too long even alone (escapes, very many lines).
-const maskeli = (x: RetroOneri) => { const t = asil(x); return redact(t) !== t || t.length + 2 * t.split('\n').length > 11_000; };
+// Why the phone can never show it word for word (then it is decided at the computer), or undefined.
+function telefonEngeli(x: RetroOneri): string | undefined {
+  const t = asil(x), y = yerGoster(x.hedef ?? '');
+  if (redact(t) !== t || redact(y) !== y) return 'anahtar gibi görünen bir bölüm maskelendi, metin birebir gösterilemiyor';
+  if (t.length + 2 * t.split('\n').length > 11_000) return 'metin telefonda tam gösterilemeyecek kadar uzun';
+}
 // tam: all of it is there. A cut one can't be approved from the list, only from its own message (Ayrıntı).
 export function metinGoster(x: RetroOneri, sinir: number): { satirlar: string[]; tam: boolean; uzunluk: number } {
   const t = asil(x);
   let satirlar = (t.length > sinir ? cutText(t, sinir) : t).split('\n');
-  const tam = t.length <= sinir && satirlar.length <= SATIR_MAX;
+  const tam = t.length <= sinir && satirlar.length <= SATIR_MAX && !/[^\S\n]{20,}/.test(t);   // a long blank run pushes what follows out of sight
   satirlar = satirlar.slice(0, SATIR_MAX);
-  return { satirlar, tam, uzunluk: t.length };
+  return { satirlar: satirlar.map(redact), tam, uzunluk: t.length };
 }
 type Madde = { ad: string; x?: Bekleyen; iz?: string };   // iz: oneriIz; x.hedef: where it would go (Hub.retroBul)
 const acikMi = (m: Madde) => !!m.x && !m.x.karar;
-export const telefondan = (x: RetroOneri) => !YALNIZ_MAC.includes(x.tur) && !maskeli(x);
-// What "approve all" covers: open, decidable on the phone, its whole text in the list.
-export const hepsiMaddeleri = (maddeler: Madde[], sinir: number) => maddeler.filter((m) => acikMi(m) && telefondan(m.x!) && metinGoster(m.x!, sinir).tam);
-export const hepsiIz = (m: Madde[]) => createHash('sha256').update(JSON.stringify(m.map((x) => [x.ad, x.iz]))).digest('base64url').slice(0, 22);
+export const telefondan = (x: RetroOneri) => !YALNIZ_MAC.includes(x.tur) && !telefonEngeli(x);
+const ozetle = (x: unknown) => createHash('sha256').update(JSON.stringify(x)).digest('base64url').slice(0, 22);
+export const hepsiIz = (m: Madde[]) => ozetle(m.map((x) => [x.ad, x.iz]));
+
+export type RetroGorunum = { doc: TgDoc; parca: number; buttons: { text: string; data: string }[][]; hepsi: Madde[]; iz: string };
+// The list as it goes out. onayli (`hepsi`: approvable by their own button or "approve all") are only those whose whole
+// entry stands word for word in one part of the very text sent, checked on that text after masking and splitting.
+export function retroListe(maddeler: Madde[], fazla = 0, sinir = SINIRLAR[0]): RetroGorunum {
+  let hepsi = maddeler.filter((m) => acikMi(m) && telefondan(m.x!) && metinGoster(m.x!, sinir).tam);
+  for (;;) {
+    const { title, body, bloklar } = listeMetni(maddeler, hepsi, fazla, sinir);
+    const doc: TgDoc = { title: maskele(title), body: maskele(body), duz: true }, parcalar = renderTg(doc).map((p) => `${p.plain}\n`);
+    const kalan = hepsi.filter((m) => parcalar.some((p) => p.includes(`\n${bloklar[maddeler.indexOf(m)]}\n`)));
+    if (kalan.length === hepsi.length) {
+      const buttons = retroDugmeler(maddeler, hepsi);
+      return { doc, parca: parcalar.length, buttons, hepsi, iz: ozetle([doc, buttons]) };
+    }
+    hepsi = kalan;   // they are now said to be cut: the text changes, look again (each round has fewer)
+  }
+}
+// As sendTo will (it masks once more: nothing may change then).
+function maskele(s: string): string { for (let i = 0; i < 5; i++) { const t = redact(s); if (t === s) break; s = t; } return s; }
 
 // x undefined = a newer send replaced it.
-export function retroListe(maddeler: Madde[], fazla = 0, sinir = SINIRLAR[0]): { title: string; body: string } {
-  const acik = maddeler.filter(acikMi), hepsi = hepsiMaddeleri(maddeler, sinir);
+function listeMetni(maddeler: Madde[], hepsi: Madde[], fazla: number, sinir: number): { title: string; body: string; bloklar: string[] } {
+  const acik = maddeler.filter(acikMi);
   const no = (ms: Madde[]) => ms.map((m) => maddeler.indexOf(m) + 1).join(', ');
-  const satir = maddeler.flatMap(({ x }, i) => {
-    if (!x) return ['', `${i + 1}. ⏹ artık geçerli değil (yerine yeni öneri geldi)`];
+  const bloklar = maddeler.map((madde, i) => {
+    const { x } = madde;
+    if (!x) return [`${i + 1}. ⏹ artık geçerli değil (yerine yeni öneri geldi)`];
     const bas = `${i + 1}. ${x.karar ? (x.karar === 'evet' ? '✅ ' : '❌ ') : ''}`;
-    if (x.karar) return ['', `${bas}${gorunur(tek(x.ozet ?? x.baslik, 160))}`, `   ${x.karar === 'evet' ? 'Onaylandı' : 'Reddedildi'} (${kim(x.by)})${x.karar === 'evet' && x.hedef ? ` → ${yerGoster(x.hedef)}` : ''}`,
+    if (x.karar) return [`${bas}${alan(tek(x.ozet ?? x.baslik, 160))}`, `   ${x.karar === 'evet' ? 'Onaylandı' : 'Reddedildi'} (${kim(x.by)})${x.karar === 'evet' && x.hedef ? ` → ${yerGoster(x.hedef)}` : ''}`,
       ...(x.karar === 'evet' && x.tur === 'skill' && path.basename(x.hedef ?? '') !== 'SKILL.md' ? ['   Kullanılması için beceri dizinine kendin taşı.'] : [])];
-    const g = metinGoster(x, sinir), mac = YALNIZ_MAC.includes(x.tur), gizli = !mac && maskeli(x);
-    return ['', ...(x.ozet ? [`${bas}${gorunur(tek(x.ozet, OZET_MAX))}`] : [`${bas}${gorunur(tek(x.baslik, 200))}`, `   Neden: ${gorunur(tek(x.gerekce, 200))}`]),
+    const g = metinGoster(x, sinir), mac = YALNIZ_MAC.includes(x.tur), gizli = !mac && telefonEngeli(x), tam = g.tam && (mac || gizli || hepsi.includes(madde));
+    return [...(x.ozet ? [`${bas}${alan(tek(x.ozet, OZET_MAX))}`] : [`${bas}${alan(tek(x.baslik, 200))}`, `   Neden: ${alan(tek(x.gerekce, 200))}`]),
       `   ${TUR_ADI[x.tur]} · ${x.kanit?.length ? `${x.kanit.length} işte görüldü` : 'iş sayısı belirtilmemiş'}`,
       `   ${mac ? 'Önerilen' : 'Yazılacak'} asıl metin → ${yerGoster(x.hedef ?? '')}`,
       ...g.satirlar.map((l) => `   │ ${l}`),
-      ...(x.cwd || x.profile ? [`   │ (yalnız ${[x.cwd && `dizin ${gorunur(x.cwd)}`, x.profile && `profil ${gorunur(x.profile)}`].filter(Boolean).join(', ')})`] : []),
-      ...(g.tam ? [] : [`   ✂️ KESİLDİ: metin ${g.uzunluk} karakter, tamamı burada değil.${mac || gizli ? ' Tamamı: 🔎 Ayrıntı.' : ' Onaylamak için önce 🔎 Ayrıntı\'yı aç.'}`]),
-      ...(mac || gizli ? [`   🖥 Yalnız bilgisayardan: ${mac ? MAC_NEDEN[x.tur] : 'metin telefonda birebir gösterilemiyor'}. coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`] : [])];
-  });
+      ...(x.cwd || x.profile ? [`   │ (yalnız ${[x.cwd && `dizin ${alan(x.cwd)}`, x.profile && `profil ${alan(x.profile)}`].filter(Boolean).join(', ')})`] : []),
+      ...(tam ? [] : [`   ✂️ KESİLDİ: metin ${g.uzunluk} karakter, tamamı burada görünmüyor.${mac || gizli ? ' Tamamı: 🔎 Ayrıntı.' : ' Onaylamak için önce 🔎 Ayrıntı\'yı aç.'}`]),
+      ...(mac || gizli ? [`   🖥 Yalnız bilgisayardan: ${mac ? MAC_NEDEN[x.tur] : gizli}. coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`] : [])];
+  }).map((b) => b.join('\n'));
   const dista = acik.filter((m) => !hepsi.includes(m)), bilgisayar = dista.filter((m) => !telefondan(m.x!)), uzun = dista.filter((m) => telefondan(m.x!));
   return {
     title: acik.length ? `🔁 Haftalık değerlendirme: ${acik.length} öneri kararını bekliyor` : '🔁 Haftalık değerlendirme: hepsi karara bağlandı',
     body: [
-      ...(acik.length ? ['Onaylamadığın hiçbir şey uygulanmaz. Özeti orkestratör yazdı; onayın "asıl metin" içindir.'] : []), ...satir,
+      ...(acik.length ? ['Onaylamadığın hiçbir şey uygulanmaz. Özeti orkestratör yazdı; onayın "asıl metin" içindir.'] : []), ...bloklar.flatMap((b) => ['', b]),
       ...(hepsi.length > 1 && dista.length ? ['', '"Hepsini onayla" şunları kapsamaz:', ...(bilgisayar.length ? [`${no(bilgisayar)} (yalnız bilgisayardan onaylanır)`] : []), ...(uzun.length ? [`${no(uzun)} (metni kesik; tek tek açılıp onaylanır)`] : [])] : []),
       ...(fazla > 0 ? ['', `${fazla} eski öneri daha var; bunlara karar verince /retro yaz.`] : []),
-    ].join('\n').trim(),
+    ].join('\n').trim(), bloklar,
   };
 }
 
 // Rows of buttons: one per undecided proposal, then "approve all" when it would do more than a single one. Every
 // decision carries the digest of what is shown.
-export function retroDugmeler(maddeler: Madde[], sinir = SINIRLAR[0]): { text: string; data: string }[][] {
-  const hepsi = hepsiMaddeleri(maddeler, sinir);
+function retroDugmeler(maddeler: Madde[], hepsi: Madde[]): { text: string; data: string }[][] {
   return [
     ...maddeler.flatMap((m, i) => (!acikMi(m) ? [] : [[
       ...(hepsi.includes(m) ? [{ text: `✅ ${i + 1} Onayla`, data: `R:${m.ad}:ok:${m.iz}` }] : []),
@@ -547,15 +580,20 @@ export function retroDugmeler(maddeler: Madde[], sinir = SINIRLAR[0]): { text: s
   ];
 }
 
-// One proposal in full, with its own buttons (D:…): the only place a cut one can be approved.
-export function retroAyrinti(m: Madde & { x: Bekleyen }): { title: string; body: string; buttons?: { text: string; data: string }[][] } {
-  const x = m.x, karar = acikMi(m) && telefondan(x);
-  return {
-    title: `🔎 öneri #${x.n} (${x.hafta}) · ${TUR_ADI[x.tur]}`,
-    body: [`${YALNIZ_MAC.includes(x.tur) ? 'Önerilen' : 'Yazılacak'} asıl metin (tamamı) → ${yerGoster(x.hedef ?? '')}`, ...asil(x).split('\n').map((l) => `│ ${l}`), 'Metnin sonu.', '',
-      ...(x.cwd ? [`yalnız dizin: ${gorunur(x.cwd)}`] : []), ...(x.profile ? [`yalnız profil: ${gorunur(x.profile)}`] : []),
-      'Gerekçe:', gorunur(x.gerekce), ...(x.kanit?.length ? ['', `işler: ${x.kanit.join(', ')}`] : []),
-      ...(acikMi(m) && !karar ? ['', `Yalnız bilgisayardan: coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`] : [])].join('\n'),
-    ...(karar ? { buttons: [[{ text: '✅ Bu metni onayla', data: `D:${m.ad}:ok:${m.iz}` }, { text: '❌ Reddet', data: `D:${m.ad}:no:${m.iz}` }]] } : {}),
-  };
+// One proposal in full, with its own buttons (D:…): the only place a cut one can be approved. It may take several
+// messages; no buttons when any of its text is missing from what is sent (max: sendTo's limit).
+export function retroAyrinti(m: Madde & { x: Bekleyen }, max: number): { doc: TgDoc; buttons?: { text: string; data: string }[][] } {
+  const x = m.x, metin = [`→ ${yerGoster(x.hedef ?? '')}`, ...asil(x).split('\n').map((l) => `│ ${l}`), 'Metnin sonu.'].join('\n');
+  const yap = (neden?: string): TgDoc => ({
+    title: `🔎 öneri #${x.n} (${x.hafta}) · ${TUR_ADI[x.tur]}`, duz: true,
+    body: maskele([`${YALNIZ_MAC.includes(x.tur) ? 'Önerilen' : 'Yazılacak'} asıl metin (tamamı) ${redact(metin)}`, '',
+      ...(x.cwd ? [`yalnız dizin: ${alan(x.cwd)}`] : []), ...(x.profile ? [`yalnız profil: ${alan(x.profile)}`] : []),
+      ...(acikMi(m) && neden ? [`🖥 Yalnız bilgisayardan: ${neden}. coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}`, ''] : []),
+      'Gerekçe:', alan(x.gerekce), ...(x.kanit?.length ? ['', `işler: ${alan(x.kanit.join(', '))}`] : [])].join('\n')),
+  });
+  const neden = YALNIZ_MAC.includes(x.tur) ? MAC_NEDEN[x.tur] : telefonEngeli(x);
+  if (neden || !acikMi(m)) return { doc: yap(neden) };
+  const doc = yap(), duz = (s: string) => s.replaceAll('\n', '');
+  if (!duz(renderTg(doc, { max }).map((p) => p.plain).join('')).includes(duz(metin))) return { doc: yap('metin telefonda birebir gösterilemiyor') };
+  return { doc, buttons: [[{ text: '✅ Bu metni onayla', data: `D:${m.ad}:ok:${m.iz}` }, { text: '❌ Reddet', data: `D:${m.ad}:no:${m.iz}` }]] };
 }

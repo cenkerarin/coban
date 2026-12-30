@@ -2242,7 +2242,7 @@ export class Hub extends EventEmitter {
   }
   retroBul(hafta: string, n: number): Bekleyen | undefined {
     const x = retroOku(hafta)?.oneriler.find((y) => y.n === n);
-    return x && { ...x, hafta, hedef: x.hedef ?? retroHedef(x, hafta, { cfg: this.cfg }) };
+    return x && { ...x, hafta, hedef: x.karar && x.hedef ? x.hedef : retroHedef(x, hafta, { cfg: this.cfg }) };   // undecided: where it would really go, whatever the file says
   }
   retroIz(x: Bekleyen): string { return oneriIz(x, x.hafta, { cfg: this.cfg }); }
 
