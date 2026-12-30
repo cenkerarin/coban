@@ -7,7 +7,7 @@ import { EventEmitter } from 'node:events';
 import { execFileSync } from 'node:child_process';
 import { canDesktopNotify, desktopNotify, type Notifier } from './notify.ts';
 import { Agent, ERROR_LABEL, errorKind, keyBytes, maskLimitText, type DeliveryResult, type Msg, type Role, type Status } from './agent.ts';
-import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, orkCwd, orkId, orkUsers, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, yoneticiler, enCokIsci, type ApprovalRule, type Config, type OrkUser, type Profile, type TelegramUser } from './config.ts';
+import { BIN_DIR, checkName, configStamp, DEFAULT_SOCK, geceAyar, gateClasses, gatePolicyWarnings, gateRule, loadConfig, MAX_MATCH_TEXT, olayAyar, orkCwd, orkId, orkUsers, ROOT, ruleMatches, roleOf, ruleRegex, runAsOf, saveRules, SOCK, STATE_DIR, TG_AD_RE, telegramUsers, yoneticiler, enCokIsci, type ApprovalRule, type Config, type OrkUser, type Profile, type TelegramUser } from './config.ts';
 import { accountKey, agentBreakdown, agentLimit, agentLogAge, agentTokens, allUsage, applyLimits, buildCost, forecast, isClaude, profileUsageBase, serverUsage, tokTotal, type AccountUsage, type CostInput, type CostSummary, type Tok } from './usage.ts';
 import { UsagePoller } from './usage-fetch.ts';
 import { appendHistory, loadGateSeq, readHistory, saveGateSeq, type HistoryEntry } from './history.ts';
@@ -20,6 +20,7 @@ import { gateRunOf, runGate, type GateRunResult } from './gate-run.ts';
 import { readSession, resumeNotice, sessionPath, writeSession, type Pending } from './session.ts';
 import { redact } from './redact.ts';
 import { bekleyenler, gecenHafta, haftaAralik, notlarBayt, oncekiHafta, orkestraNotlari, reddedilenler, retroKarar, retroOku, retroOner, retroOzet, retroTalimat, type Bekleyen } from './retro.ts';
+import { geceAdim, geceDurAc, geceDurdurMetni, geceDurumOku, geceDurumYaz, geceElle, geceGorunum, geceSorunlari, geceTalimat, sabahAn, sabahTalimat, type GeceDurum, type GeceGorunum } from './gece.ts';
 import { claudeTokenName, hasSecret, isClaudeCmd, readSecretSync, secretsDir } from './secrets.ts';
 import { fileDir, FILE_MAX } from './telegram.ts';
 import { CAPTION_MAX, checkSendFile, defaultRoots, MAX_FILES, personSendFile, readPersonFile, resolveRoots, type SendFile } from './tgfile.ts';
@@ -69,7 +70,7 @@ export const WORKER_COMMANDS = ['post', 'send', 'inbox', 'board', 'agents', 'rea
 const PRIVILEGED = new Set(['spawn', 'approve', 'approve_option', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'retro_oner']);
 // RPC methods only the human may call (user token): permissions, other agents' credentials, deciding on a plan or a gate.
 // The orchestrator can't decide a gate either: a gate is the human's word on an irreversible step (`coban gate`).
-const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar', 'retro_baslat', 'retro_karar']);
+const USER_ONLY = new Set(['rule_add', 'rule_rm', 'agent_token', 'plan_approve', 'plan_reject', 'gate_decide', 'approve_option', 'olay_ice_aktar', 'retro_baslat', 'retro_karar', 'gece_simdi', 'gece_dur', 'gece_ac']);
 // Added-later events (olay_ekle): the user or the orchestrator; a worker only its own task's PR as open (K8), checked in
 // Hub.olayEkle. Not in PRIVILEGED for that exception, but a tokenless caller still needs the human's yes in the TUI.
 const OLAY_EKLE_MAX = 500;
@@ -129,6 +130,7 @@ export function describeRequest(method: string, p: any): string[] {
     return out;
   }
   for (const k of fields[method] ?? Object.keys(p ?? {})) if (p?.[k] !== undefined) out.push(`${k}: ${v(p[k])}`);
+  if (method === 'gece_simdi') out.push('(ana orkestratöre gece vardiyası talimatını şimdi yazar)');
   if (method === 'agent_token') out.push('(bu agent adına komut çalıştırma yetkisi verir)');
   return out;
 }
@@ -530,22 +532,23 @@ export class Hub extends EventEmitter {
     this.cfg = cfg;
     let n = 0;
     setInterval(() => {
-      if (++n % 25 === 0) { this.checkLimits(); this.gateReportSweep(); this.refreshConfig(); this.kisiDenetle(); }   // ~10 s: reads session logs, keep it off the 400 ms path
+      if (++n % 25 === 0) { this.checkLimits(); this.gateReportSweep(); this.refreshConfig(); this.kisiDenetle(); this.geceTik(); }   // ~10 s: reads session logs, keep it off the 400 ms path
       for (const a of this.agents.values()) a.tick(); this.autoApprove(); this.watchdog();
     }, 400).unref();
     this.on('change', () => this.markFinished());
     this.on('change', () => this.drainQueue());
     this.on('change', () => this.saveSession());
     this.on('change', () => this.quiesceWatch());
+    this.on('change', () => { if (this.geceBekler) queueMicrotask(() => this.geceTik()); });   // the orchestrator may be free now
     this.on('config', () => queueMicrotask(() => this.kisiDenetle()));   // may fire inside a spawn: after it
     this.warnGatePolicy();
   }
 
-  // Gate settings coban can't apply as written: told to the user once per distinct line (startup, config reload).
+  // Gate (and night shift) settings coban can't apply as written: told to the user once per distinct line (startup, config reload).
   private gateWarned = new Set<string>();
   private runAsSecretWarned = new Set<string>();   // profile:key pairs already warned about (runAs argv)
   private warnGatePolicy() {
-    for (const w of gatePolicyWarnings(this.cfg)) {
+    for (const w of [...gatePolicyWarnings(this.cfg), ...geceSorunlari(this.cfg, geceAyar(this.cfg))]) {
       if (this.gateWarned.has(w)) continue;
       this.gateWarned.add(w);
       try { this.post('coban', 'user', `config uyarısı: ${w}`); } catch {}
@@ -2174,6 +2177,93 @@ export class Hub extends EventEmitter {
     return { hafta, ozet, gonderildi: !!orch };
   }
 
+  // ── night shift (src/gece.ts) ──
+  // Only the hub that owns the socket runs it (startGece, like the session record). geceBekler: a message is due and the
+  // orchestrator couldn't take it; every change looks again.
+  private geceSt?: GeceDurum;
+  private geceCalisir = false;
+  private geceBekler = false;
+  private geceIcinde = false;
+  private geceYazHata = false;
+  private get geceDurum(): GeceDurum { return (this.geceSt ??= geceDurumOku()); }
+  private geceKaydet(st: GeceDurum) { geceDurumYaz(st); this.geceSt = st; }
+  // The managers, when some linked people aren't; else everyone linked.
+  private geceHedef(): string[] {
+    const y = yoneticiler(this.cfg);
+    return y.length && y.length < telegramUsers(this.cfg).length ? y.map((ad) => `user:${ad}`) : ['user'];
+  }
+  // One line for the history and the TUI's feed.
+  private geceKayit(text: string, by?: string) { this.record({ ts: Date.now(), kind: 'event', id: 'coban', text, ...(by ? { by } : {}) }); this.emit('gece', { text, by }); }
+  private geceHaber(metin: string) { for (const to of this.geceHedef()) try { this.post('coban', to, metin); } catch {} }
+
+  startGece() {
+    this.geceCalisir = true;
+    const hata = this.geceDurum.dosyaHata;
+    if (hata && geceAyar(this.cfg)) this.geceHaber(`gece vardiyası durduruldu: ${hata}; açmak için: coban gece ac`);
+    this.geceTik();
+  }
+
+  // Why the main orchestrator can't take a message at this moment, or undefined. Only an idle one gets it: typed at once,
+  // never left in an inbox that a crash loses or a limit empties hours later.
+  private geceEngel(): string | undefined {
+    if (this.quiesced()) return 'Çoban yeniden başlatılıyordu';
+    const a = this.agents.get(this.orchestratorId);
+    if (!a || a.exitCode !== null) return 'orkestratör kapalı';
+    const neden: Partial<Record<Status, string>> = { limited: 'orkestratör kullanım limitinde', blocked: 'orkestratör izin ya da cevap bekliyor', error: 'orkestratör çalışamıyor (giriş ya da sağlayıcı hatası)', starting: 'orkestratör henüz açılıyor', working: 'orkestratör meşgul' };
+    return a.status === 'idle' ? undefined : neden[a.status] ?? 'orkestratör kapalı';
+  }
+
+  // One look at the clock (every ~10 s). The new state is on disk before anything is sent; if it can't be stored nothing
+  // is sent, or a restart would run the same night twice.
+  geceTik() {
+    if (!this.geceCalisir || this.kapaniyor || this.geceIcinde) return;
+    this.geceIcinde = true;
+    try {
+      const a = geceAyar(this.cfg), now = this.now(), engel = this.geceEngel(), eski = this.geceDurum;
+      const { st, isler } = geceAdim(eski, a, now, engel);
+      if (JSON.stringify(st) !== JSON.stringify(eski)) {
+        try { this.geceKaydet(st); this.geceYazHata = false; }
+        catch (e: any) {
+          if (!this.geceYazHata) this.geceHaber(`gece vardiyası çalışamıyor: durum dosyası yazılamadı (${e?.code ?? 'hata'})`);
+          this.geceYazHata = true;
+          return;
+        }
+      }
+      this.geceBekler = !!a && !!engel && (st.son?.durum === 'bekliyor' || (!!st.ozet && now >= sabahAn(a, st.ozet.sonra)));
+      for (const x of isler) {
+        if (x.t === 'kayit') this.geceKayit(x.metin);
+        else if (x.t === 'haber') this.geceHaber(x.metin);
+        else this.post('coban', this.orchestratorId, x.t === 'basla' ? geceTalimat(a!, now) : sabahTalimat(a!, now, x.den, this.geceHedef()));
+      }
+    } finally { this.geceIcinde = false; }
+  }
+
+  geceBak(): GeceGorunum { return geceGorunum(this.geceDurum, this.cfg, geceAyar(this.cfg), this.now()); }
+
+  // A busy orchestrator gets it when it is free; a closed or limited one is said at once, the user is there.
+  private geceSimdi(by: string): GeceGorunum & { sirada: boolean } {
+    this.refreshConfig();
+    const a = geceAyar(this.cfg), orch = this.orchestratorId, st = this.agents.get(orch)?.status, engel = this.geceEngel();
+    if (!a) throw new Error(geceSorunlari(this.cfg)[0] ?? 'gece vardiyası kapalı: config.json\'da "gece" yok');
+    if (engel && (this.quiesced() || (st !== 'working' && st !== 'blocked'))) throw new Error(`gece vardiyası başlatılmadı: ${engel}`);
+    const now = this.now();
+    this.geceKaydet(geceElle(this.geceDurum, a, now));
+    this.post('coban', orch, geceTalimat(a, now));
+    this.geceKayit('gece vardiyası elle başlatıldı', by);
+    return { ...this.geceBak(), sirada: !!engel };
+  }
+
+  private geceAcDur(dur: boolean, by: string): GeceGorunum {
+    const eski = this.geceDurum, a = this.agents.get(this.orchestratorId);
+    this.geceKaydet(geceDurAc(eski, dur, this.now()));
+    if (dur !== !!eski.dur) {
+      this.geceKayit(`gece vardiyası ${dur ? 'durduruldu' : 'açıldı'}`, by);
+      if (dur && eski.ozet && a?.exitCode === null) this.post('coban', a.id, geceDurdurMetni);   // a shift is under way
+    }
+    this.geceTik();
+    return this.geceBak();
+  }
+
   retroOnerle(p: any, caller: string): { hafta: string; eklenen: number[]; silinen: number } {
     const r = retroOner(Array.isArray(p.oneriler) ? p.oneriler : p, { hafta: typeof p.hafta === 'string' && p.hafta ? p.hafta : undefined, by: caller, olay: (e) => this.olay(e) });
     this.retroB = undefined;
@@ -2696,6 +2786,8 @@ export class Hub extends EventEmitter {
   async telefon(ad: string, method: string, p: any = {}): Promise<unknown> {
     const gorur = (sahip?: string) => this.telefonGorur(ad, sahip), is = (id: unknown) => this.telefonGorurIs(ad, String(id ?? ''));
     const no = (ne: string): never => { throw new Error(`${ne}: senin işin değil ya da yok`); };
+    // the night shift is the managers', whether or not anyone has an orchestrator of their own
+    if (method.startsWith('gece_') && !yoneticiler(this.cfg).includes(ad)) throw new Error('gece vardiyası yalnız yöneticinin');
     if (!orkUsers(this.cfg).length) return this.handle('user', method, p);
     p = { ...p, by: `telegram:${ad}` };
     switch (method) {
@@ -2881,6 +2973,11 @@ export class Hub extends EventEmitter {
       case 'olay': return { olaylar: this.olayOku(caller, by, p) };
       case 'olay_ekle': return this.olayEkle(caller, p, by);
       case 'olay_ice_aktar': return historyIceAktar({ cfg: this.cfg });   // user only (K6, once)
+      case 'gece_durum':
+        if (!this.privileged(caller) && caller !== 'anon') throw new Error('gece_durum yalnız kullanıcıdan veya orkestratörden');   // anon: the user's own terminal
+        return this.geceBak();
+      case 'gece_simdi': return this.geceSimdi(by);
+      case 'gece_dur': case 'gece_ac': return this.geceAcDur(method === 'gece_dur', by);
       case 'retro_baslat': return this.retroBaslat(p);
       case 'retro_oner': return this.retroOnerle(p, caller);
       case 'retro_karar': return this.retroKararVer(p, by);
@@ -3067,7 +3164,7 @@ export class Hub extends EventEmitter {
     });
     const old = process.umask(0o077);   // the socket is created 0600 (chmod below covers platforms that ignore umask)
     // The session record is taken over only once the socket is really ours (a refused second coban never reads it).
-    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.startOlaySaklama(); this.autoStartOrchestrator(); }); } finally { process.umask(old); }
+    try { this.server.listen(SOCK, () => { try { fs.chmodSync(SOCK, 0o600); } catch {} try { this.claimSession(); } catch {} this.startOlaySaklama(); this.startGece(); this.autoStartOrchestrator(); }); } finally { process.umask(old); }
     if (this.cfg.workerSocket?.path) this.listenWorker().catch((e) => { try { this.tellOrch(`işçi soketi açılamadı: ${oneLine(e?.message ?? String(e), 200)}`); } catch {} });
     this.beat();
     clearInterval(this.heartbeatTimer);

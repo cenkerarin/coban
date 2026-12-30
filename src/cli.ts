@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { appendProfile, CONFIG_PATH, loadConfig, nextAccount, ruleRegex, saveRules, SOCK, type ApprovalRule } from './config.ts';
+import { appendProfile, CONFIG_PATH, geceAyar, loadConfig, nextAccount, ruleRegex, saveRules, SOCK, type ApprovalRule } from './config.ts';
 import { repoMap, snippets } from './context.ts';
 import { allUsage, fmtAge, fmtEta, fmtTokens, pctLabel, renderCost, shownPct5h, type AccountUsage } from './usage.ts';
 import { readHistory } from './history.ts';
@@ -93,6 +93,8 @@ Agent'ların içinden (veya başka bir terminalden):
                                       (yalnız kullanıcı) öneriyi uygula / reddet: kural → rules (yalnız Mac), talimat →
                                       ~/.coban/orkestra-notlari.md (yeni orkestratör okur), skill → ~/.coban/retro/skill-<ad>.md,
                                       config → yalnız gösterilir, elle uygulanır
+  coban gece                          gece vardiyası (config "gece"): açık mı, sonraki saat, son gece ne oldu
+  coban gece simdi | dur | ac         (yalnız kullanıcı) hemen başlat | durdur | yeniden aç; dur/ac kalıcıdır
   coban eval cikar [--n 30] [--gun 60] [--sahip ad,ad] [--out dizin] [--tohum 1] [--belirsiz] [--maskeli]
                                       (yalnız kullanıcı) olay kaydından tekrar oynatılabilir görev seti: manifest.json + gorevler.jsonl
                                       (varsayılan ~/.coban/eval/<zaman>/, 0600); bitmiş, basSha'lı, metni tam görevler, %70 iyi / %30 kötü;
@@ -117,7 +119,7 @@ const inAgent = () => 'COBAN_TOKEN' in process.env || 'COBAN_AGENT' in process.e
 // The hub knows callers by token only: an agent's own COBAN_TOKEN. A human's terminal has none; its privileged
 // requests (spawn/approve/key/kill/rule) wait for a "y" in the coban window.
 const token = () => process.env.COBAN_TOKEN ?? '';
-const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide', 'olay_ekle', 'olay_ice_aktar', 'retro_baslat', 'retro_oner', 'retro_karar']);
+const NEEDS_CONFIRM = new Set(['spawn', 'approve', 'key', 'kill', 'merge', 'rule_add', 'rule_rm', 'plan_set', 'plan_approve', 'plan_reject', 'gate_decide', 'olay_ekle', 'olay_ice_aktar', 'retro_baslat', 'retro_oner', 'retro_karar', 'gece_simdi', 'gece_dur', 'gece_ac']);
 
 function call(method: string, params: object): Promise<any> {
   return new Promise((resolve, reject) => {
@@ -395,6 +397,7 @@ async function main() {
     }
     case 'olay': return olayCmd(pos, flags, print);
     case 'retro': return retroCmd(pos, flags, print);
+    case 'gece': return geceCmd(pos, print);
     case 'eval': return evalCmd(pos, flags, print);
     case 'usage': {
       // Works without a running coban too (then 'limited' is unknown → false).
@@ -622,6 +625,23 @@ async function retroCmd(pos: string[], flags: Record<string, string | true>, pri
     }
     default: console.error('kullanım: coban retro [--hafta h] | oner <dosya> | liste | karar <n> evet|hayir (coban help)'); process.exit(2);
   }
+}
+
+// `coban gece …`: through the hub; from the user's terminal with no hub running, dur / ac / the status straight on the file.
+async function geceCmd(pos: string[], print: (r: unknown, text: () => string) => void) {
+  const G = await import('./gece.ts');
+  const is = pos.length > 1 ? undefined : G.geceIs(pos[0]);
+  if (!is) { console.error('kullanım: coban gece [simdi|dur|ac]'); process.exit(2); }
+  if (is !== 'durum' && inAgent()) { console.error(`coban gece ${is} yalnız kullanıcıdan (agent içinden değil)`); process.exit(1); }
+  let r: any;
+  try { r = await call(`gece_${is}`, {}); } catch (e: any) {
+    if (inAgent() || is === 'simdi' || !NO_HUB.test(e.message)) throw e;
+    let st = G.geceDurumOku();
+    if (is !== 'durum') G.geceDurumYaz(st = G.geceDurAc(st, is === 'dur', Date.now()));
+    const cfg = loadConfig();
+    r = G.geceGorunum(st, cfg, geceAyar(cfg), Date.now());
+  }
+  return print(r, () => G.geceCevap(is, r));
 }
 
 // `coban olay …` (docs/specs/2026-12-24-olay-kaydi-design.md §5.6, §10). Reading: inside an agent always through the

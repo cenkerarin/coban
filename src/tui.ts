@@ -373,6 +373,8 @@ export class Tui {
       if (e.kind === 'oner') this.event(e.from ?? 'coban', '◇', GOLD, `retro önerisi (${e.hafta}): ${Array.isArray(e.n) ? e.n.length : 1} öneri onay bekliyor`, RETRO_HINT);
       else this.event('user', e.karar === 'evet' ? '◆' : '✗', e.karar === 'evet' ? MARK : DIM, `retro #${e.n} ${e.karar === 'evet' ? 'onaylandı' : 'reddedildi'}${e.by && e.by !== 'mac' ? ` (${e.by})` : ''}`);
     });
+    // the hub has written it to the history already: feed only
+    hub.on('gece', (e: { text: string; by?: string }) => { this.events.push({ ts: Date.now(), id: 'coban', glyph: '☾', color: GOLD, text: `${e.text}${e.by && e.by !== 'mac' ? ` (${e.by})` : ''}` }); this.schedule(); });
     hub.on('gate', (e: { kind: 'open' | 'yes' | 'no'; seq: number; from: string; title: string; by?: string }) => {
       if (e.kind === 'open') this.event(e.from, '⛔', GATE_RED, `gate #${e.seq}: ${e.title}`, GATE_HINT);
       else if (e.kind === 'yes' && e.by?.startsWith('policy:')) this.event(e.from, '✔', MARK, `gate #${e.seq} otomatik onaylandı (${e.by}): ${e.title}`);

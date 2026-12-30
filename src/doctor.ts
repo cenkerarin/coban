@@ -4,10 +4,11 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { CONFIG_PATH, orkCwd, orkUsers, SOCK, telegramUsers, yoneticiler } from './config.ts';
+import { CONFIG_PATH, geceAyar, orkCwd, orkUsers, SOCK, telegramUsers, yoneticiler } from './config.ts';
 import { claudeTokenName, hasSecret, readSecret, secretBackend, secretsDir, secretWrittenAt, setupHint, type Exec } from './secrets.ts';
 import { readToken, type TokenRead } from './usage-fetch.ts';
 import type { Profile } from './config.ts';
+import { geceSorunlari } from './gece.ts';
 import { SECRET_NAME } from './telegram.ts';
 
 export type Check = { name: string; status: 'ok' | 'warn' | 'fail'; msg: string; hint?: string };
@@ -123,6 +124,12 @@ export async function runDoctor(opts: DoctorOpts = {}): Promise<Check[]> {
 
   if (orkUsers(cfg).length && !yoneticiler(cfg).length) add('telefon', 'warn', 'sahipsiz işlerin ve ana orkestratörün bildirimi kimseye gitmez', "telegram.users'ta bir kişiye \"rol\": \"kurucu\" ver");
   for (const u of telegramUsers(cfg)) if (u.enCokIsci !== undefined && !(Number.isInteger(u.enCokIsci) && u.enCokIsci >= 1)) add(`işçi sınırı ${u.ad}`, 'warn', `enCokIsci geçersiz (${JSON.stringify(u.enCokIsci)}); sınır uygulanmaz`, '1 ya da daha büyük bir tam sayı yaz');
+
+  if (cfg?.gece !== undefined) {
+    const a = geceAyar(cfg), sorun = geceSorunlari(cfg, a);
+    if (sorun.length) add('gece vardiyası', a ? 'warn' : 'fail', sorun.join('; '), 'config\'teki "gece" alanını düzelt (README: Gece vardiyası)');
+    else add('gece vardiyası', 'ok', `her gece ${a!.saat}, özet ${a!.sabah}${a!.tz ? ` (${a!.tz})` : ' (sistem saati)'}, en çok ${a!.enCokIs} iş`);
+  }
 
   // Secret backend, and whether the bot token is readable — only its state, never its value.
   const backend = secretBackend(env);

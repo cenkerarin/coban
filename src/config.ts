@@ -41,6 +41,7 @@ export type Config = {
   prices?: Record<string, { in: number; out: number; cacheRead: number }>;   // optional USD per 1M tokens by model (exact id or a substring like "sonnet"); without it `coban cost` shows tokens only
   olay?: OlayConfig;             // structured event log (src/olay.ts); see olayAyar for defaults
   retro?: RetroConfig;           // weekly review (`coban retro`); see retroAyar
+  gece?: GeceConfig;             // night shift (`coban gece`, src/gece.ts); absent = off; see geceAyar
   profiles: Profile[];
 };
 
@@ -210,6 +211,41 @@ export function olayUyarilari(cfg: Config): string[] {
   }
   return out;
 }
+
+// Night shift (src/gece.ts). saat: when the main orchestrator is asked, every night; sabah: when it is asked for the
+// summary (default 09:00); enCokIs: at most this many code jobs a night (default 2); talimat: a file with the user's own
+// directions, read again every night; tz: an IANA zone (default the system's).
+export type GeceConfig = { saat?: string; sabah?: string; enCokIs?: number; talimat?: string; tz?: string };
+export type GeceAyar = { saat: string; sabah: string; enCokIs: number; talimat?: string; tz?: string };
+export const GECE_SABAH = '09:00', GECE_IS = 2, GECE_IS_MAX = 10;
+const SAAT_RE = /^([01]\d|2[0-3]):[0-5]\d$/;
+const saatOk = (x: unknown): x is string => typeof x === 'string' && SAAT_RE.test(x);
+const tzOk = (x: unknown): x is string => { try { new Intl.DateTimeFormat('en-US', { timeZone: x as string }); return typeof x === 'string' && !!x; } catch { return false; } };
+const isOk = (x: unknown): x is number => Number.isInteger(x) && (x as number) >= 1 && (x as number) <= GECE_IS_MAX;
+const yolOk = (x: unknown): x is string => typeof x === 'string' && path.isAbsolute(expand(x));
+
+// The checked settings and what is wrong with them. No usable time to run at (saat, tz, or both messages at the same
+// time) → no ayar, the shift is off: never at a guessed time. Anything else invalid → its default.
+function geceOku(cfg?: Config): { ayar?: GeceAyar; sorun: string[] } {
+  const g = cfg?.gece as unknown;
+  if (g === undefined) return { sorun: [] };
+  if (g === null || typeof g !== 'object' || Array.isArray(g)) return { sorun: ['gece: nesne olmalı; gece vardiyası kapalı'] };
+  const x = g as Record<string, unknown>, v = (y: unknown) => JSON.stringify(y), sorun: string[] = [];
+  const kapali = (m: string) => { sorun.push(`${m}; gece vardiyası kapalı`); };
+  const sabah = saatOk(x.sabah) ? x.sabah : GECE_SABAH;
+  if (!saatOk(x.saat)) kapali(x.saat === undefined ? 'gece.saat: yok ("SS:DD" gerekli, ör. "02:00")' : `gece.saat: ${v(x.saat)} geçersiz ("SS:DD" olmalı, ör. "02:00")`);
+  if (x.tz !== undefined && !tzOk(x.tz)) kapali(`gece.tz: ${v(x.tz)} bilinmeyen saat dilimi (ör. "Europe/Istanbul")`);
+  if (x.saat === sabah) kapali(`gece.sabah: gece.saat ile aynı (${sabah})`);
+  const ayar = sorun.length ? undefined : { saat: x.saat as string, sabah, enCokIs: isOk(x.enCokIs) ? x.enCokIs : GECE_IS,
+    ...(yolOk(x.talimat) ? { talimat: expand(x.talimat) } : {}), ...(x.tz !== undefined ? { tz: x.tz as string } : {}) };
+  if (x.sabah !== undefined && !saatOk(x.sabah)) sorun.push(`gece.sabah: ${v(x.sabah)} geçersiz ("SS:DD" olmalı); ${GECE_SABAH} kullanılıyor`);
+  if (x.enCokIs !== undefined && !isOk(x.enCokIs)) sorun.push(`gece.enCokIs: ${v(x.enCokIs)} geçersiz (1-${GECE_IS_MAX} arası tam sayı); ${GECE_IS} kullanılıyor`);
+  if (x.talimat !== undefined && !yolOk(x.talimat)) sorun.push('gece.talimat: mutlak yol (ya da ~/…) olmalı; yok sayıldı');
+  for (const k of Object.keys(x)) if (!['saat', 'sabah', 'enCokIs', 'talimat', 'tz'].includes(k)) sorun.push(`gece.${k}: bilinmeyen alan; yok sayıldı`);
+  return { ...(ayar ? { ayar } : {}), sorun };
+}
+export const geceAyar = (cfg?: Config): GeceAyar | undefined => geceOku(cfg).ayar;
+export const geceUyarilari = (cfg: Config): string[] => geceOku(cfg).sorun;
 
 // telegram.source: updates come from an external command instead of getUpdates (src/update-source.ts). cmd: argv,
 // cmd[0] an absolute path, run without a shell. maxAgeSec: a message older than this is acked but not handled, and its
