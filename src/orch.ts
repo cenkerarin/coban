@@ -106,7 +106,7 @@ export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S
   return new Promise((resolve) => {
     const child = spawn('/bin/sh', ['-c', cmd], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     const pgid = child.pid;
-    let so = '', se = '', code: number | null = null, expired = false, timedOut = false, done = false;
+    let so = '', se = '', code: number | null = null, expired = false, timedOut = false, done = false, gone = false;
     const keep = (old: string, d: string) => (old + d).slice(-VERIFY_KEEP_OUT);
     child.stdout?.setEncoding('utf8').on('data', (d: string) => { so = keep(so, d); });
     child.stderr?.setEncoding('utf8').on('data', (d: string) => { se = keep(se, d); });
@@ -121,7 +121,7 @@ export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S
     const timer = setTimeout(() => {
       expired = true;
       timedOut = code === null;
-      if (!pgid) return finish();
+      if (!pgid || gone) return finish();
       signalGroup(pgid, 'SIGTERM');
       const killAt = Date.now() + graceMs;
       const poll = () => {
@@ -136,7 +136,14 @@ export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S
       if (!exitHook) { exitHook = true; process.on('exit', () => { for (const g of liveGroups) signalGroup(g, 'SIGKILL'); }); }
     }
     child.on('error', (e) => { se = keep(se, e.message); finish(); });   // e.g. the directory is gone
-    child.on('exit', (c) => { code = c ?? 1; });
+    // sh ended but its output is still held open: once its group is empty the number may be given to someone else, so
+    // from then on nothing is ever sent to it.
+    const watch = () => {
+      if (done || expired || !pgid) return;
+      if (groupAlive(pgid)) setTimeout(watch, 1000);
+      else { gone = true; liveGroups.delete(pgid); }
+    };
+    child.on('exit', (c) => { code = c ?? 1; watch(); });
     child.on('close', () => { if (!expired) finish(); });
   });
 }

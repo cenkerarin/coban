@@ -52,6 +52,14 @@ test('an exit code of its own is not a time out, even with a background process 
   const r = await runVerify('sleep 60 & echo $! > bg; exit 3', dir, 500, 200);
   assert.deepEqual([r.code, r.timedOut], [3, false]);
   assert.ok(!running(Number(read(path.join(dir, 'bg')))));
+  // the holder left the group (own session): the empty group's number is never signalled, the run still ends at the limit
+  const kill = process.kill, sent: unknown[] = [];
+  process.kill = ((p: number, sig?: string | number) => { if (p < 0 && sig !== 0) sent.push([p, sig]); return kill.call(process, p, sig); }) as typeof process.kill;
+  try {
+    const js = "const c=require('child_process').spawn('sleep',['60'],{detached:true,stdio:'inherit'});require('fs').writeFileSync('ayri',String(c.pid));c.unref()";
+    const e = await runVerify(`"${process.execPath}" -e "${js}"; exit 4`, dir, 2500, 200);
+    assert.deepEqual([e.code, e.timedOut, sent], [4, false, []]);
+  } finally { process.kill = kill; try { process.kill(Number(read(path.join(dir, 'ayri'))), 'SIGKILL'); } catch {} }
   assert.equal((await runVerify('true', path.join(dir, 'yok'), 5000)).code, 1, 'missing directory: a failure, not a crash');
 });
 
