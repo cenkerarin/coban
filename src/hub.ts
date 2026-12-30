@@ -2185,6 +2185,7 @@ export class Hub extends EventEmitter {
   private geceBekler = false;
   private geceIcinde = false;
   private geceYazHata = false;
+  private geceHata = false;
   private get geceDurum(): GeceDurum { return (this.geceSt ??= geceDurumOku()); }
   private geceKaydet(st: GeceDurum) { geceDurumYaz(st); this.geceSt = st; }
   // The managers, when some linked people aren't; else everyone linked.
@@ -2220,7 +2221,7 @@ export class Hub extends EventEmitter {
     this.geceIcinde = true;
     try {
       const a = geceAyar(this.cfg), now = this.now(), engel = this.geceEngel(), eski = this.geceDurum;
-      const { st, isler } = geceAdim(eski, a, now, engel);
+      const { st, isler } = geceAdim(eski, a ?? (this.cfg.gece !== undefined ? 'hatali' : undefined), now, engel);
       if (JSON.stringify(st) !== JSON.stringify(eski)) {
         try { this.geceKaydet(st); this.geceYazHata = false; }
         catch (e: any) {
@@ -2235,6 +2236,9 @@ export class Hub extends EventEmitter {
         else if (x.t === 'haber') this.geceHaber(x.metin);
         else this.post('coban', this.orchestratorId, x.t === 'basla' ? geceTalimat(a!, now) : sabahTalimat(a!, now, x.den, this.geceHedef()));
       }
+      this.geceHata = false;
+    } catch (e: any) {   // the night shift must never take the hub down; said once until it works again
+      if (!this.geceHata) { this.geceHata = true; this.geceHaber(`gece vardiyası çalışamıyor: ${e?.message ?? e}`); }
     } finally { this.geceIcinde = false; }
   }
 

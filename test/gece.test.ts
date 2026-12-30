@@ -29,7 +29,7 @@ const temizle = () => fs.rmSync(path.dirname(DOSYA), { recursive: true, force: t
 // A walk through time on the pure step: `git(ts, engel)` returns what it did.
 const yurut = (a: GeceAyar | undefined = A, st: GeceDurum = { v: 1 }) => {
   const y = {
-    st, a: a as GeceAyar | undefined,
+    st, a: a as GeceAyar | 'hatali' | undefined,
     git(ts: number, engel?: string): string[] {
       const r = G.geceAdim(y.st, y.a, ts, engel);
       y.st = JSON.parse(JSON.stringify(r.st));   // as after a restart: only what is on disk
@@ -184,6 +184,56 @@ test('elle başlatma: yakınındaki gece ayrıca çalışmaz, uzaktaki çalış�
   assert.deepEqual(y.git(ist('2027-01-01', '09:00')), ['sabah']);
 });
 
+test('config\'te "gece" hatalıyken durum korunur, vardiya başlamaz; kaldırılınca düşen özet ve gece geçmişe yazılır', () => {
+  const y = yurut();
+  y.git(ist('2026-12-29', '22:00')); y.git(ist('2026-12-30', '02:00'));
+  y.a = 'hatali';
+  assert.deepEqual(y.git(ist('2026-12-30', '08:00')), []);
+  y.a = A;
+  assert.deepEqual(y.git(ist('2026-12-30', '08:01')), []);
+  assert.deepEqual(y.git(ist('2026-12-30', '09:00')), ['sabah'], 'özet kaybolmadı');
+  assert.deepEqual(y.git(ist('2026-12-31', '02:00'), 'orkestratör meşgul'), []);
+  y.a = 'hatali';
+  assert.deepEqual(y.git(ist('2026-12-31', '02:10')), [], 'hatalıyken başlamaz');
+  y.a = A;
+  assert.deepEqual(y.git(ist('2026-12-31', '02:20')), ['basla'], 'bekleyen gece kaybolmadı');
+  y.git(ist('2026-12-31', '09:00'));
+  y.a = 'hatali';   // wrong through the whole night: said so, not "Çoban kapalıydı"
+  for (const s of ['01:00', '02:00', '05:00']) assert.deepEqual(y.git(ist('2027-01-01', s)), []);
+  y.a = A;
+  assert.deepEqual(y.git(ist('2027-01-01', '10:00')), ['gece vardiyası çalışamadı (2027-01-01 02:00): config\'te "gece" ayarı hatalıydı']);
+  assert.equal(y.st.hatali, undefined);
+
+  y.git(ist('2027-01-02', '02:00'));
+  y.a = undefined;
+  assert.match(y.kayit(ist('2027-01-02', '03:00')).join(), /"gece" config'ten kaldırıldı: .*sabah özeti istenmeyecek/);
+  y.git(ist('2027-01-02', '03:00'));
+  assert.deepEqual(y.kayit(ist('2027-01-02', '03:01')), [], 'bir kez');
+  y.a = A;
+  y.git(ist('2027-01-02', '22:00')); y.git(ist('2027-01-03', '02:00'), 'orkestratör meşgul');
+  y.a = undefined;
+  assert.match(y.kayit(ist('2027-01-03', '02:10')).join(), /"gece" config'ten kaldırıldı: bekleyen gece \(2027-01-02\) çalışmayacak/);
+  for (const a of [undefined, 'hatali'] as const) assert.deepEqual(G.geceAdim({ v: 1 }, a, 0), { st: { v: 1 }, isler: [] }, 'hiç kurulmadıysa iz bırakmaz');
+});
+
+test('simdi, önceki özet beklerken ya da bir saat içinde istenecekken reddedilir; özet yine gelir, sonra başlatılır', () => {
+  const kur = () => { const y = yurut(); y.git(ist('2026-12-29', '22:00')); y.git(ist('2026-12-30', '02:00')); return y; };
+  const gec = kur();
+  assert.deepEqual(gec.git(ist('2026-12-30', '09:05'), 'orkestratör meşgul'), []);
+  assert.throws(() => G.geceElle(gec.st, A, ist('2026-12-30', '09:10')), /özeti henüz istenmedi \(2026-12-30 09:00\)/);
+  assert.deepEqual(gec.git(ist('2026-12-30', '09:15')), ['sabah']);
+  gec.st = G.geceElle(gec.st, A, ist('2026-12-30', '09:16'));
+  for (let t = ist('2026-12-30', '09:16'); t < ist('2026-12-31', '02:00'); t += 7 * DK) assert.deepEqual(gec.git(t), [], 'erken "bitti" yok');
+  gec.git(ist('2026-12-31', '02:00'));
+  assert.deepEqual(gec.git(ist('2026-12-31', '09:00')), ['sabah'], 'elle başlatılanın özeti de istenir');
+  const az = kur();
+  assert.throws(() => G.geceElle(az.st, A, ist('2026-12-30', '08:50')), /özeti henüz istenmedi/);
+  assert.deepEqual(az.git(ist('2026-12-30', '09:00')), ['sabah']);
+  const gece = kur();   // well before the morning: one summary for both
+  gece.st = G.geceElle(gece.st, A, ist('2026-12-30', '04:00'));
+  assert.deepEqual(gece.git(ist('2026-12-30', '09:00')), ['sabah']);
+});
+
 test('ayar denetimi: hatalı saat/tz kapatır, gerisi varsayılana düşer; hepsi söylenir (doctor da)', async () => {
   const g = (gece: unknown) => ({ profiles: [], gece }) as unknown as Config;
   assert.equal(geceAyar(g(undefined)), undefined);
@@ -302,6 +352,40 @@ test('hub: durum yazılamazsa hiçbir şey gönderilmez (kullanıcıya bir kez s
   await b.h.handle('user', 'gece_ac', {});
   b.at(ist('2027-01-01', '02:00'));
   assert.equal(gelen(b.h).length, 1);
+});
+
+test('hub: config hatası süren vardiyanın özetini silmez; "gece" kaldırılınca düşen özet geçmişte', () => {
+  temizle();
+  const { h, at } = saatli(mk(), ist('2026-12-29', '22:00')), iyi = h.cfg.gece, olay: string[] = [];
+  h.on('gece', (e: any) => olay.push(e.text));
+  const a = ork(h);
+  at(ist('2026-12-30', '02:00')); (a as any).setStatus('idle');
+  h.cfg.gece = { saat: '2:00' }; at(ist('2026-12-30', '08:00'));
+  h.cfg.gece = iyi; at(ist('2026-12-30', '08:01'));
+  at(ist('2026-12-30', '09:00')); (a as any).setStatus('idle');
+  assert.match(gelen(h).at(-1)!, /^\[coban gece · sabah/);
+  at(ist('2026-12-31', '02:00'));
+  delete h.cfg.gece; at(ist('2026-12-31', '03:00'));
+  assert.match(olay.at(-1)!, /kaldırıldı.*sabah özeti istenmeyecek/);
+});
+
+test('hub: zamanı aralık dışı durum dosyası hub\'ı düşürmez; beklenmeyen hata bir kez söylenir', () => {
+  for (const n of [9e15, 8.64e15, 5e14, -7e13]) for (const x of [{ ozet: { den: 5, sonra: n } }, { ozet: { den: n, sonra: 5 } }, { elle: n }, { kurulu: n }, { son: { gece: '2026-12-29', an: n, durum: 'bekliyor' } }, { son: { gece: '2026-12-29', an: 5, durum: 'basladi', at: n } }]) {
+    temizle(); fs.mkdirSync(path.dirname(DOSYA), { recursive: true });
+    fs.writeFileSync(DOSYA, JSON.stringify({ v: 1, iz: '02:00|Europe/Istanbul', ...x }));
+    const { h, at } = saatli(mk(), ist('2026-12-29', '22:00'));
+    at(ist('2026-12-29', '22:01')); G.geceMetin(h.geceBak());
+    assert.equal(gelen(h, 'user').filter((m) => /çalışamıyor/.test(m)).length, 0, JSON.stringify(x));
+  }
+  temizle();
+  const { h, at } = saatli(mk(), ist('2026-12-29', '22:00'));
+  const engel = (h as any).geceEngel;
+  (h as any).geceEngel = () => { throw new Error('beklenmedik'); };
+  at(ist('2026-12-29', '22:01')); at(ist('2026-12-29', '22:02'));
+  assert.deepEqual(gelen(h, 'user'), ['gece vardiyası çalışamıyor: beklenmedik']);
+  (h as any).geceEngel = engel; ork(h);
+  at(ist('2026-12-30', '02:00'));
+  assert.equal(gelen(h).length, 1, 'düzelince çalışır');
 });
 
 test('hub: ayar yoksa hiçbir şey olmaz; dinlemeyen hub çalıştırmaz; hatalı ayar açılışta söylenir', async () => {

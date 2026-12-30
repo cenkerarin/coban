@@ -57,12 +57,15 @@ export function yaz(ts: number, tz?: string): string {
 // ── state (STATE_DIR/gece.json, 0600) ──
 // kurulu: since when these times are in force; a time before it never runs, so setting the shift up (or `coban gece ac`)
 // just after its hour doesn't start one at once. son: the last scheduled night. ozet: a shift ran and the summary is
-// still to be asked for (den: since when; sonra: at the first morning after this).
+// still to be asked for (den: since when; sonra: at the first morning after this). hatali: the settings were unusable at
+// the last look (nothing else changes meanwhile); the reason given for what was missed.
 export type GeceSon = { gece: string; an: number; durum: 'bekliyor' | 'basladi' | 'atlandi'; at?: number; neden?: string; elle?: true; bildirildi?: true };
-export type GeceDurum = { v: 1; dur?: true; dosyaHata?: string; iz?: string; kurulu?: number; son?: GeceSon; elle?: number; ozet?: { den: number; sonra: number; soylendi?: true } };
+export type GeceDurum = { v: 1; dur?: true; dosyaHata?: string; hatali?: true; iz?: string; kurulu?: number; son?: GeceSon; elle?: number; ozet?: { den: number; sonra: number; soylendi?: true } };
 export const gecePath = () => process.env.COBAN_GECE || path.join(STATE_DIR, 'gece.json');
 
-const sayi = (x: unknown): x is number => typeof x === 'number' && Number.isFinite(x);
+// A time from the file: 1970 to 9998. The local-time arithmetic above throws on what no calendar date (YYYY-MM-DD) can hold.
+const ZAMAN_MAX = Date.UTC(9999, 0, 1);
+const zaman = (x: unknown): x is number => typeof x === 'number' && x >= 0 && x < ZAMAN_MAX;
 // Missing file: a fresh state. One that is there but can't be read: stopped (the user may have stopped it), said in dosyaHata.
 export function geceDurumOku(file = gecePath()): GeceDurum {
   let ham: string;
@@ -72,9 +75,9 @@ export function geceDurumOku(file = gecePath()): GeceDurum {
   try { x = JSON.parse(ham); } catch {}
   if (!x || typeof x !== 'object' || x.v !== 1) return { v: 1, dur: true, dosyaHata: 'durum dosyası bozuk' };
   const s = x.son, o = x.ozet;
-  return { v: 1, ...(x.dur === true ? { dur: true as const } : {}), ...(typeof x.iz === 'string' ? { iz: x.iz } : {}), ...(sayi(x.kurulu) ? { kurulu: x.kurulu } : {}), ...(sayi(x.elle) ? { elle: x.elle } : {}),
-    ...(s && /^\d{4}-\d\d-\d\d$/.test(s.gece) && sayi(s.an) && ['bekliyor', 'basladi', 'atlandi'].includes(s.durum) ? { son: s as GeceSon } : {}),
-    ...(o && sayi(o.den) && sayi(o.sonra) ? { ozet: o } : {}) };
+  return { v: 1, ...(x.dur === true ? { dur: true as const } : {}), ...(x.hatali === true ? { hatali: true as const } : {}), ...(typeof x.iz === 'string' ? { iz: x.iz } : {}), ...(zaman(x.kurulu) ? { kurulu: x.kurulu } : {}), ...(zaman(x.elle) ? { elle: x.elle } : {}),
+    ...(s && /^\d{4}-\d\d-\d\d$/.test(s.gece) && zaman(s.an) && (s.at === undefined || zaman(s.at)) && ['bekliyor', 'basladi', 'atlandi'].includes(s.durum) ? { son: s as GeceSon } : {}),
+    ...(o && zaman(o.den) && zaman(o.sonra) ? { ozet: o } : {}) };
 }
 // Atomic and private, like session.json. Throws: the caller must not act on a state it could not store.
 export function geceDurumYaz(st: GeceDurum, file = gecePath()): void {
@@ -92,15 +95,24 @@ export function geceDurumYaz(st: GeceDurum, file = gecePath()): void {
 // basla / sabah: write that message to the orchestrator (at most one of them a step). haber: tell the user. kayit: history.
 export type GeceIs = { t: 'basla' } | { t: 'sabah'; den: number } | { t: 'haber'; metin: string } | { t: 'kayit'; metin: string };
 
-export function geceAdim(eski: GeceDurum, a: GeceAyar | undefined, now: number, engel?: string): { st: GeceDurum; isler: GeceIs[] } {
+// a: undefined = no "gece" in the config; 'hatali' = there is one, but no usable time in it (likely being edited).
+export function geceAdim(eski: GeceDurum, a: GeceAyar | 'hatali' | undefined, now: number, engel?: string): { st: GeceDurum; isler: GeceIs[] } {
   const st = structuredClone(eski), isler: GeceIs[] = [];
   const kayit = (metin: string) => { isler.push({ t: 'kayit', metin }); };
   const bekleyeniBirak = () => { if (st.son?.durum === 'bekliyor') delete st.son; };
-  if (!a) {   // off: what was pending under the old settings is dropped
-    if (st.iz !== undefined) bekleyeniBirak();
-    delete st.iz; delete st.kurulu; delete st.ozet;
+  if (a === 'hatali') {   // nothing starts and nothing is lost: it goes on when the settings are right again
+    if (st.iz !== undefined) st.hatali = true;
     return { st, isler };
   }
+  if (!a) {   // off: what was pending under the old settings is dropped
+    if (st.ozet) kayit('"gece" config\'ten kaldırıldı: süren vardiyanın sabah özeti istenmeyecek');
+    if (st.iz !== undefined && st.son?.durum === 'bekliyor') kayit(`"gece" config'ten kaldırıldı: bekleyen gece (${st.son.gece}) çalışmayacak`);
+    if (st.iz !== undefined) bekleyeniBirak();
+    delete st.iz; delete st.kurulu; delete st.ozet; delete st.hatali;
+    return { st, isler };
+  }
+  const hatali = st.hatali && 'config\'te "gece" ayarı hatalıydı';
+  delete st.hatali;
   const iz = `${a.saat}|${a.tz ?? ''}`;
   if (st.iz !== iz) { bekleyeniBirak(); st.iz = iz; st.kurulu = now; }
   // the clock was set back: nothing noted under a time that is still to come may block the nights until then
@@ -112,7 +124,7 @@ export function geceAdim(eski: GeceDurum, a: GeceAyar | undefined, now: number, 
   if (st.ozet) {
     const m = sabahAn(a, st.ozet.sonra), gec = now - m;
     if (gec > OZET_TELAFI_MS) {
-      const metin = `gece vardiyasının sabah özeti istenemedi: ${engel ?? 'Çoban kapalıydı'} (vardiya ${yaz(st.ozet.den, a.tz)})`;
+      const metin = `gece vardiyasının sabah özeti istenemedi: ${engel ?? hatali ?? 'Çoban kapalıydı'} (vardiya ${yaz(st.ozet.den, a.tz)})`;
       isler.push({ t: 'haber', metin }); kayit(metin);
       delete st.ozet;
     } else if (gec >= 0 && !engel) {
@@ -137,7 +149,7 @@ export function geceAdim(eski: GeceDurum, a: GeceAyar | undefined, now: number, 
   if (son?.durum === 'bekliyor') {
     if (now > Math.min(son.an + TELAFI_MS, sabahAn(a, son.an) - 1)) {
       son.durum = 'atlandi';
-      son.neden ??= 'Çoban o saatte kapalıydı';
+      son.neden ??= hatali ?? 'Çoban o saatte kapalıydı';
       son.at = now;
       kayit(`gece vardiyası atlandı (${yaz(son.an, a.tz)}): ${son.neden}`);
     } else if (engel) son.neden = engel;
@@ -159,11 +171,15 @@ function basladi(st: GeceDurum, son: GeceSon | undefined, now: number) {
 }
 
 // `coban gece simdi`: the state after a start by hand (the caller has checked that the orchestrator can take it). A night
-// still waiting or skipped is this one; the summary comes at the next morning at least an hour away.
+// still waiting or skipped is this one; the summary comes at the next morning at least an hour away. Refused while an
+// earlier shift's summary is overdue or due within that hour: that message says "it's over, start nothing", so it would
+// end this shift at once, and this one would get no summary. An earlier shift whose summary is further off shares it.
 export function geceElle(eski: GeceDurum, a: GeceAyar, now: number): GeceDurum {
   const st = structuredClone(eski), son = st.son;
   const az = Math.max(st.elle ?? 0, son?.durum === 'basladi' ? son.at ?? 0 : 0);
   if (az <= now && now - az < ELLE_ARA_MS) throw new Error(`gece vardiyası az önce başladı (${yaz(az, a.tz)})`);
+  const ozet = st.ozet && sabahAn(a, st.ozet.sonra);
+  if (ozet !== undefined && ozet <= now + SAAT) throw new Error(`önceki vardiyanın sabah özeti henüz istenmedi (${yaz(ozet, a.tz)}); istendikten sonra yeniden deneyin`);
   st.elle = now;
   st.ozet ??= { den: now, sonra: now + SAAT };
   if (son && son.durum !== 'basladi' && now < sabahAn(a, son.an)) { basladi(st, son, now); son.elle = true; }
