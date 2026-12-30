@@ -243,11 +243,17 @@ export function geceTalimat(a: GeceAyar, now: number): string {
   ].join('\n');
 }
 
-// hedef: who gets the summary ('user', or 'user:<ad>' of each manager).
+// hedef: who gets the summary ('user', or 'user:<ad>' of each manager). With ozetKomut it goes to that command instead,
+// once, and to hedef only when the command fails; the orchestrator runs it, never coban.
 export function sabahTalimat(a: GeceAyar, now: number, den: number, hedef: string[]): string {
+  const post = hedef.map((h) => `coban post ${h} "…"`).join(' · ');
   return [
     `[coban gece · sabah ${yaz(now, a.tz)}] Gece vardiyası bitti (başlangıç ${yaz(den, a.tz)}). Yeni gece işi başlatma.`,
-    `Kullanıcıya TEK mesaj gönder: ${hedef.map((h) => `coban post ${h} "…"`).join(' · ')}`,
+    ...(a.ozetKomut ? [
+      `Özeti kullanıcıya coban post ile gönderme; şu komutu TEK kez çalıştır: ${a.ozetKomut} "<özet>"`,
+      'Özet tek argümandır: içinde çift tırnak, ters tırnak, $ ve ters bölü kullanma.',
+      `Komut hata verirse yeniden deneme; özeti TEK mesajla gönder ve komutun hatasını da yaz: ${post}`,
+    ] : [`Kullanıcıya TEK mesaj gönder: ${post}`]),
     'İçinde kısaca: kapanan, biten, başlayan, takılan işler (PR adresleriyle) ve istenen onaylar; sonra gecenin dersleri ve en çok 1-2 kural önerisi.',
     'Kural önerisi yalnız kullanıcı onaylayınca geçerli olur; kendin uygulama. Hiçbir iş yapılmadıysa bunu ve nedenini yaz.',
     'Geceyi hatırlamıyorsan (Çoban ya da oturum yenilendiyse) iş panosuna, coban agents ve coban history çıktısına bak; bilmediğini uydurma.',
