@@ -19,13 +19,13 @@ export const YONERGE_MAX = 8 * 1024;
 // A night is named by the date of its evening: 23:30 and the 02:00 after it are the same night ('2026-12-29').
 type Yerel = { gun: string; dk: number };   // 'YYYY-MM-DD', minutes since midnight
 const bicimler = new Map<string, Intl.DateTimeFormat>();
-function yerel(ts: number, tz?: string): Yerel {
+export function yerel(ts: number, tz?: string): Yerel {
   let f = bicimler.get(tz ?? '');
   if (!f) bicimler.set(tz ?? '', f = new Intl.DateTimeFormat('en-CA', { ...(tz ? { timeZone: tz } : {}), year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }));
   const p = Object.fromEntries(f.formatToParts(ts).map((x) => [x.type, x.value]));
   return { gun: `${p.year}-${p.month}-${p.day}`, dk: Number(p.hour) * 60 + Number(p.minute) };
 }
-const gunEkle = (gun: string, n: number) => new Date(Date.parse(`${gun}T00:00:00Z`) + n * GUN).toISOString().slice(0, 10);
+export const gunEkle = (gun: string, n: number) => new Date(Date.parse(`${gun}T00:00:00Z`) + n * GUN).toISOString().slice(0, 10);
 const dkOf = (saat: string) => Number(saat.slice(0, 2)) * 60 + Number(saat.slice(3));
 
 // The instant a wall clock shows `saat` on `gun`. A time the clock skips (summer time) is that much later; one it shows
@@ -37,7 +37,7 @@ export function yerelAn(gun: string, saat: string, tz?: string): number {
   const tutar = (ts: number) => { const y = yerel(ts, tz); return y.gun === gun && y.dk === dkOf(saat); };
   return !tutar(once) && tutar(sonra) ? sonra : once;
 }
-const geceAdi = (gun: string, saat: string) => (dkOf(saat) < 720 ? gunEkle(gun, -1) : gun);
+export const geceAdi = (gun: string, saat: string) => (dkOf(saat) < 720 ? gunEkle(gun, -1) : gun);
 // The last shift time not after `now`, and the first one after it.
 function vardiyalar(a: GeceAyar, now: number): { son: { an: number; gece: string }; sonraki: { an: number; gece: string } } {
   const bugun = yerel(now, a.tz).gun;
@@ -45,7 +45,7 @@ function vardiyalar(a: GeceAyar, now: number): { son: { an: number; gece: string
   return { son: hepsi.filter((x) => x.an <= now).at(-1)!, sonraki: hepsi.find((x) => x.an > now)! };
 }
 // The first morning time after `ts`.
-export function sabahAn(a: GeceAyar, ts: number): number {
+export function sabahAn(a: { sabah: string; tz?: string }, ts: number): number {
   const gun = yerel(ts, a.tz).gun;
   return [0, 1, 2].map((n) => yerelAn(gunEkle(gun, n), a.sabah, a.tz)).find((x) => x > ts)!;
 }

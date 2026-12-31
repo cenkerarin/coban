@@ -15,6 +15,9 @@ if (!process.env.COBAN_OLAY_DIR) process.env.COBAN_OLAY_DIR = fs.mkdtempSync(pat
 // And the night shift's state (src/gece.ts), never ~/.coban/gece.json.
 if (!process.env.COBAN_GECE) process.env.COBAN_GECE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'coban-gece-')), 'gece.json');
 
+// And the weekly review's files (src/retro.ts), never ~/.coban/retro.
+if (!process.env.COBAN_RETRO_DIR) process.env.COBAN_RETRO_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-retro-'));
+
 export const isolatedEnv = (env: Record<string, string | undefined>): Record<string, string> => {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(env)) if (v !== undefined && !k.startsWith('COBAN_SECRET_') && k !== 'COBAN_SECRETS_DIR') out[k] = v;

@@ -87,7 +87,8 @@ Agent'ların içinden (veya başka bir terminalden):
   coban retro [--hafta 2026-W52] [--sahip ad]
                                       (yalnız kullanıcı) haftalık özet (varsayılan geçen hafta; önce son 14 günü yerel git'te tarar)
                                       orkestratöre öneri talimatıyla gider; görev metinleri özete girmez
-  coban retro oner <dosya.json | -> [--hafta h]   (orkestratör) en fazla 5 öneri: [{tur,baslik,gerekce,icerik,kanit}]
+                                      kendiliğinden: config "retro": { "oto": true, "gun": "paz" } (haftada bir, o günün gecesi)
+  coban retro oner <dosya.json | -> [--hafta h]   (orkestratör) en fazla 5 öneri: [{tur,baslik,ozet,gerekce,icerik,kanit}]
   coban retro liste [--hafta h]       bekleyen (ya da o haftanın) öneriler
   coban retro karar <n> evet|hayir [--hafta h] [--icerik "<düzenlenmiş>"]
                                       (yalnız kullanıcı) öneriyi uygula / reddet: kural → rules (yalnız Mac), talimat →
@@ -603,9 +604,9 @@ async function retroCmd(pos: string[], flags: Record<string, string | true>, pri
       catch (e: any) { throw new Error(`öneriler okunamadı (${pos[1] === '-' ? 'stdin' : pos[1]}): ${e.message}`); }
       const liste = Array.isArray(json) ? json : (json as any)?.oneriler;
       const h = hafta ?? (json && typeof json === 'object' && !Array.isArray(json) ? str((json as any).hafta) : undefined);
-      R.oneriDogrula(liste);   // a broken file fails here, before the hub (or the TUI's confirm box) sees it
+      if (!(Array.isArray(liste) && !liste.length)) R.oneriDogrula(liste);   // a broken file fails here, before the hub (or the TUI's confirm box) sees it; [] = the review is done, no proposals
       const r = await viaHub('retro_oner', { ...(h ? { hafta: h } : {}), oneriler: liste }, () => R.retroOner(liste, { hafta: h, by: 'user', olay }));
-      return print(r, () => `retro ${r.hafta}: ${r.eklenen.length} öneri kullanıcı onayını bekliyor (#${r.eklenen.join(', #')})${r.silinen ? ` · önceki ${r.silinen} bekleyen öneri yerine` : ''}`);
+      return print(r, () => !r.eklenen.length ? `retro ${r.hafta}: öneri yok, değerlendirme bitti` : `retro ${r.hafta}: ${r.eklenen.length} öneri kullanıcı onayını bekliyor (#${r.eklenen.join(', #')})${r.silinen ? ` · önceki ${r.silinen} bekleyen öneri yerine` : ''}`);
     }
     case 'liste': {
       const r = await viaHub<{ hafta?: string; oneriler: any[] }>('retro_liste', hafta ? { hafta } : {}, () =>
