@@ -281,6 +281,7 @@ class FakeHub extends EventEmitter {
   bekleyen: any[] = [];
   approvals() { return []; }
   retroBekleyen() { return this.bekleyen; }
+  retroIz(x: any) { return `iz${x.n}`; }
   async handle(caller: string, method: string, p: any) { this.calls.push([caller, method, p]); this.bekleyen = this.bekleyen.filter((x) => x.n !== p.n); return { ok: true }; }
 }
 class FakeApi {
@@ -306,11 +307,11 @@ test('phone: talimat/skill proposals with buttons, kural/config shown only; a bu
   assert.equal(api.sent.length, 2);
   const [t, k] = api.sent;
   assert.match(t.text, /retro önerisi #1/);
-  assert.deepEqual(t.buttons![0].map((x: any) => x.data), ['r:2026-W52:1:ok', 'r:2026-W52:1:no']);
+  assert.deepEqual(t.buttons![0].map((x: any) => x.data), ['r:2026-W52:1:ok:iz1', 'r:2026-W52:1:no:iz1']);
   assert.equal(k.buttons, undefined);
   assert.match(k.text, /yalnız Mac/);
-  await (b as any).onUpdate({ id: 1, chatId: 5, chatType: 'private', fromId: 5, callback: { id: 'c1', data: 'r:2026-W52:1:ok', messageId: t.id } });
-  assert.deepEqual(hub.calls, [['user', 'retro_karar', { hafta: '2026-W52', n: 1, karar: 'evet', by: 'telegram:ali' }]]);
+  await (b as any).onUpdate({ id: 1, chatId: 5, chatType: 'private', fromId: 5, callback: { id: 'c1', data: 'r:2026-W52:1:ok:iz1', messageId: t.id } });
+  assert.deepEqual(hub.calls, [['user', 'retro_karar', { hafta: '2026-W52', n: 1, karar: 'evet', iz: 'iz1', by: 'telegram:ali' }]]);
   await (b as any).onUpdate({ id: 2, chatId: 5, chatType: 'private', fromId: 5, callback: { id: 'c2', data: 'r:2026-W52:2:ok', messageId: k.id } });
   assert.equal(hub.calls.length, 1, 'a kural proposal is never decided from the phone');
   hub.emit('change');
