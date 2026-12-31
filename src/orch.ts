@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { exec, execFile, execFileSync } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { safeTest } from './config.ts';
 
@@ -11,8 +11,11 @@ export type Job = {
   worktree?: string;       // directory of the git worktree coban created for this worker
   branch?: string;
   verify?: string;         // shell command run in the worker's cwd whenever it settles after working
-  verifyState?: 'running' | 'pass' | 'fail' | 'gaveup';
-  verifyTries: number;
+  verifyTimeout?: number;  // seconds, for this job only (spawn --verify-timeout); absent = the config's
+  verifyState?: 'running' | 'pass' | 'fail' | 'timeout' | 'gaveup';
+  verifyTries: number;     // runs that ended (failed or passed); the ones that ran out of time are counted apart:
+  verifyTimeouts?: number;
+  verifyUnknown?: boolean; // gave up because time ran out, not because of a failing test
   passedFp?: string;       // workFingerprint of the cwd when verify last passed
   is?: string;             // task id (src/olay.ts newIs): every event of this task carries it; a takeover worker keeps it
 };
@@ -20,7 +23,7 @@ export type Job = {
 // A spawn waiting for other agents (`--after`).
 // profile absent: an owner's job whose account the hub picks when it starts (profilSec); for: the job's owner.
 // is: the task id given at enqueue time; the worker started from the queue keeps it.
-export type Queued = { id: string; after: string[]; is?: string; spawn: { profile?: string; task?: string; cwd?: string; worktree?: string | true; verify?: string; for?: string } };
+export type Queued = { id: string; after: string[]; is?: string; spawn: { profile?: string; task?: string; cwd?: string; worktree?: string | true; verify?: string; verifyTimeout?: number; for?: string } };
 
 function git(cwd: string, ...args: string[]): string {
   try {
@@ -51,12 +54,102 @@ export function removeWorktree(dir: string) {
   git(path.dirname(common), 'worktree', 'remove', dir);
 }
 
-export function runVerify(cmd: string, cwd: string, timeoutMs = 600_000): Promise<{ code: number; out: string }> {
+export const VERIFY_TIMEOUT_S = 1200;
+const VERIFY_TIMEOUT_MAX_S = 24 * 3600;
+// GRACE: SIGTERM → SIGKILL, time for test runners to clean up after themselves. STUCK: SIGKILL → onStuck, the group is
+// still there (another user's process, uninterruptible I/O). An object so tests can shorten them.
+export const VERIFY_KILL = { GRACE_MS: 5000, STUCK_MS: 30_000 };
+const VERIFY_KEEP_OUT = 4 << 20;       // characters of output kept (the end); only its tail is ever shown
+
+const validTimeout = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0 && v <= VERIFY_TIMEOUT_MAX_S;
+
+// Seconds a verify command may run: the job's own (spawn --verify-timeout), else the config's, else the default.
+// An unusable config value counts as absent.
+export function verifyTimeoutS(own: number | undefined, conf: unknown): number {
+  return own ?? (validTimeout(conf) ? conf : VERIFY_TIMEOUT_S);
+}
+
+export function checkVerifyTimeout(v: unknown, verify: string | undefined) {
+  if (v === undefined) return;
+  if (!validTimeout(v)) throw new Error(`geçersiz --verify-timeout: ${JSON.stringify(v)} (saniye, 0'dan büyük, en çok ${VERIFY_TIMEOUT_MAX_S})`);
+  if (!verify) throw new Error('--verify-timeout yalnız --verify ile kullanılır');
+}
+
+// Process groups of verify commands running now. They are no longer in coban's own group, so a Ctrl-C there would
+// not reach them: coban's exit takes them along.
+const liveGroups = new Set<number>();
+let exitHook = false;
+
+const signalGroup = (pgid: number, sig: NodeJS.Signals) => { try { process.kill(-pgid, sig); } catch {} };
+
+// Is anything in the group still running? Zombies don't count (without a reaping init they stay forever): Linux only,
+// elsewhere init always reaps. EPERM: someone is there, just not ours.
+function groupAlive(pgid: number): boolean {
+  try { process.kill(-pgid, 0); } catch (e: any) { return e?.code === 'EPERM'; }
+  if (process.platform !== 'linux') return true;
+  let pids: string[];
+  try { pids = fs.readdirSync('/proc').filter((d) => /^\d+$/.test(d)); } catch { return true; }
+  for (const p of pids) {
+    try {
+      const st = fs.readFileSync(`/proc/${p}/stat`, 'utf8');
+      const [state, , pgrp] = st.slice(st.lastIndexOf(')') + 2).split(' ');   // the name before it may hold anything
+      if (Number(pgrp) === pgid && state !== 'Z' && state !== 'X') return true;
+    } catch {}   // gone meanwhile
+  }
+  return false;
+}
+
+export type VerifyRun = { code: number; out: string; timedOut: boolean };
+
+// Runs `cmd` with sh in its own process group. Out of time: the whole group is stopped (SIGTERM, then SIGKILL) and the
+// promise resolves only once nothing of it runs any more, so the next run never overlaps this one. timedOut: the
+// command had no exit code of its own by then, so whether it would have passed is unknown. onStuck: called once when the
+// group outlives SIGKILL by STUCK_MS (the promise keeps waiting for it).
+export function runVerify(cmd: string, cwd: string, timeoutMs = VERIFY_TIMEOUT_S * 1000, graceMs = VERIFY_KILL.GRACE_MS, onStuck?: (pgid: number) => void): Promise<VerifyRun> {
   return new Promise((resolve) => {
-    exec(cmd, { cwd, shell: '/bin/sh', timeout: timeoutMs, maxBuffer: 16 << 20 }, (err: any, so, se) => {
-      const out = `${so}${se ? (so ? '\n' : '') + se : ''}`;
-      resolve({ code: err ? (typeof err.code === 'number' ? err.code : 1) : 0, out: err?.killed ? out + '\n(zaman aşımı)' : out });
-    });
+    const child = spawn('/bin/sh', ['-c', cmd], { cwd, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const pgid = child.pid;
+    let so = '', se = '', code: number | null = null, expired = false, timedOut = false, done = false, gone = false;
+    const keep = (old: string, d: string) => (old + d).slice(-VERIFY_KEEP_OUT);
+    child.stdout?.setEncoding('utf8').on('data', (d: string) => { so = keep(so, d); });
+    child.stderr?.setEncoding('utf8').on('data', (d: string) => { se = keep(se, d); });
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (pgid) liveGroups.delete(pgid);
+      child.stdout?.destroy(); child.stderr?.destroy();   // a process that left the group may still hold them
+      resolve({ code: code ?? 1, out: `${so}${se ? (so ? '\n' : '') + se : ''}`, timedOut });
+    };
+    const timer = setTimeout(() => {
+      expired = true;
+      timedOut = code === null;
+      if (!pgid || gone) return finish();
+      signalGroup(pgid, 'SIGTERM');
+      const killAt = Date.now() + graceMs, stuckAt = killAt + VERIFY_KILL.STUCK_MS;
+      let told = false;
+      const poll = () => {
+        if (!groupAlive(pgid)) return finish();
+        if (Date.now() >= killAt) signalGroup(pgid, 'SIGKILL');
+        if (!told && Date.now() >= stuckAt) { told = true; onStuck?.(pgid); }
+        setTimeout(poll, 100);
+      };
+      poll();
+    }, timeoutMs);
+    if (pgid) {
+      liveGroups.add(pgid);
+      if (!exitHook) { exitHook = true; process.on('exit', () => { for (const g of liveGroups) signalGroup(g, 'SIGKILL'); }); }
+    }
+    child.on('error', (e) => { se = keep(se, e.message); finish(); });   // e.g. the directory is gone
+    // sh ended but its output is still held open: once its group is empty the number may be given to someone else, so
+    // from then on nothing is ever sent to it.
+    const watch = () => {
+      if (done || expired || !pgid) return;
+      if (groupAlive(pgid)) setTimeout(watch, 1000);
+      else { gone = true; liveGroups.delete(pgid); }
+    };
+    child.on('exit', (c) => { code = c ?? 1; watch(); });
+    child.on('close', () => { if (!expired) finish(); });
   });
 }
 
@@ -272,7 +365,7 @@ export type MergeResult = { id?: string; branch: string; merged: boolean; upToDa
 
 // Merges a worker's worktree branch into the branch checked out in `repo` (--no-ff). The main tree is left exactly as it was
 // on a conflict (merge --abort) or a failing test (reset to the pre-merge commit). Throws with a readable message on refusal.
-export async function mergeWorktree(repo: string, job: { worktree?: string; branch?: string }, opts: { test?: boolean; remove?: boolean } = {}): Promise<MergeResult> {
+export async function mergeWorktree(repo: string, job: { worktree?: string; branch?: string }, opts: { test?: boolean; remove?: boolean; timeoutS?: number } = {}): Promise<MergeResult> {
   const { worktree, branch } = job;
   if (!worktree || !branch) throw new Error('bu işçinin worktree dalı yok (--worktree ile açılmamış)');
   if (!/^[A-Za-z0-9][A-Za-z0-9._\/-]*$/.test(branch) || branch.includes('..')) throw new Error(`geçersiz dal adı: ${JSON.stringify(branch)}`);
@@ -302,9 +395,15 @@ export async function mergeWorktree(repo: string, job: { worktree?: string; bran
     let hasTest = false;
     try { hasTest = !!JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))?.scripts?.test; } catch {}
     if (hasTest) {
-      const t = await runVerify('npm test', root);
-      if (t.code !== 0) {
+      const s = verifyTimeoutS(undefined, opts.timeoutS), t = await new Promise<VerifyRun>((resolve, reject) => {
+        // Tests that can't be stopped may still be using the tree: leave it as it is and say so, instead of hanging.
+        const stuck = (pgid: number) => reject(new Error(`test süresi doldu (${s} sn) ve test süreci kapanmıyor (pid ${pgid}); test sonucu bilinmiyor. ` +
+          `BİRLEŞTİRME GERİ ALINMADI: ${root} birleşmiş halde (${branch} → ${current}). Geri almak istersen süreç kapandıktan sonra elle: git reset --hard ${before}`));
+        runVerify('npm test', root, s * 1000, undefined, stuck).then(resolve, reject);
+      });
+      if (t.timedOut || t.code !== 0) {
         git(root, 'reset', '--hard', before);
+        if (t.timedOut) throw new Error(`test süresi doldu (${s} sn), sonucu bilinmiyor; birleştirme geri alındı (${branch}). Süre: config verifyTimeout\n${tail(t.out, 20, 2000)}`);
         throw new Error(`test başarısız (çıkış ${t.code}), birleştirme geri alındı (${branch}):\n${tail(t.out, 20, 2000)}`);
       }
       tested = 'pass';

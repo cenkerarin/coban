@@ -80,7 +80,7 @@ Agent id'leri yeniden kullanılır (`newId`, öldürülmüş adla yeniden spawn)
 | `gorev.basladi` | işçi `spawn` | `profil`, `model`, `hesap`, `cmd` (yalnız ikili adı: `claude`/`codex`…), `cwd` (§7.3), `dal?`, `worktree` (bool), `basSha?`, `verify?`, `plan?`, `dugum?`, `gorev` |
 | `plan.onerildi` | `setPlan` | `plan`, `baslik`, `dugumler[]` (her biri `{id, profil, after, for?, verify?, dosyaSayisi}` — görev metni yok), `uyarilar` (sayı) |
 | `plan.karar` | `approvePlan` / `rejectPlan` | `plan`, `karar` (`onay`/`red`), `beklemeMs`, `baslayan[]`, `kuyruk[]`, `basarisiz` (sayı) |
-| `verify` | `Hub.verify` sonucu (`runVerify` döndüğünde) | `deneme`, `max`, `sonuc` (`gecti`/`kaldi`/`vazgecti`), `kod`, `ms` |
+| `verify` | `Hub.verify` sonucu (`runVerify` döndüğünde) | `deneme`, `max`, `sonuc` (`gecti`/`kaldi`/`vazgecti`/`sure-doldu`: süre aşımı, `kod` yok), `kod`, `ms` |
 | `gate.acildi` | `requestGate` | `gate`, `cls`, `runSha?`, `onaylayanlar?`, `oto` (bool) |
 | `gate.karar` | `requestGate` (otomatik) / `decideGate` / zaman aşımı | `gate`, `karar` (`evet`/`hayir`/`zamanasimi`), `by`, `beklemeMs` (= karar − `Gate.at`) |
 | `gate.red` | `decideGate` yetkisiz karar, `claimGate` reddi | `gate`, `neden` (`ClaimRefusal` veya `yetki`) |

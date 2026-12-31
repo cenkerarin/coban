@@ -360,6 +360,12 @@ Three `coban spawn` flags let the orchestrator hand off sequencing, isolation an
   failures (config, default 3) or if the worker has exited, the orchestrator is told instead. A pass is reported to
   the orchestrator, and `coban agents` shows `doğrulama:<state>`. Set `verifyAllow` in the config (a list of
   regexes, each must match the whole command) to restrict which commands may run; unset, any command is accepted.
+  A run may take `verifyTimeout` seconds (config, default 1200; `--verify-timeout <s>` for one job). Past that its whole
+  process group is stopped, and only then can the next run start. Running out of time is not a failed test: worker and
+  orchestrator are told `süre doldu (N sn)`, and it is counted apart from failures (given up after `verifyTries` of them).
+  If the group is still there 30 s after SIGKILL, the orchestrator is told once (`coban kill <id> --done` gets out);
+  `coban merge` then fails and leaves the main tree merged. Known limit: if coban itself dies by SIGKILL, a running
+  verify command lives on; stop it by hand.
 
 ```sh
 coban spawn h1 "HEDEF: …" --name api --worktree --verify "npx tsc --noEmit && npm test"

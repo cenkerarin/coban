@@ -21,6 +21,7 @@ Agent'ların içinden (veya başka bir terminalden):
         [--after id1,id2]             kuyruğa al: bu agent'lar bitince (idle/exited, doğrulaması geçmiş) başlar
         [--worktree[=dal]]            ayrı git worktree'si (<repo>-<id>, dal coban/<id>) açıp işçiyi orada başlatır
         [--verify "<komut>"]          işçi durunca komutu cwd'sinde koşar; başarısızsa çıktının sonunu ona geri gönderir
+        [--verify-timeout <sn>]       bu işin doğrulama süresi sınırı (varsayılan: config verifyTimeout, yoksa 1200)
         [--for <ad>]                  iş o Telegram kullanıcısının: yalnız izinli hesaplarında açılır; profil verilmezse
                                       (coban spawn --for <ad> "<görev>" ya da profil yerine auto) en az harcamış izinli hesap
   coban plan <plan.json | ->          görev grafiğini kullanıcı onayına sunar (- = stdin; tek bekleyen plan, yenisi eskisinin yerine)
@@ -263,7 +264,7 @@ async function main() {
       const auto = !!owner && (pos.length === 1 || pos[0] === 'auto');
       const r = await call('spawn', {
         profile: auto ? undefined : pos[0], task: pos.slice(auto && pos[0] !== 'auto' ? 0 : 1).join(' ') + snippets(ctx, cwd), name: flags.name, cwd: typeof flags.cwd === 'string' ? flags.cwd : process.cwd(),
-        after, worktree: flags.worktree, verify: str(flags.verify), ...(owner ? { for: owner } : {}),
+        after, worktree: flags.worktree, verify: str(flags.verify), ...(flags['verify-timeout'] !== undefined ? { verifyTimeout: Number(str(flags['verify-timeout']) || NaN) } : {}), ...(owner ? { for: owner } : {}),
       });
       return print(r, () => r.queued ? `kuyrukta: ${r.id} (bekliyor: ${after!.join(', ')})` : `açıldı: ${r.id}${r.worktree ? `  worktree=${r.worktree} dal=${r.branch}` : ''}`);
     }

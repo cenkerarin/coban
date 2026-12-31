@@ -62,3 +62,11 @@ test('failing test rolls the merge back; --no-test skips it', async () => {
   const res = await mergeWorktree(r, { worktree: wt.dir, branch: wt.branch }, { test: false });
   assert.ok(res.merged && res.tested === 'skipped');
 });
+
+test('test past the time limit rolls the merge back and says so', async () => {
+  const { r, wt } = repo('sleep 60');
+  commit(wt.dir, 'b.txt', 'x\n');
+  const head = g(r, 'rev-parse', 'HEAD');
+  await assert.rejects(mergeWorktree(r, { worktree: wt.dir, branch: wt.branch }, { timeoutS: 1 }), /test süresi doldu \(1 sn\)/);
+  assert.equal(g(r, 'rev-parse', 'HEAD'), head);
+});
