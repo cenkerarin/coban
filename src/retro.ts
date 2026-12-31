@@ -14,7 +14,7 @@ import { geceAdi, gunEkle, sabahAn, yaz, yerel, yerelAn } from './gece.ts';
 import { gorevKatla, IS_RE, type OlayGirdi, type OlayV1 } from './olay.ts';
 import { redact } from './redact.ts';
 import { cutText } from './telegram-api.ts';
-import { renderTg, type TgDoc } from './tgformat.ts';
+import { NOTIFY_MAX, renderTg, type TgDoc } from './tgformat.ts';
 
 export const retroDir = () => process.env.COBAN_RETRO_DIR || path.join(STATE_DIR, 'retro');
 export const notlarYolu = () => process.env.COBAN_ORKESTRA_NOTLARI || path.join(STATE_DIR, 'orkestra-notlari.md');
@@ -504,11 +504,12 @@ function telefonEngeli(x: RetroOneri): string | undefined {
   if (redact(t) !== t || redact(y) !== y) return 'anahtar gibi görünen bir bölüm maskelendi, metin birebir gösterilemiyor';
   if (t.length + 2 * t.split('\n').length > 11_000) return 'metin telefonda tam gösterilemeyecek kadar uzun';
 }
+const BOSLUK_RE = /[^\S\n]{20,}/;   // a long blank run pushes what follows out of sight
 // tam: all of it is there. A cut one can't be approved from the list, only from its own message (Ayrıntı).
 export function metinGoster(x: RetroOneri, sinir: number): { satirlar: string[]; tam: boolean; uzunluk: number } {
   const t = asil(x);
   let satirlar = (t.length > sinir ? cutText(t, sinir) : t).split('\n');
-  const tam = t.length <= sinir && satirlar.length <= SATIR_MAX && !/[^\S\n]{20,}/.test(t);   // a long blank run pushes what follows out of sight
+  const tam = t.length <= sinir && satirlar.length <= SATIR_MAX && !BOSLUK_RE.test(t);
   satirlar = satirlar.slice(0, SATIR_MAX);
   return { satirlar: satirlar.map(redact), tam, uzunluk: t.length };
 }
@@ -525,7 +526,7 @@ export function retroListe(maddeler: Madde[], fazla = 0, sinir = SINIRLAR[0]): R
   let hepsi = maddeler.filter((m) => acikMi(m) && telefondan(m.x!) && metinGoster(m.x!, sinir).tam);
   for (;;) {
     const { title, body, bloklar } = listeMetni(maddeler, hepsi, fazla, sinir);
-    const doc: TgDoc = { title: maskele(title), body: maskele(body), duz: true }, parcalar = renderTg(doc).map((p) => `${p.plain}\n`);
+    const doc: TgDoc = { title: maskele(title), body: maskele(body), duz: true }, parcalar = renderTg(doc, { max: NOTIFY_MAX }).map((p) => `${p.plain}\n`);
     const kalan = hepsi.filter((m) => parcalar.some((p) => p.includes(`\n${bloklar[maddeler.indexOf(m)]}\n`)));
     if (kalan.length === hepsi.length) {
       const buttons = retroDugmeler(maddeler, hepsi);
@@ -578,6 +579,21 @@ function retroDugmeler(maddeler: Madde[], hepsi: Madde[]): { text: string; data:
     ]])),
     ...(hepsi.length > 1 ? [[{ text: `✅ Hepsini onayla (${hepsi.length})`, data: `R:hepsi:${hepsiIz(hepsi)}` }]] : []),
   ];
+}
+
+// Without retro.oto: one proposal as a message of its own (doc: src/telegram.ts retroDoc). Approvable there (onayli)
+// only when all of it stands in the text sent word for word: not cut at max, folded, masked or with anything invisible.
+// Otherwise its first line says so (never cut or folded itself) and the way is Ayrıntı.
+export function retroTek(m: Madde & { x: Bekleyen }, doc: TgDoc, max: number): { doc: TgDoc; onayli: boolean; buttons?: { text: string; data: string }[][] } {
+  const x = m.x, body = doc.body ?? '';
+  if (YALNIZ_MAC.includes(x.tur)) return { doc, onayli: false };
+  const engel = telefonEngeli(x), parcalar = renderTg({ ...doc, body: maskele(body) }, { max });
+  const onayli = !engel && !!m.iz && parcalar.length === 1 && !parcalar[0].html.includes('<blockquote') && parcalar[0].plain === `${doc.title}\n${body}`.trimEnd()
+    && gorunur(body) === body && !BOSLUK_RE.test(body);
+  const dugme = (text: string, is: string) => ({ text, data: `r:${m.ad}:${is}${is === 'ay' ? '' : `:${m.iz}`}` });
+  if (onayli) return { doc, onayli, buttons: [[dugme('✅ Onayla', 'ok'), dugme('❌ Reddet', 'no')]] };
+  const not = engel ? `🖥 Yalnız bilgisayardan: ${engel}. coban retro karar ${x.n} evet|hayir --hafta ${x.hafta}` : '✂️ Metnin tamamı burada birebir görünmüyor. Onaylamak için önce 🔎 Ayrıntı\'yı aç.';
+  return { doc: { ...doc, body: `${not}\n${body}` }, onayli, buttons: [[...(engel ? [] : [dugme('❌ Reddet', 'no')]), dugme('🔎 Ayrıntı', 'ay')]] };
 }
 
 // One proposal in full, with its own buttons (D:…): the only place a cut one can be approved. It may take several

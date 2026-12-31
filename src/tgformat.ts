@@ -13,6 +13,7 @@ type Seg = { kind: Kind; text: string };
 export type TgChunk = { html: string; plain: string };
 
 export const FOLD = 12;          // body lines shown before the rest folds
+export const NOTIFY_MAX = 12_000;   // all of a message to the user (brifing, orchestrator, weekly review): folded, split if need be
 export const TG_LIMIT = 4000;    // visible characters per message (Telegram: 4096 after entity parsing)
 const DETAIL_RE = /^-{3,}\s*ayr[ıi]nt[ıi]\s*$/iu;
 const HEAD_RE = /^##\s+(.+)$/u;

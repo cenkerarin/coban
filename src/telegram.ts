@@ -15,13 +15,13 @@ import { redact } from './redact.ts';
 import { readSecret, secretBackend, secretsDir, setupHint, whyText, type Exec } from './secrets.ts';
 import { cutText, pollLoop, TgApi, TgConflict, type TgButton, type TgFile, type TgUpdate, type TgUpload } from './telegram-api.ts';
 import { mimeOf, readSendFile, type SendFile } from './tgfile.ts';
-import { docOf, esc, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
+import { docOf, esc, NOTIFY_MAX, PARSE_ERR, renderTg, unquoteAgent, type TgDoc } from './tgformat.ts';
 import { sourceLoop, type SourceRun } from './update-source.ts';
 import { SourceAlarm } from './source-alarm.ts';
 import { planSummary } from './plan.ts';
 import { runLine } from './gate.ts';
 import { geceCevap, geceIs } from './gece.ts';
-import { DEGISTI, hepsiIz, LISTE_MAX, maddeAdi, retroAyrinti, retroListe, retroMesajlar, retroMesajlarYaz, SINIRLAR, telefondan, YALNIZ_MAC, type Bekleyen, type RetroGorunum, type RetroMesaj } from './retro.ts';
+import { DEGISTI, hepsiIz, LISTE_MAX, maddeAdi, retroAyrinti, retroListe, retroMesajlar, retroMesajlarYaz, retroTek, SINIRLAR, telefondan, YALNIZ_MAC, type Bekleyen, type RetroGorunum, type RetroMesaj } from './retro.ts';
 import { renderCost } from './usage.ts';
 import { STATE_DIR, TG_AD_RE, TG_ROL_RE, telegramSource, telegramUsers, type Config, type TelegramUser } from './config.ts';
 import { isPermission, type Prompt } from './prompt.ts';
@@ -104,7 +104,6 @@ type Group = Map<number, number>;                 // chat id → telegram messag
 type Outcome = boolean | null | 'timeout';        // approved / rejected · no longer valid · timed out
 
 const MAX_OUT = 1500;
-const NOTIFY_MAX = 12_000;                        // a message to the user (brifing, orchestrator): folded, split if need be
 type Sent = { text: string; plain: string; html: boolean };
 const STALE = 'artık geçerli değil';
 const keyHash = (k: string) => createHash('sha1').update(k).digest('hex').slice(0, 8);
@@ -455,11 +454,19 @@ export class Bridge extends EventEmitter {
   }
 
   private sendRetro(r: RetroView, to?: TelegramUser[]) {
-    return this.say(this.retroDoc(r), RETRO_MAC.has(r.tur) ? undefined : [[{ text: '✅ Onayla', data: `r:${r.hafta}:${r.n}:ok` }, { text: '❌ Reddet', data: `r:${r.hafta}:${r.n}:no` }]], to);
+    const { doc, buttons } = this.retroTekli((this.hub.retroBul?.(r.hafta, r.n) ?? r) as Bekleyen);   // as it is on disk now: what iz is made from
+    return this.say(doc, buttons, to);
+  }
+  private retroTekli(x: Bekleyen) { return retroTek({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }, this.retroDoc(x), MAX_OUT); }
+  private retroAyrintiGonder(u: TelegramUser, x: Bekleyen) {
+    const { doc, buttons } = retroAyrinti({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }, NOTIFY_MAX);
+    return this.sendTo(u, doc, buttons, true, NOTIFY_MAX);
   }
 
   // ── the weekly list: one message with every pending proposal, rewritten from the files after each decision ──
   private yonetici(u: TelegramUser): boolean { return this.gorur(u) && (this.hub.telefonYonetici?.(u.ad) ?? true); }
+  // Who may open and decide one proposal: with retro.oto the managers, without it everyone who gets its message.
+  private retroKarisir(u: TelegramUser, hafta: string): boolean { return this.hub.retroTelefonAni?.({ hafta, ts: 0 }) === undefined ? this.gorur(u) : this.yonetici(u); }
   private retroListeleri(): RetroMesaj[] { return (this.retroList ??= retroMesajlar()); }
   private retroYaz() { try { retroMesajlarYaz(this.retroListeleri()); } catch (e) { this.emit('sendError', e); } }   // in memory it still holds
   private retroMaddeler(m: Pick<RetroMesaj, 'maddeler'>) {
@@ -525,26 +532,26 @@ export class Bridge extends EventEmitter {
   // whose whole text it shows and the phone may decide); D:<hafta>:<n>:ok|no:<iz> under one proposal in full. iz is the
   // digest of what was shown: anything else now is not applied but shown again.
   private async onRetro(user: TelegramUser, cb: NonNullable<TgUpdate['callback']>, parts: string[]) {
-    if (!this.yonetici(user)) return this.reply(cb.id, 'haftalık değerlendirme yalnız yöneticinin');
-    const tekli = parts[0] === 'D', hepsi = !tekli && parts[1] === 'hepsi', is = hepsi ? 'ok' : parts[3], iz = hepsi ? parts[2] : parts[4];
+    const tekli = parts[0] === 'D';
+    if (!(tekli ? this.retroKarisir(user, parts[1]) : this.yonetici(user))) return this.reply(cb.id, 'haftalık değerlendirme yalnız yöneticinin');
+    const hepsi = !tekli && parts[1] === 'hepsi', is = hepsi ? 'ok' : parts[3], iz = hepsi ? parts[2] : parts[4];
     if (is !== 'ok' && is !== 'no' && (is !== 'ay' || tekli)) return this.reply(cb.id, 'bilinmeyen buton');
     const m = this.retroListeleri().find((x) => x.chatId === user.chatId && x.id === cb.messageId);
     if (!tekli && !m) return this.reply(cb.id, `${STALE}; güncel liste için /retro`);
     const ad = `${parts[1]}:${parts[2]}`, maddeler = this.retroMaddeler(tekli ? { maddeler: [ad] } : m!);
     const g = m && !tekli ? this.retroGorunum(m) : undefined, onayli = new Set(g?.hepsi.map((y) => y.ad));   // approvable from the list: shown word for word
     const secilen = hepsi ? maddeler.filter((y) => onayli.has(y.ad)) : maddeler.filter((y) => y.ad === ad), ilk = secilen[0]?.x;
-    const ayrinti = (x: Bekleyen) => { const { doc, buttons } = retroAyrinti({ ad: maddeAdi(x), x, iz: this.hub.retroIz?.(x) }, NOTIFY_MAX); return this.sendTo(user, doc, buttons, true, NOTIFY_MAX); };
     if (is === 'ay') {
       if (!ilk) return this.reply(cb.id, STALE);
       await this.reply(cb.id, `${maddeler.findIndex((y) => y.ad === ad) + 1}. önerinin tamamı`);
-      await ayrinti(ilk);
+      await this.retroAyrintiGonder(user, ilk);
       return;
     }
     if (!hepsi && ilk && !ilk.karar) {
       if (RETRO_MAC.has(ilk.tur) || !telefondan(ilk)) return this.reply(cb.id, 'bu öneri yalnız bilgisayardan onaylanır ya da reddedilir');
       if (iz !== secilen[0].iz) {
         await this.reply(cb.id, `⚠️ ${DEGISTI}; güncel hali gösteriliyor`);
-        if (tekli) { await this.edit(user.chatId, cb.messageId, '⏹ öneri değişti; güncel hali aşağıda'); await ayrinti(ilk); }
+        if (tekli) { await this.edit(user.chatId, cb.messageId, '⏹ öneri değişti; güncel hali aşağıda'); await this.retroAyrintiGonder(user, ilk); }
         return this.retroTazele();
       }
       if (tekli && is === 'ok' && !retroAyrinti({ ad, x: ilk, iz }, NOTIFY_MAX).buttons) return this.reply(cb.id, 'metin telefonda birebir gösterilemiyor; yalnız bilgisayardan');
@@ -760,13 +767,25 @@ export class Bridge extends EventEmitter {
         if (!this.gorur(user, pl.sahip)) return this.reply(cb.id, BASKASI);   // an older copy, sent before the work was split
         return await decide(dk, this.planMsg, seq, parts[2] === 'ok', () => this.call(parts[2] === 'ok' ? 'plan_approve' : 'plan_reject', { seq, by }, user));
       }
-      if (parts[0] === 'r' && parts.length === 4 && (parts[3] === 'ok' || parts[3] === 'no')) {
+      if (parts[0] === 'r' && (parts.length === 4 || parts.length === 5) && (parts[3] === 'ok' || parts[3] === 'no' || parts[3] === 'ay')) {
         const hafta = parts[1], n = Number(parts[2]), dk = `r:${hafta}:${n}`;
         const r = this.hub.retroBekleyen?.().find((x) => x.hafta === hafta && x.n === n);
         if (this.decided.has(dk) || !r) return stale(dk);
         if (!this.gorur(user)) return this.reply(cb.id, BASKASI);
+        if (!this.retroKarisir(user, hafta)) return this.reply(cb.id, 'haftalık değerlendirme yalnız yöneticinin');   // sent before retro.oto was on
         if (RETRO_MAC.has(r.tur)) return this.reply(cb.id, `${r.tur} önerisi yalnız Mac'ten`);
-        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', by }, user));
+        const x = (this.hub.retroBul?.(hafta, n) ?? r) as Bekleyen, iz = this.hub.retroIz?.(x);
+        if (x.karar) return stale(dk);
+        if (parts[3] === 'ay') { await this.reply(cb.id, `#${n} önerisinin tamamı`); await this.retroAyrintiGonder(user, x); return; }
+        if (!telefondan(x)) return this.reply(cb.id, 'bu öneri yalnız bilgisayardan onaylanır ya da reddedilir');
+        if (!iz || parts[4] !== iz) {   // changed since, or a button from before they carried the digest
+          await this.reply(cb.id, parts[4] ? `⚠️ ${DEGISTI}; güncel hali gösteriliyor` : '⚠️ bu mesaj eski; karar uygulanmadı, önerinin tamamı gösteriliyor');
+          await this.edit(user.chatId, cb.messageId, '⏹ güncel hali aşağıda');
+          await this.retroAyrintiGonder(user, x);
+          return;
+        }
+        if (parts[3] === 'ok' && !this.retroTekli(x).onayli) return this.reply(cb.id, 'metin burada tam görünmüyor; onaylamak için önce Ayrıntı\'yı aç');
+        return await decide(dk, this.retroMsg, dk, parts[3] === 'ok', () => this.call('retro_karar', { hafta, n, karar: parts[3] === 'ok' ? 'evet' : 'hayir', iz, by }, user));
       }
       if (parts[0] === 'R' || parts[0] === 'D') return await this.onRetro(user, cb, parts);
       if (parts[0] === 'a' && parts.length >= 4) {
