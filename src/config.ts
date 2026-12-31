@@ -152,8 +152,9 @@ export function orkCwd(cfg: Config, u: TelegramUser): string {
 // Event log settings (docs/specs/2026-12-24-olay-kaydi-design.md §5.1, §7.2, §12). kapali: write nothing.
 // gorevMetni: how a task text is kept ('kirp' first 500 chars, default; 'tam' full text in a side file; 'yok' none).
 // maske: extra regex sources masked in task texts (a project's own personal-data patterns). haric: owners whose task
-// text is never written (counts still are). saklamaAy: month files older than this are deleted (default 12, 0 = never).
-export type OlayConfig = { kapali?: boolean; gorevMetni?: 'kirp' | 'tam' | 'yok'; maske?: string[]; haric?: string[]; saklamaAy?: number };
+// text is never written (counts still are). haricRepo: repos whose tasks never enter an eval set nor are replayed ("x" also covers
+// its worktrees named "x-…"). saklamaAy: month files older than this are deleted (default 12, 0 = never).
+export type OlayConfig = { kapali?: boolean; gorevMetni?: 'kirp' | 'tam' | 'yok'; maske?: string[]; haric?: string[]; haricRepo?: string[]; saklamaAy?: number };
 // oto: true + gun: in the night that begins on that weekday the hub starts the weekly review itself (src/retro.ts
 // retroAdim); without oto it is only started by hand. skillDizini: where approved skill proposals are written (absent =
 // they stay under STATE_DIR/retro, K7).
@@ -168,8 +169,10 @@ const maskeOk = (m: unknown): m is string => {
   try { new RegExp(m, 'g'); return true; } catch { return false; }
 };
 
+const repoAdOk = (r: unknown): r is string => typeof r === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(r);
+
 // The checked event log settings, defaults filled in; anything invalid is ignored (olayUyarilari says what).
-export function olayAyar(cfg?: Config): Required<Omit<OlayConfig, 'maske' | 'haric'>> & { maske: string[]; haric: string[] } {
+export function olayAyar(cfg?: Config): Required<Omit<OlayConfig, 'maske' | 'haric' | 'haricRepo'>> & { maske: string[]; haric: string[]; haricRepo: string[] } {
   const o = (cfg?.olay && typeof cfg.olay === 'object' ? cfg.olay : {}) as Record<string, unknown>;
   const s = o.saklamaAy;
   return {
@@ -177,6 +180,7 @@ export function olayAyar(cfg?: Config): Required<Omit<OlayConfig, 'maske' | 'har
     gorevMetni: GOREV_KIPLERI.includes(o.gorevMetni as any) ? (o.gorevMetni as OlayConfig['gorevMetni'] & string) : 'kirp',
     maske: Array.isArray(o.maske) ? o.maske.filter(maskeOk) : [],
     haric: Array.isArray(o.haric) ? o.haric.filter((h): h is string => typeof h === 'string' && TG_AD_RE.test(h)) : [],
+    haricRepo: Array.isArray(o.haricRepo) ? o.haricRepo.filter(repoAdOk) : [],
     saklamaAy: Number.isSafeInteger(s) && (s as number) >= 0 ? (s as number) : OLAY_SAKLA_AY,
   };
 }
@@ -203,6 +207,8 @@ export function olayUyarilari(cfg: Config): string[] {
     else for (const m of (x.maske as unknown[] | undefined) ?? []) if (!maskeOk(m)) out.push(`olay.maske: ${JSON.stringify(m)} derlenemedi ya da boş/çok uzun; yok sayıldı`);
     if (x.haric !== undefined && !Array.isArray(x.haric)) out.push('olay.haric: ad dizisi olmalı');
     else for (const h of (x.haric as unknown[] | undefined) ?? []) if (typeof h !== 'string' || !TG_AD_RE.test(h)) out.push(`olay.haric: geçersiz ad ${JSON.stringify(h)} yok sayıldı`);
+    if (x.haricRepo !== undefined && !Array.isArray(x.haricRepo)) out.push('olay.haricRepo: repo adı dizisi olmalı');
+    else for (const h of (x.haricRepo as unknown[] | undefined) ?? []) if (!repoAdOk(h)) out.push(`olay.haricRepo: geçersiz ad ${JSON.stringify(h)} yok sayıldı (yol değil, klasör adı)`);
     if (x.saklamaAy !== undefined && !(Number.isSafeInteger(x.saklamaAy) && (x.saklamaAy as number) >= 0)) out.push(`olay.saklamaAy: 0 ya da pozitif tam sayı olmalı; ${OLAY_SAKLA_AY} kullanılıyor`);
   }
   return [...out, ...retroUyarilari(cfg)];

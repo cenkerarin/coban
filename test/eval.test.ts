@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { ROOT } from './helpers.ts';
 
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-eval-'));
@@ -79,7 +79,7 @@ test('adaylar: finished, basSha, whole text; repeats keep the latest; plan title
   ];
   const r = E.adaylar(katla(ev), { olaylar: ev, dir: OLAY });
   assert.deepEqual(r.adaylar.map((a) => a.gorev).sort(), ['aynı iş', 'plandan', 'tamam']);
-  assert.deepEqual(r.dislanan, { bitmedi: 1, basSha: 1, metin: 2, maskeli: 1, sahip: 0, tekrar: 1 });
+  assert.deepEqual(r.dislanan, { bitmedi: 1, basSha: 1, metin: 2, maskeli: 1, sahip: 0, repo: 0, repoBilinmiyor: 0, tekrar: 1 });
   assert.equal(r.adaylar.find((a) => a.gorev === 'aynı iş')!.etiket, 'kotu', 'the later run of the same text is kept');
   assert.deepEqual(r.adaylar.find((a) => a.gorev === 'plandan')!.plan, { baslik: 'Arayüz', dugum: 'ui-2', after: ['ui-1'] });
   assert.equal(E.adaylar(katla(ev), { olaylar: ev, maskeli: true, dir: OLAY }).adaylar.length, 4, '--maskeli');
@@ -158,7 +158,7 @@ test('cli: coban eval cikar writes the set, no ‹gizli›, haric honoured; refu
   for (const e of gorev({ ts: now - GUN, gorev: 'sk ‹gizli›' })) O.appendOlay(e, { dir: OLAY });
   for (const e of gorev({ ts: now - 90 * GUN, gorev: 'eski' })) O.appendOlay(e, { dir: OLAY });
   const cfgFile = path.join(DIR, 'config.json');
-  fs.writeFileSync(cfgFile, JSON.stringify({ profiles: [], olay: { haric: ['selin'] } }));
+  fs.writeFileSync(cfgFile, JSON.stringify({ profiles: [], olay: { haric: ['selin'], haricRepo: [] } }));
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'coban-eval-cwd-'));
   const out = path.join(DIR, 'cli-set');
   const run = (args: string[], extra: Record<string, string> = {}) => new Promise<{ code: number; out: string; err: string }>((resolve) => {
@@ -185,4 +185,34 @@ test('cli: coban eval cikar writes the set, no ‹gizli›, haric honoured; refu
   assert.equal(ag.code, 1);
   assert.ok(!fs.existsSync(path.join(DIR, 'x')));
   assert.equal((await run(['eval', 'cikar', '--n', '0'])).code, 2);
+  // olay.haricRepo never decided (or broken): said, and nothing is written without a terminal to ask at
+  for (const olay of [{}, { haricRepo: 'piyan' }, { haricRepo: ['../x'] }]) {
+    fs.writeFileSync(cfgFile, JSON.stringify({ profiles: [], olay }));
+    const s = await run(['eval', 'cikar', '--out', path.join(DIR, 'sorusuz')]);
+    assert.equal(s.code, 1);
+    assert.match(s.err, /olay\.haricRepo (ayarlı değil|geçersiz)/);
+    assert.ok(!fs.existsSync(path.join(DIR, 'sorusuz')));
+  }
+});
+
+test('cikar: haricRepo gerçek repo\'ya göre eler: başka adlı ve silinmiş worktree, remote adı; bulunamayan repo da girmez', async () => {
+  const K = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'coban-eval-repo-')));
+  const git = (d: string, ...a: string[]) => execFileSync('git', ['-C', d, '-c', 'user.name=t', '-c', 'user.email=t@t', ...a], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+  const repo = (ad: string) => { const d = path.join(K, ad); fs.mkdirSync(d); git(d, 'init', '-q'); git(d, 'commit', '-q', '--allow-empty', '-m', ad); return d; };
+  const gizli = repo('gizli'), acik = repo('acik'), uzakli = repo('takma');
+  git(uzakli, 'remote', 'add', 'origin', 'git@example.invalid:o/gizli.git');
+  git(gizli, 'worktree', 'add', '-q', path.join(gizli, '.worktrees', 'aso'));
+  const wt = path.join(gizli, '.worktrees', 'aso');
+  git(wt, 'commit', '-q', '--allow-empty', '-m', 'dalda');
+  const bas = (d: string) => git(d, 'rev-parse', 'HEAD');
+  const ev = [[wt, 'aso'], [acik, 'acik'], [uzakli, 'takma']].flatMap(([d, ad]) => gorev({ basSha: bas(d), repo: ad, gorev: ad }));
+  ev.push(...gorev({ basSha: sha('e', 40), repo: 'kayip', gorev: 'kayıp' }));
+  const cfg = (haricRepo: string[]) => ({ profiles: [], olay: { haricRepo } } as unknown as Config);
+  const ele = async (h: string[], dizin: string) => { const r = await E.repoEle(E.adaylar(katla(ev), { cfg: cfg(h) }).adaylar, [dizin, path.join(K, 'yok')], cfg(h)); return [r.adaylar.map((a) => a.g.repo), r.repo, r.repoBilinmiyor]; };
+  assert.deepEqual(await ele(['gizli'], acik), [['acik'], 2, 1]);
+  assert.deepEqual(await ele(['gizli'], wt), [['acik'], 2, 1]);
+  git(gizli, 'worktree', 'remove', '--force', wt);
+  assert.deepEqual(await ele(['gizli'], acik), [['acik'], 2, 1]);
+  assert.deepEqual(await ele([], acik), [['aso', 'acik', 'takma', 'kayip'], 0, 0]);
+  fs.rmSync(K, { recursive: true, force: true });
 });

@@ -167,11 +167,11 @@ test('eskiOlaylariSil: keeps the last saklamaAy months (default 12), 0 keeps eve
 });
 
 test('config: olay/retro defaults, normalisation and warnings', () => {
-  assert.deepEqual(olayAyar(cfg()), { kapali: false, gorevMetni: 'kirp', maske: [], haric: [], saklamaAy: 12 });
+  assert.deepEqual(olayAyar(cfg()), { kapali: false, gorevMetni: 'kirp', maske: [], haric: [], haricRepo: [], saklamaAy: 12 });
   assert.deepEqual(olayAyar(undefined).saklamaAy, 12);
-  assert.deepEqual(olayAyar(cfg({ kapali: true, gorevMetni: 'tam', maske: ['a+'], haric: ['selin', 'Kötü Ad'], saklamaAy: 0 })),
-    { kapali: true, gorevMetni: 'tam', maske: ['a+'], haric: ['selin'], saklamaAy: 0 });
-  assert.deepEqual(olayAyar(cfg({ kapali: 'evet', gorevMetni: 'hepsi', saklamaAy: -1 })), { kapali: false, gorevMetni: 'kirp', maske: [], haric: [], saklamaAy: 12 });
+  assert.deepEqual(olayAyar(cfg({ kapali: true, gorevMetni: 'tam', maske: ['a+'], haric: ['selin', 'Kötü Ad'], haricRepo: ['piyasa', '../yol'], saklamaAy: 0 })),
+    { kapali: true, gorevMetni: 'tam', maske: ['a+'], haric: ['selin'], haricRepo: ['piyasa'], saklamaAy: 0 });
+  assert.deepEqual(olayAyar(cfg({ kapali: 'evet', gorevMetni: 'hepsi', saklamaAy: -1 })), { kapali: false, gorevMetni: 'kirp', maske: [], haric: [], haricRepo: [], saklamaAy: 12 });
   assert.deepEqual(olayUyarilari(cfg()), []);
   assert.deepEqual(olayUyarilari(cfg({ gorevMetni: 'kirp', maske: ['\\d+'], haric: ['selin'], saklamaAy: 24 }, { gun: 'pzt', skillDizini: '~/skills' })), []);
   const w = olayUyarilari(cfg({ kapali: 1, gorevMetni: 'hepsi', maske: ['(', 5], haric: ['A B'], saklamaAy: 1.5 }, { gun: 'pazartesi', skillDizini: 'göreli' }));

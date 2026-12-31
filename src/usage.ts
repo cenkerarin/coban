@@ -456,7 +456,7 @@ export function forecast(u: AccountUsage): Forecast | null {
 export const fmtTokens = (n: number) => (n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n));
 export const fmtEta = (ms: number | null) => (ms === null ? '' : ms >= 3600_000 ? `~${(ms / 3600_000).toFixed(1)}s` : `~${Math.max(1, Math.round(ms / 60_000))}dk`);
 
-const dur = (ms: number) => { const s = Math.round(ms / 1000); return s >= 3600 ? `${Math.floor(s / 3600)}sa${Math.floor((s % 3600) / 60)}dk` : s >= 60 ? `${Math.floor(s / 60)}dk${s % 60}sn` : `${s}sn`; };
+export const dur = (ms: number) => { const s = Math.round(ms / 1000); return s >= 3600 ? `${Math.floor(s / 3600)}sa${Math.floor((s % 3600) / 60)}dk` : s >= 60 ? `${Math.floor(s / 60)}dk${s % 60}sn` : `${s}sn`; };
 const short = (m: string) => m.replace(/^claude-/, '');
 
 // Text table for `coban cost`; the $ column and totals appear only when prices are configured.

@@ -101,6 +101,11 @@ Agent'ların içinden (veya başka bir terminalden):
                                       (yalnız kullanıcı) olay kaydından tekrar oynatılabilir görev seti: manifest.json + gorevler.jsonl
                                       (varsayılan ~/.coban/eval/<zaman>/, 0600); bitmiş, basSha'lı, metni tam görevler, %70 iyi / %30 kötü;
                                       tüm sahipler dahil, olay.haric hariç, --sahip: yalnız sahipsizler + bunlar; ‹gizli›'li metin --maskeli ile
+  coban eval oynat <set|son> --aday <dosya> [--repo dizin,dizin] [--tekrar 1] [--en-cok-gorev 5] [--en-cok-token N] [--hazirla "npm ci"]
+                                      (yalnız kullanıcı) seti iki kolda koşar: A bugünkü notlar, B notlar + aday kural dosyası; görev başına
+                                      ayrı, remote'suz, kimliksiz tek kullanımlık klon, sonra görevin verify'ı. Önce tahmin gösterip onay ister.
+                                      Yalnız Linux'ta ve bir terminalden. Ayrıca --profil, --model, --yalniz-aday, --notlar <dosya>, --sure-dk 60,
+                                      --en-cok-kosu 40, --en-cok-dk 480, --hazirla-ag, --arac, --isci "<komut>" --ag … (README: Eval oynatma)
   coban account add                   yeni Claude hesabı ekle: giriş yaptırır, profili config'e yazar (arayüz kapalıyken)
   coban dosya <dosya-adı>            (kişinin kendi orkestratörü / runAs işçisi) o kişinin Telegram'dan gönderdiği dosyayı geçici dizine kopyalar, yolunu basar
   coban telegram link [--ad ad] [--rol rol]  (yalnız kullanıcı) bota son yazan özel sohbeti telefon köprüsüne ekler; aynı sohbet başka --ad ile yeniden adlandırılır; --rol işlerinin COBAN_ROL'u (README: Telefon)
@@ -143,7 +148,7 @@ function call(method: string, params: object): Promise<any> {
   });
 }
 
-const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail', 'ozet', 'no-gh', 'belirsiz', 'maskeli'];
+const BOOL_FLAGS = ['scrollback', 'raw', 'json', 'worktree', 'rm-worktree', 'no-test', 'rm', 'show', 'approve', 'reject', 'done', 'force', 'ok', 'fail', 'ozet', 'no-gh', 'belirsiz', 'maskeli', 'yalniz-aday'];
 
 function parse(argv: string[]) {
   const pos: string[] = [];
@@ -714,8 +719,17 @@ async function olayCmd(pos: string[], flags: Record<string, string | true>, prin
 // `coban eval cikar` (§9). User only: the set carries task texts. Scans the last 14 days of the local git first
 // (§5.6, like retro), then reads the log straight from disk.
 async function evalCmd(pos: string[], flags: Record<string, string | true>, print: (r: unknown, text: () => string) => void) {
-  if (pos[0] !== 'cikar') { console.error('kullanım: coban eval cikar [--n 30] [--gun 60] [--sahip ad,ad] [--out dizin] [--tohum 1] [--belirsiz] [--maskeli]'); process.exit(2); }
+  if (pos[0] !== 'cikar' && pos[0] !== 'oynat') {
+    console.error('kullanım: coban eval cikar [--n 30] [--gun 60] [--sahip ad,ad] [--out dizin] [--tohum 1] [--belirsiz] [--maskeli]\n         coban eval oynat <set|son> --aday <dosya> …');
+    process.exit(2);
+  }
   if (inAgent()) { console.error('coban eval yalnız kullanıcıdan (agent içinden değil)'); process.exit(1); }
+  if (pos[0] === 'oynat') {
+    const { kullaniciDegil, oynatCli } = await import('./oynat.ts');
+    const red = kullaniciDegil();
+    if (red) { console.error(red); process.exit(1); }
+    return oynatCli(pos.slice(1), flags, loadConfig(), print);
+  }
   const E = await import('./eval.ts');
   const { gorevKatla, readOlay } = await import('./olay.ts');
   const sayi = (k: string, d: number, min: number) => {
@@ -725,15 +739,19 @@ async function evalCmd(pos: string[], flags: Record<string, string | true>, prin
   };
   const n = sayi('n', 30, 1), gun = sayi('gun', 60, 1), tohum = sayi('tohum', 1, 0);
   const sahip = typeof flags.sahip === 'string' ? flags.sahip.split(',').map((x) => x.trim()).filter(Boolean) : undefined;
+  const cfg = loadConfig();
+  if (!(await E.haricRepoSor(cfg))) { console.error('iptal: set çıkarılmadı'); process.exit(1); }
   try {
     const { taraGit } = await import('./olay-tara.ts');
     const yeni = taraGit(process.cwd(), readOlay({ uyar: () => {} }), { gun: 14 });
     if (yeni.length) await olayEkle(yeni);
   } catch {}
   const now = Date.now(), from = now - gun * 86_400_000;
-  const cfg = loadConfig();
   const olaylar = readOlay({ from, to: now, uyar: (m) => console.error(m) });
-  const { adaylar, dislanan } = E.adaylar(gorevKatla(olaylar), { cfg, olaylar, ...(sahip ? { sahip } : {}), maskeli: !!flags.maskeli });
+  const { adaylar: ham, dislanan } = E.adaylar(gorevKatla(olaylar), { cfg, olaylar, ...(sahip ? { sahip } : {}), maskeli: !!flags.maskeli });
+  const cwdler = olaylar.flatMap((e) => (e.t === 'gorev.basladi' && typeof e.cwd === 'string' ? [e.cwd] : []));
+  const { adaylar, ...elenen } = await E.repoEle(ham, [...new Set([process.cwd(), ...cwdler])], cfg);
+  dislanan.repo += elenen.repo; dislanan.repoBilinmiyor += elenen.repoBilinmiyor;
   const secilen = E.ornekle(adaylar, n, tohum, { belirsiz: !!flags.belirsiz });
   const iso = new Date(now).toISOString();
   const out = path.resolve(typeof flags.out === 'string' ? flags.out : path.join(E.evalDir(), iso.slice(0, 16).replace(/[-:]/g, '').replace('T', '-')));
