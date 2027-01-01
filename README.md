@@ -409,7 +409,7 @@ tells it `plan reddedildi`. Only the orchestrator (or you) may propose; only you
 get them, and an orchestrator on another CLI starts as before, without them.
 
 - **yeni-uygulama** — tell the orchestrator a new app or game idea in plain words (here or on Telegram; no command). It
-  proposes which of 20 steps the idea needs, talks them through one per message, and writes each decision to
+  proposes which of 21 steps the idea needs, talks them through one per message, and writes each decision to
   `docs/kararlar.md` in the app's repo (until there is one: `~/.coban/uygulamalar/<slug>/kararlar.md`), where a later
   session picks it up. No coding worker is opened before you answer the one-page summary with "başla". That is an
   instruction to the orchestrator, not a lock in the hub.
