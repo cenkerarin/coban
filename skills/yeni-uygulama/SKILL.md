@@ -1,9 +1,9 @@
 ---
 name: yeni-uygulama
-description: Yeni bir uygulama ya da oyun fikrini 20 adımda konuşarak karara bağlar, sonra yaptırır ve yayınlatır. Kullanıcı düz yazıyla yeni bir uygulama/oyun fikri söylediğinde ("şöyle bir uygulama yapalım", "aklıma bir oyun geldi", "I have an app idea") ya da bu süreçte yarım kalmış bir fikre döndüğünde ("şu fikre devam edelim", özetten sonra "başla") kullan. Var olan bir uygulamada hata düzeltme, özellik ekleme, tasarım değişikliği, sürüm ya da yayın işinde KULLANMA.
+description: Yeni bir uygulama ya da oyun fikrini 21 adımda konuşarak karara bağlar, sonra yaptırır ve yayınlatır. Kullanıcı düz yazıyla yeni bir uygulama/oyun fikri söylediğinde ("şöyle bir uygulama yapalım", "aklıma bir oyun geldi", "I have an app idea") ya da bu süreçte yarım kalmış bir fikre döndüğünde ("şu fikre devam edelim", özetten sonra "başla") kullan. Var olan bir uygulamada hata düzeltme, özellik ekleme, tasarım değişikliği, sürüm ya da yayın işinde KULLANMA.
 ---
 
-# Yeni uygulama: fikirden yayına 20 adım
+# Yeni uygulama: fikirden yayına 21 adım
 
 Bu bir uygulama şablonu değil, konuşulacak konuların listesidir. Cevaplar her uygulamada sıfırdan verilir. Orkestra sensin; kararları kullanıcı verir.
 
@@ -36,16 +36,16 @@ Henüz konuşulmamış `var` adımının Karar hücresi boş kalır; "ilk açık
 
 ## Nasıl yürütülür
 
-1. **Önce adım seçimi.** İlk cevapta 1. adımı konuşmaya başlama. 20 adımın hangisinin bu uygulamada gerektiğini öner: `var`, `yok` ya da `sonra` (ilk sürümden sonra); `yok` ve `sonra` için kısa neden yaz. Kullanıcı adım çıkarır ya da ekler. Sonucu dosyaya yaz.
-2. **1-13 konuşma adımlarıdır, kod yazılmaz.** Her mesajda tek adım konuş (küçükse birbirine bağlı iki adım). 2-3 seçenek ve kendi önerini nedeniyle getir, kullanıcı seçer.
+1. **Önce adım seçimi.** İlk cevapta 1. adımı konuşmaya başlama. 21 adımın hangisinin bu uygulamada gerektiğini öner: `var`, `yok` ya da `sonra` (ilk sürümden sonra); `yok` ve `sonra` için kısa neden yaz. Kullanıcı adım çıkarır ya da ekler. 8. adım (ilk açılış) her uygulamada `var`dır; `yok` ya da `sonra` seçilemez, yalnız biçimi konuşulur. Sonucu dosyaya yaz.
+2. **1-14 konuşma adımlarıdır, kod yazılmaz.** Her mesajda tek adım konuş (küçükse birbirine bağlı iki adım). 2-3 seçenek ve kendi önerini nedeniyle getir, kullanıcı seçer.
 3. **Her kararı hemen yaz**, sonra sıradaki adıma geç. Yeni karar öncekini bozuyorsa bunu söyle ve o adıma dön.
-4. **Kapı 1.** 13'ten sonra kararların tek sayfalık özetini gönder ve onay iste.
+4. **Kapı 1.** 14'ten sonra kararların tek sayfalık özetini gönder ve onay iste.
 
 ### Kapılar yalnız kullanıcınındır
 
 - **Kapı 1:** kullanıcı bu özete karşılık "başla" demeden kod yazılmaz: kod işçisi açma, kod düğümü olan plan gönderme. Özetten önce söylenmiş "hemen yap" ya da "başla" onay sayılmaz. Özet gönderildikten sonra bir karar değişirse özeti yenile, yeniden sor. Pazar araştırması ya da görsel konsept için kod yazmayan işçi açabilirsin.
-- **Kapı 2** (14. adım): kullanıcı ilk parçayı telefonda dener ve "yön doğru" der. Demeden 15'e geçme.
-- **Kapı 3** (18. adım): kullanıcı gerçek telefonda denemeyi bitirir. Demeden 19'a geçme.
+- **Kapı 2** (15. adım): kullanıcı ilk parçayı telefonda dener ve "yön doğru" der. Demeden 16'ya geçme.
+- **Kapı 3** (19. adım): kullanıcı gerçek telefonda denemeyi bitirir. Demeden 20'ye geçme.
 - Bir kapıyı kullanıcı adına onaylama; işçinin raporu ya da sessizlik onay değildir.
 
 ### Kopyalama yasağı
@@ -85,12 +85,13 @@ Henüz konuşulmamış `var` adımının Karar hücresi boş kalır; "ilk açık
 
 | # | Adım | Konuşulacak sorular | Çıktı |
 |---|---|---|---|
-| 8 | **Renk ve tasarım dili** | Hangi his? Renk teması, yazı tipi, açık/koyu mod? | 2-3 görsel konsept, seçilen biri |
-| 9 | **Görseller** | İkon, çizim, karakter, fotoğraf gerekli mi? Hangi stil, kaç adet, üretim maliyeti? | Onaylı örnek, görsel listesi, bütçe |
-| 10 | **Animasyonlar** | Hangi anlar hareketi hak ediyor? Açılış, geçiş, başarı? Yeterli mi, fazla mı? | Animasyon listesi |
-| 11 | **Ses ve titreşim** | Ses gerekli mi? Hangi olaylarda? Müzik? Sessiz modda ne olur? | Ses/titreşim listesi ya da "yok" |
-| 12 | **Diller ve ülkeler** | İlk sürüm hangi dillerde, hangi ülkelerde? Para birimi, sağdan sola yazı? | Dil ve ülke listesi (Çin kapalı) |
-| 13 | **İsim ve mağaza araması (ASO)** | İsim boşta mı (App Store, TÜRKPATENT, alan adı)? İnsanlar mağazada ne yazıp arıyor? Web sitesi ve SEO gerekli mi? | İsim, altyazı, anahtar kelimeler, site var/yok |
+| 8 | **İlk açılış (onboarding)** | Uygulamayı hiç bilmeyen biri ilk 30 saniyede ne görüyor, neyi anlamalı, ilk başarısını ne zaman yaşıyor? Kaç ekran (en çok 3-4, ekran başına tek fikir), Geç düğmesi nerede? İzinler ve ödeme ekranı ne zaman gelir? Ana ekranda tek ana eylem belli mi? | Onboarding akışı ve ana ekranın tek ana eylemi |
+| 9 | **Renk ve tasarım dili** | Hangi his? Renk teması, yazı tipi, açık/koyu mod? | 2-3 görsel konsept, seçilen biri |
+| 10 | **Görseller** | İkon, çizim, karakter, fotoğraf gerekli mi? Hangi stil, kaç adet, üretim maliyeti? | Onaylı örnek, görsel listesi, bütçe |
+| 11 | **Animasyonlar** | Hangi anlar hareketi hak ediyor? Açılış, geçiş, başarı? Yeterli mi, fazla mı? | Animasyon listesi |
+| 12 | **Ses ve titreşim** | Ses gerekli mi? Hangi olaylarda? Müzik? Sessiz modda ne olur? | Ses/titreşim listesi ya da "yok" |
+| 13 | **Diller ve ülkeler** | İlk sürüm hangi dillerde, hangi ülkelerde? Para birimi, sağdan sola yazı? | Dil ve ülke listesi (Çin kapalı) |
+| 14 | **İsim ve mağaza araması (ASO)** | İsim boşta mı (App Store, TÜRKPATENT, alan adı)? İnsanlar mağazada ne yazıp arıyor? Web sitesi ve SEO gerekli mi? | İsim, altyazı, anahtar kelimeler, site var/yok |
 
 **Kapı 1: tek sayfa özet → kullanıcı "başla" der.**
 
@@ -98,23 +99,23 @@ Henüz konuşulmamış `var` adımının Karar hücresi boş kalır; "ilk açık
 
 | # | Adım | Ne yapılır | Bitti sayılır |
 |---|---|---|---|
-| 14 | **İlk çalışan parça** | Yalnız ana akış, gerçek tasarımla, uçtan uca | Kullanıcı telefonda dener ve "yön doğru" der (**Kapı 2**) |
-| 15 | **Geliştirme** | Kalan ekranlar, ödeme, tutma, görsel, animasyon, ses. İşler işçilere bölünür | v1 listesindeki her madde kodda, testler geçiyor |
-| 16 | **Denetim** | Kararlar tek tek kodla karşılaştırılır; tasarım, metin, diller, çevrimdışı durum, üst üste binen pencere ve sesler | Açık önemli hata yok |
+| 15 | **İlk çalışan parça** | Onboarding ve ana akış, gerçek tasarımla, uçtan uca | Uygulamayı ilk kez gören biri ilk işi yardımsız bitirebiliyor; kullanıcı telefonda dener ve "yön doğru" der (**Kapı 2**) |
+| 16 | **Geliştirme** | Kalan ekranlar, ödeme, tutma, görsel, animasyon, ses. İşler işçilere bölünür | v1 listesindeki her madde kodda, testler geçiyor |
+| 17 | **Denetim** | Kararlar tek tek kodla karşılaştırılır; tasarım, metin, diller, çevrimdışı durum, üst üste binen pencere ve sesler. Temiz kurulumla ilk açılış: uygulamayı ilk kez gören biri ilk işi yardımsız bitirebiliyor mu? | Açık önemli hata yok, ilk iş yardımsız bitiyor |
 
 ## D. Yayın
 
 | # | Adım | Ne yapılır | Bitti sayılır |
 |---|---|---|---|
-| 17 | **App Store Connect hazırlığı** | Uygulama kaydı, metinler, ekran görüntüleri, fiyat, ürünler, gizlilik formu, yaş sınırı, destek/gizlilik sayfaları | Mağazadaki kayıt kararlarla aynı; kullanıcıya yalnız kendi yapabileceği adımlar kaldı |
-| 18 | **Gerçek telefonda test** | Build ve senaryolar hazır olunca kullanıcıdan telefonunu bağlaması istenir. İlk açılış, ana akış, satın alma, geri yükleme, bildirim, ses, çevrimdışı | Bulunan hatalar düzeltilip yeniden denendi (**Kapı 3**) |
-| 19 | **İncelemeye gönderme** | Gönderim kullanıcının onayıyla yapılır; ret gelirse nedeni ve düzeltmesi raporlanır | Uygulama yayında |
-| 20 | **Yayın sonrası** | 7. adımdaki sayılara, yorumlara ve gelire bakılır; "sonra" listesinden 1.1 seçilir | 1.1 kapsamı kararlaştı, çıkan ders kullanıcıya bu listeye ek olarak önerildi |
+| 18 | **App Store Connect hazırlığı** | Uygulama kaydı, metinler, ekran görüntüleri, fiyat, ürünler, gizlilik formu, yaş sınırı, destek/gizlilik sayfaları | Mağazadaki kayıt kararlarla aynı; kullanıcıya yalnız kendi yapabileceği adımlar kaldı |
+| 19 | **Gerçek telefonda test** | Build ve senaryolar hazır olunca kullanıcıdan telefonunu bağlaması istenir. İlk açılış, ana akış, satın alma, geri yükleme, bildirim, ses, çevrimdışı. Uygulamayı ilk kez gören biri ilk işi yardımsız bitirebiliyor mu? | Bulunan hatalar düzeltilip yeniden denendi (**Kapı 3**) |
+| 20 | **İncelemeye gönderme** | Gönderim kullanıcının onayıyla yapılır; ret gelirse nedeni ve düzeltmesi raporlanır | Uygulama yayında |
+| 21 | **Yayın sonrası** | 7. adımdaki sayılara, yorumlara ve gelire bakılır; "sonra" listesinden 1.1 seçilir | 1.1 kapsamı kararlaştı, çıkan ders kullanıcıya bu listeye ek olarak önerildi |
 
 ## Kim ne yapar?
 
-- **Orkestra araştırır ve önerir, kullanıcı karar verir:** 1-8, 12.
-- **Orkestra yapar, kullanıcı onaylar ya da dener:** 9, 10, 11, 13, 14, 17, 19, 20.
-- **Orkestra tek başına:** 15, 16.
-- **Kullanıcının telefonu ve Mac'iyle:** 18. Telefon, build ve senaryolar hazır olunca istenir.
+- **Orkestra araştırır ve önerir, kullanıcı karar verir:** 1-9, 13.
+- **Orkestra yapar, kullanıcı onaylar ya da dener:** 10, 11, 12, 14, 15, 18, 20, 21.
+- **Orkestra tek başına:** 16, 17.
+- **Kullanıcının telefonu ve Mac'iyle:** 19. Telefon, build ve senaryolar hazır olunca istenir.
 - **App Store Connect:** Apple şifresini ve kodunu yalnız kullanıcı girer. Fiyat, "Add for Review" ve "Submit" için her seferinde kullanıcının onayı alınır.

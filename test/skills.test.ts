@@ -49,10 +49,10 @@ test('orchSkillArgs: only claude itself; a missing skills/ or a folder without S
   assert.deepEqual(orchSkillArgs({ cmd: 'claude' }, root), []);
 });
 
-test('SKILL.md: frontmatter, all 20 steps in order, the three gates', () => {
+test('SKILL.md: frontmatter, all 21 steps in order, the three gates', () => {
   const t = fs.readFileSync(path.join(SKILL, 'SKILL.md'), 'utf8');
   assert.match(t, /^---\nname: yeni-uygulama\ndescription: \S[^\n]{1,1023}\n---\n/);
-  assert.deepEqual([...t.matchAll(/^\| (\d+) \| \*\*/gm)].map((m) => Number(m[1])), Array.from({ length: 20 }, (_, i) => i + 1));
+  assert.deepEqual([...t.matchAll(/^\| (\d+) \| \*\*/gm)].map((m) => Number(m[1])), Array.from({ length: 21 }, (_, i) => i + 1));
   for (const n of [1, 2, 3]) assert.match(t, new RegExp(`Kapı ${n}`));
 });
 
